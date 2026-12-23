@@ -52,6 +52,7 @@ pub const cases = .{
     .{ "test_rpc_fork_active_visible_scope_refuses_without_replacing", activeVisibleFork },
     .{ "test_rpc_fork_target_pages_preserve_eligibility_and_reject_stale_selection", pagedVisibleForkTargets },
     .{ "test_rpc_visible_stored_fork_messages_preserves_append_order_and_bounds", visibleStoredForkView },
+    .{ "test_rpc_pi_fork_messages_preserve_only_authored_text", piForkMediaText },
     .{ "test_rpc_guarded_entry_pages_reject_moved_or_replaced_selection", stableEntryPages },
     .{ "test_rpc_tree_neighborhood_keeps_exact_stored_edges_without_payloads", treeNeighborhoodEdges },
     .{ "test_rpc_compaction_preview_matches_local_cut_without_mutation", rpcCompactionPreview },
@@ -2405,6 +2406,36 @@ fn pagedVisibleForkTargets(ctx: *Case) !void {
     try eql(raw_left, try ctx.read(left));
     try eql(raw_right, try ctx.read(right));
     try expect((try ctx.sessionFiles()).len == 0);
+}
+
+fn piForkMediaText(ctx: *Case) !void {
+    const archive = "pi-fork-authored-text.jsonl";
+    const source =
+        \\{"type":"session","version":3,"id":"pi-fork-media","cwd":"."}
+        \\{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"original root"}}
+        \\{"type":"message","id":"image","parentId":"root","message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"fictional-image-not-materialized"}]}}
+        \\{"type":"message","id":"mixed","parentId":"image","message":{"role":"user","content":[{"type":"text","text":"before "},{"type":"image","mimeType":"image/png","data":"fictional-mixed-not-materialized"},{"type":"text","text":"literal [image omitted]"},{"type":"text","text":" after"}]}}
+        \\{"type":"message","id":"local","parentId":"mixed","message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"fictional-local-not-materialized"},{"type":"text","text":"/login fictional-control"}]}}
+        \\{"type":"message","id":"answer","parentId":"local","message":{"role":"assistant","content":"ordinary answer","stopReason":"stop"}}
+        \\
+    ;
+    try ctx.write(archive, source);
+    try ctx.answers(&.{});
+    const replies = try ctx.rpc(
+        \\{"type":"get_fork_messages","id":"native"}
+        \\{"type":"get_fork_messages","id":"active","entryFormat":"visible"}
+        \\{"type":"get_fork_messages","id":"stored","entryFormat":"visible","forkView":"visible-stored"}
+        \\
+    , &.{ "--session", archive, "--no-session", "--no-tools", "--no-mcp" });
+    try expect(replies.len == 3);
+    const success = ",\"type\":\"response\",\"command\":\"get_fork_messages\",\"success\":true,\"data\":{\"messages\":[";
+    const root = "{\"entryId\":\"root\",\"text\":\"original root\"}";
+    const mixed = "{\"entryId\":\"mixed\",\"text\":\"before literal [image omitted] after\"}";
+    const local = "{\"entryId\":\"local\",\"text\":\"[image omitted]/login fictional-control\"}";
+    try ctx.expectJson("{\"id\":\"native\"" ++ success ++ root ++ "," ++ mixed ++ "," ++ local ++ "]}}", replies[0]);
+    try ctx.expectJson("{\"id\":\"active\"" ++ success ++ root ++ "," ++ mixed ++ "]}}", replies[1]);
+    try ctx.expectJson("{\"id\":\"stored\"" ++ success ++ root ++ "," ++ mixed ++ "]}}", replies[2]);
+    try eql(source, try ctx.read(archive));
 }
 
 fn visibleStoredForkView(ctx: *Case) !void {

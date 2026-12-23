@@ -59,13 +59,22 @@ pub fn scanFilteredDir(gpa: Allocator, io: Io, dir_path: []const u8, out: *std.A
 
 /// Scan only the caller-admitted, already open directory.
 pub fn scanOpenedDir(gpa: Allocator, io: Io, dir: Io.Dir, dir_path: []const u8, out: *std.ArrayList(PromptTemplate)) !void {
-    try scanOpenedFiltered(gpa, io, dir, dir_path, out, null);
+    var it = dir.iterate();
+    try scanOpenedEntries(gpa, io, dir, dir_path, out, null, &it, readExplicitScannedPrompt);
 }
 
 const max_scanned_templates = 512;
 
 fn readScannedPrompt(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) !?[]u8 {
     return configured.readOrdinaryChild(gpa, io, dir, name, 512 * 1024, true) catch |err| switch (err) {
+        error.ExpectedOrdinaryResourceLeaf => null,
+        else => return err,
+    };
+}
+
+fn readExplicitScannedPrompt(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) !?[]u8 {
+    if (std.mem.eql(u8, name, ".md")) return readScannedPrompt(gpa, io, dir, name);
+    return configured.PromptLeaf.readExplicitDirectoryMember(gpa, io, dir, name) catch |err| switch (err) {
         error.ExpectedOrdinaryResourceLeaf => null,
         else => return err,
     };
@@ -348,7 +357,7 @@ pub fn invoke(gpa: Allocator, template: PromptTemplate, raw: []const u8, cwd: []
     var tmp = std.heap.ArenaAllocator.init(gpa);
     defer tmp.deinit();
     const a = tmp.allocator();
-    const body = markdown.parse(template.content).body;
+    const body = (try markdown.parsePrompt(a, template.content)).body;
     const legacy = try expand(a, body, &.{ "cwd", "model", "provider" }, &.{ cwd, model, provider });
     // Legacy values can introduce dollar references, so check only after
     // expansion. Borrowed arguments last through the owning substitution.
@@ -570,6 +579,54 @@ test "bare prompt validation is deferred behind named capacity in either directo
             }
         }
     }
+}
+
+test "held explicit prompt directories admit the exact named file byte limit" {
+    const resources = @import("resources.zig");
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const limit = 512 * 1024;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const bytes = try a.alloc(u8, limit + 1);
+    defer a.free(bytes);
+    @memset(bytes, 'x');
+    try tmp.dir.createDirPath(io, "explicit");
+    try tmp.dir.writeFile(io, .{ .sub_path = "explicit/named.md", .data = bytes[0..limit] });
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const root = try std.fs.path.join(a, &.{ cwd, "explicit" });
+    defer a.free(root);
+    const opts: resources.Options = .{
+        .no_context_files = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .template_args = &.{"./explicit"},
+        .system_prompt = "Fictional system input.",
+        .no_default_append_system_prompt = true,
+    };
+
+    var selected = try resources.Snapshot.load(a, io, cwd, null, opts);
+    defer selected.deinit();
+    try t.expectEqual(@as(usize, 1), selected.commands.len);
+    try t.expectEqual(@as(usize, 1), selected.templates.len);
+    try t.expectEqualStrings("named", selected.commands[0].name);
+    try t.expectEqualStrings("temporary", selected.commands[0].sourceInfo.scope);
+    try t.expectEqual(@as(usize, limit), selected.templates[0].content.len);
+    try t.expect(std.mem.eql(u8, bytes[0..limit], selected.templates[0].content));
+
+    var shared: std.ArrayList(PromptTemplate) = .empty;
+    defer {
+        for (shared.items) |*item| item.deinit(a);
+        shared.deinit(a);
+    }
+    try t.expectError(error.StreamTooLong, scanDir(a, io, root, &shared));
+    try t.expectEqual(@as(usize, 0), shared.items.len);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "explicit/named.md", .data = bytes });
+    try t.expectError(error.ConfiguredResourceTooLarge, resources.Snapshot.load(a, io, cwd, null, opts));
 }
 
 test "Pi template quoting, escaped quotes, literal apostrophes and nonrecursive defaults" {

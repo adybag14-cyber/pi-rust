@@ -15,6 +15,7 @@ const commands = "{\"type\":\"get_commands\"}\n";
 
 pub const cases = .{
     .{ "test_piped_stdin_strict_flags_and_literal_separator", literal },
+    .{ "test_multiline_markdown_instruction_argv_survives_reload", multilineInstructionFlags },
     .{ "test_text_filters_terminal_controls_and_preserves_json", controls },
     .{ "test_agent_dir_precedence_and_profile_isolation", profiles },
     .{ "test_auth_check_is_local_redacted_and_has_exact_status_codes", authStatus },
@@ -38,6 +39,7 @@ pub const cases = .{
     .{ "test_short_skill_and_prompt_discovery_flags_keep_first_explicit_sibling_winners_across_reload", combinedDiscoveryFlagsKeepSiblingWinners },
     .{ "test_explicit_resource_kind_guard_keeps_names_and_legacy_explicit_paths", explicitResourceControls },
     .{ "test_legacy_explicit_sibling_prompt_refuses_reserved_file_stem", legacyReservedSiblingPrompt },
+    .{ "test_legacy_explicit_sibling_prompt_refuses_stemless_leaf_after_markdown_validation", legacyStemlessSiblingPrompt },
     .{ "test_configured_resource_filters_are_scope_local_and_never_expand_roots", configuredResourceFilters },
     .{ "test_explicit_owned_prompt_file_rejects_missing_stem", explicitOwnedStemlessPrompt },
     .{ "test_local_package_config_controls_only_selected_categories", configurePackage },
@@ -623,6 +625,42 @@ fn legacyReservedSiblingPrompt(ctx: *Case) !void {
     try not(unreadable.stderr, "NoResourcesAtPath");
 }
 
+fn legacyStemlessSiblingPrompt(ctx: *Case) !void {
+    try ctx.write("sibling/.hidden.md", "");
+    try ctx.write("sibling/.md", "Fictional Markdown without a filename stem.");
+    try ctx.makeDir("child");
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.answers(&.{});
+    const base = [_][]const u8{
+        "--no-session", "--no-context-files", "--no-skills", "--no-prompt-templates", "--mode", "rpc",
+    };
+
+    const hidden = try ctx.pi(&(base ++ [_][]const u8{ "--prompt-template", "../sibling/.hidden.md" }), .{
+        .cwd = "child",
+        .input = commands,
+    });
+    const rows = try ctx.jsonLines(hidden.stdout);
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    const items = (try field(try Case.data(rows[0]), "commands")).array.items;
+    try std.testing.expectEqual(@as(usize, 1), items.len);
+    try eql(".hidden", try text(items[0], "name"));
+    try eql("temporary", try text(try field(items[0], "sourceInfo"), "scope"));
+
+    const flags = &(base ++ [_][]const u8{ "--prompt-template", "../sibling/.md" });
+    const refused = try ctx.pi(flags, .{ .cwd = "child", .input = commands, .success = false });
+    try expect(refused.term == .exited and refused.term.exited == 1);
+    try eql("", refused.stdout);
+    try has(refused.stderr, "NoResourcesAtPath");
+    try not(refused.stderr, "InvalidMarkdown");
+
+    try ctx.write("sibling/.md", "\xff");
+    const malformed = try ctx.pi(flags, .{ .cwd = "child", .input = commands, .success = false });
+    try expect(malformed.term == .exited and malformed.term.exited == 1);
+    try eql("", malformed.stdout);
+    try has(malformed.stderr, "InvalidMarkdown");
+    try not(malformed.stderr, "NoResourcesAtPath");
+}
+
 fn configuredResourceFilters(ctx: *Case) !void {
     try ctx.env.put("PI_OFFLINE", "1");
     const user_settings = "{\"prompts\":[\"selected\",\"!selected/*.md\",\"+selected/keep.md\",\"+outside.md\"],\"skills\":[\"training\",\"-training/removed/SKILL.md\"]}";
@@ -834,6 +872,65 @@ fn literal(ctx: *Case) !void {
         const bad = try ctx.pi(all, .{ .success = false });
         try not(try std.ascii.allocLowerString(ctx.a, bad.stderr), "panic");
         try not(bad.stdout, "hello");
+    }
+}
+
+fn multilineInstructionFlags(ctx: *Case) !void {
+    const preamble = "---\nFictional selected system.\n---";
+    const addendum = "---\r\nFictional first explicit addendum.\r\n---";
+    const final = "Fictional last explicit addendum.";
+    const expected = preamble ++ "\n\n" ++ addendum ++ "\n\n" ++ final;
+    const shadowed = "Malformed fictional conventional instructions.\xff";
+    try ctx.write("agent/SYSTEM.md", shadowed);
+    try ctx.write("agent/APPEND_SYSTEM.md", shadowed);
+    try ctx.env.put("NO_COLOR", "1");
+
+    const before = "Fictional request before reload.";
+    const after = "Fictional request after reload.";
+    const before_reply = "Matched exact instruction bytes before reload.";
+    const after_reply = "Matched exact instruction bytes after reload.";
+    const no_tools = [_][]const u8{};
+    try ctx.answersValue(.{
+        .{ .content = before_reply, .expect = .{ .system_equals = expected, .last_contains = before, .tools = no_tools } },
+        .{ .content = after_reply, .expect = .{ .system_equals = expected, .last_contains = after, .tools = no_tools } },
+    });
+    const result = try ctx.pi(&.{
+        "-i",
+        "--no-session",
+        "--no-approve",
+        "--system-prompt",
+        preamble,
+        "--no-tools",
+        "--append-system-prompt",
+        addendum,
+        "--no-default-append-system-prompt",
+        "--append-system-prompt",
+        final,
+        "--no-context-files",
+        "--thinking",
+        "off",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--no-mcp",
+    }, .{ .input = before ++ "\n/reload\n" ++ after ++ "\n/quit\n" });
+    const status = "Reloaded: 0 context file(s), 0 skill(s), 0 template(s)";
+    const reloaded = std.mem.indexOf(u8, result.stdout, status) orelse return error.MissingInstructionReload;
+    try has(result.stdout[0..reloaded], before_reply);
+    try has(result.stdout[reloaded + status.len ..], after_reply);
+    try eql(shadowed, try ctx.read("agent/SYSTEM.md"));
+    try eql(shadowed, try ctx.read("agent/APPEND_SYSTEM.md"));
+    try expect((try ctx.sessionFiles()).len == 0);
+
+    for ([_][]const []const u8{
+        &.{ "--system-prompt", "--no-tools" },
+        &.{ "--append-system-prompt", "-nt" },
+        &.{ "--system-prompt", "---no-tools" },
+        &.{ "--append-system-prompt", "---" },
+    }) |flags| {
+        const refused = try ctx.pi(flags, .{ .success = false });
+        try has(refused.stderr, "MissingArg");
+        try eql("", refused.stdout);
     }
 }
 

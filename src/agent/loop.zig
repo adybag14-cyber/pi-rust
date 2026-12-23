@@ -637,6 +637,7 @@ fn runObserved(
         const usage = config.usage(active, schemas);
         if (context_budget.plan(active, usage, context_budget.pendingTokens(user_message, config.input_images.len))) |plan| {
             try automaticProjection(io, sess, config, plan, usage, false, on_event, event_ctx);
+            if (config.inbox) |q| if (q.aborted()) return error.Aborted;
         }
     }
     var scratch = std.heap.ArenaAllocator.init(gpa);

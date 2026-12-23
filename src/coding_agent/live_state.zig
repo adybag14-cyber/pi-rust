@@ -582,6 +582,15 @@ fn stageReload(state: *LiveState, capture_queue_modes: bool) !StagedReload {
         try resources.Snapshot.load(state.gpa, state.io, state.cwd, state.agent_dir, opts);
     errdefer snap.deinit();
     if (capture_queue_modes and modes == null) return error.QueueModesProfileUnavailable;
+    // An already admitted bare directory cannot fall back to a startup name on reload.
+    if (state.snapshot) |prev| {
+        declared: for (prev.bare_template_paths) |path| {
+            for (snap.bare_template_paths) |staged_path| {
+                if (std.mem.eql(u8, path, staged_path)) continue :declared;
+            }
+            return error.NoResourcesAtPath;
+        }
+    }
     const sys = try snap.systemPrompt(state.gpa, state.thinking);
     errdefer state.gpa.free(sys);
     const ctx = try state.gpa.dupe(u8, snap.context_prompt);
@@ -2423,6 +2432,86 @@ test "owned explicit resource directories keep the first names across reload" {
     try t.expectError(error.NoResourcesAtPath, resources.Snapshot.load(gpa, io, cwd, null, missing));
     missing.template_args = &.{"./reserved"};
     try t.expectError(error.NoResourcesAtPath, resources.Snapshot.load(gpa, io, cwd, null, missing));
+}
+
+test "reload refuses a lost bare explicit prompt directory and keeps the last good command" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var text_arena = std.heap.ArenaAllocator.init(gpa);
+    defer text_arena.deinit();
+    const a = text_arena.allocator();
+
+    const dir = "held-templates";
+    const leaf = dir ++ "/choice.md";
+    try tmp.dir.createDirPath(io, dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = leaf, .data = "fictional original $1" });
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const admitted_path = try std.fs.path.join(a, &.{ cwd, dir, "choice.md" });
+    const opts: resources.Options = .{
+        .no_context_files = true,
+        .no_default_append_system_prompt = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .template_args = &.{dir},
+        .system_prompt = "Fictional system input.",
+    };
+
+    var snap = try resources.Snapshot.load(gpa, io, cwd, null, opts);
+    defer snap.deinit();
+    var owned_system: ?[]u8 = try snap.systemPrompt(gpa, null);
+    defer if (owned_system) |bytes| gpa.free(bytes);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snap.context_prompt);
+    defer if (owned_context) |bytes| gpa.free(bytes);
+    var cfg = agent_loop.AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    var live = LiveState{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = null,
+        .snapshot = &snap,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+    try t.expectEqual(@as(usize, 1), snap.bare_template_paths.len);
+    try t.expectEqualStrings(dir, snap.bare_template_paths[0]);
+    try t.expect((try snap.initialTemplate(a, dir, "", "")) == null);
+    try t.expectEqual(@as(usize, 1), snap.commands.len);
+    try t.expectEqualStrings(admitted_path, snap.commands[0].sourceInfo.path);
+    try t.expectEqualStrings("fictional original kept", try expand(&live, a, "/choice kept", "fixture-provider"));
+
+    const last_commands = snap.commands.ptr;
+    const last_system = cfg.system_prompt.ptr;
+    const last_context = cfg.context_prompt.ptr;
+    try tmp.dir.deleteTree(io, dir);
+    for ([_]bool{ false, true }) |as_file| {
+        if (as_file) try tmp.dir.writeFile(io, .{ .sub_path = dir, .data = "not a directory" });
+        try t.expectError(error.NoResourcesAtPath, applyReload(&live));
+        try t.expect(snap.commands.ptr == last_commands);
+        try t.expect(cfg.system_prompt.ptr == last_system and cfg.context_prompt.ptr == last_context);
+        try t.expectEqualStrings(admitted_path, snap.commands[0].sourceInfo.path);
+        try t.expectEqualStrings("fictional original kept", try expand(&live, a, "/choice kept", "fixture-provider"));
+    }
+
+    try tmp.dir.deleteFile(io, dir);
+    try tmp.dir.createDirPath(io, dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = leaf, .data = "fictional replacement $1" });
+    const status = try applyReload(&live);
+    defer gpa.free(status);
+    try t.expectEqualStrings("Reloaded: 0 context file(s), 0 skill(s), 1 template(s)", status);
+    try t.expectEqual(@as(usize, 1), snap.bare_template_paths.len);
+    try t.expectEqualStrings(dir, snap.bare_template_paths[0]);
+    try t.expectEqual(@as(usize, 1), snap.commands.len);
+    try t.expectEqualStrings(admitted_path, snap.commands[0].sourceInfo.path);
+    try t.expectEqualStrings("fictional replacement refreshed", try expand(&live, a, "/choice refreshed", "fixture-provider"));
 }
 
 test "legacy explicit sibling resource directories keep the first admitted names across reload" {
