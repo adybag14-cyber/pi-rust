@@ -231,6 +231,7 @@ const Menu = struct {
     configured_tree: bool = false,
     direct_tree_filter_toggles: bool = false,
     direct_tree_filter_active: bool = false,
+    tree_query_original: ?usize = null,
     show_label_times: bool = false,
     checked: ?[]bool = null,
     order: ?[]usize = null,
@@ -335,6 +336,7 @@ const Menu = struct {
     }
 
     fn filter(self: *Menu) void {
+        self.tree_query_original = null;
         self.pos = 0;
         self.count = 0;
         if (self.model_items) |items| {
@@ -464,6 +466,7 @@ const Menu = struct {
 
     fn pickerMoveShortcut(self: *Menu, key: Key) bool {
         const move = self.picker_moves.get(key) orelse return key.isPickerMovement();
+        const previous = self.pos;
         switch (move) {
             .@"tui.select.up" => self.pos = if (self.pos == 0) self.count -| 1 else self.pos - 1,
             .@"tui.select.down" => self.pos = if (self.pos + 1 >= self.count) 0 else self.pos + 1,
@@ -471,7 +474,13 @@ const Menu = struct {
             .@"tui.select.pageDown" => self.pos = @min(self.pos + self.page, self.count -| 1),
             .@"tui.select.confirm", .@"tui.select.cancel" => unreachable,
         }
+        self.rememberTreeQueryMove(previous);
         return true;
+    }
+
+    fn rememberTreeQueryMove(self: *Menu, previous: usize) void {
+        if (self.direct_tree_filter_toggles and self.tree != null and self.len != 0 and self.pos != previous and self.pos < self.count)
+            self.tree_query_original = self.matches[self.pos];
     }
 
     fn modelScopeShortcut(self: *Menu, key: Key) bool {
@@ -632,6 +641,8 @@ const Menu = struct {
             }
         }
         self.pos = visible[current].position;
+        if (self.direct_tree_filter_toggles and self.len != 0 and self.pos != start and self.pos < self.count)
+            self.tree_query_original = rows[self.pos];
     }
 
     fn draw(self: Menu, writer: *Io.Writer, width: usize) !void {
@@ -1194,7 +1205,39 @@ const Menu = struct {
         if (selected) |row| self.pos = std.mem.indexOfScalar(usize, self.matches[0..self.count], row) orelse self.pos;
     }
 
+    fn rememberedTreeQueryOriginal(self: *const Menu) ?usize {
+        const original = self.tree_query_original orelse return null;
+        if (self.count == 0 or (self.pos < self.count and self.matches[self.pos] == original)) return original;
+        return null;
+    }
+
+    fn restoreTreeQueryOriginal(self: *Menu, original: usize) void {
+        const nodes = self.tree orelse return;
+        if (self.count == 0) {
+            if (self.len != 0) self.tree_query_original = original;
+            return;
+        }
+
+        // Matches are already admitted preorder rows. Both the parent
+        // chain and the end of the candidate prefix only move backwards.
+        var row = original;
+        var end = self.count;
+        while (row < nodes.len) {
+            while (end != 0 and self.matches[end - 1] > row) end -= 1;
+            if (end == 0) return;
+            if (self.matches[end - 1] == row) {
+                self.pos = end - 1;
+                if (self.len != 0) self.tree_query_original = row;
+                return;
+            }
+            const parent = nodes[row].parent orelse return;
+            if (parent >= row) return;
+            row = parent;
+        }
+    }
+
     fn changeQueryLength(self: *Menu, next_len: usize) void {
+        const tree_original = self.rememberedTreeQueryOriginal();
         var anchor: ?usize = null;
         if (next_len != self.len) {
             if (self.activeProjectedFolds()) |folds| {
@@ -1208,6 +1251,7 @@ const Menu = struct {
         // Only the expiry of the new projected fold keeps a surviving
         // original through this edit. The normal query fallback is unchanged.
         if (anchor) |row| self.pos = std.mem.indexOfScalar(usize, self.matches[0..self.count], row) orelse self.pos;
+        if (tree_original) |row| self.restoreTreeQueryOriginal(row);
     }
 
     fn selectedTranscriptText(self: *const Menu) ?transcript_view.Original {
@@ -1514,8 +1558,16 @@ const Menu = struct {
                         if (self.tree != null and key.isTreeBranchChord()) continue;
                     }
                     switch (action) {
-                        .older => self.pos = if (self.pos == 0) self.count -| 1 else self.pos - 1,
-                        .newer => self.pos = if (self.pos + 1 >= self.count) 0 else self.pos + 1,
+                        .older => {
+                            const previous = self.pos;
+                            self.pos = if (self.pos == 0) self.count -| 1 else self.pos - 1;
+                            if (b == 0x10) self.rememberTreeQueryMove(previous);
+                        },
+                        .newer => {
+                            const previous = self.pos;
+                            self.pos = if (self.pos + 1 >= self.count) 0 else self.pos + 1;
+                            if (b == 0x0e) self.rememberTreeQueryMove(previous);
+                        },
                         .home, .buffer_home => self.pos = 0,
                         .end, .buffer_end => self.pos = self.count -| 1,
                         .reorder_up, .reorder_down => self.reorder(action == .reorder_up),
@@ -2339,6 +2391,101 @@ test "owned tree branch keys fold only admitted search rows and preserve the sel
     }
 }
 
+test "owned tree query keeps an explicitly moved original and never chooses hidden results" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const defaults = try keymap.Bindings.parse(a,
+        \\{"app.message.copy":"f9","tui.select.cancel":"f8"}
+    );
+    const rebound = try keymap.Bindings.parse(a,
+        \\{"app.message.copy":"f9","tui.select.down":"f6"}
+    );
+    const disabled = try keymap.Bindings.parse(a,
+        \\{"app.message.copy":"f9","tui.select.down":[]}
+    );
+    const labels = [_][]const u8{
+        "scan shared target loose",
+        "scan shared ancient",
+        "scan shared branch target",
+        "scan shared mid",
+        "scan shared leaf",
+        "scan shared elsewhere near",
+        "scan shared elsewhere far",
+    };
+    const original = [_]Node{
+        .{ .parent = null, .end = 1 },
+        .{ .parent = null, .end = 5, .user_turn = true },
+        .{ .parent = 1, .end = 5 },
+        .{ .parent = 2, .end = 5, .tool_result = true },
+        .{ .parent = 3, .end = 5, .user_turn = true },
+        .{ .parent = null, .end = 6 },
+        .{ .parent = null, .end = 7 },
+    };
+    const all: []const usize = &.{ 0, 1, 2, 3, 4, 5, 6 };
+    const focus = "scan" ++ ("\x1b[B" ** 4);
+    const copy_key = "\x1b[20~";
+    const cancel_key = "\x1b[19~";
+    for ([_]struct {
+        keys: []const u8,
+        query: []const u8,
+        picked: ?usize,
+        hits: []const usize = all,
+        bindings: ?*const keymap.Bindings = null,
+        initial: usize = 0,
+        owned: bool = true,
+        copied: bool = false,
+    }{
+        .{ .keys = focus ++ " shared\r", .query = "scan shared", .picked = 4 },
+        .{ .keys = focus ++ "!" ++ copy_key ++ "\r\x7f\r", .query = "scan", .picked = 4 },
+        .{ .keys = focus ++ "!" ++ copy_key ++ "\r\x03", .query = "scan!", .picked = null, .hits = &.{} },
+        .{ .keys = focus ++ " target\r", .query = "scan target", .picked = 2, .hits = &.{ 0, 2 } },
+        .{ .keys = focus ++ " elsewhere\r", .query = "scan elsewhere", .picked = 5, .hits = &.{ 5, 6 } },
+        .{ .keys = focus ++ "\x01 shared\r", .query = "scan shared", .picked = 0 },
+        .{ .keys = focus ++ "!" ++ cancel_key ++ "\r", .query = "", .picked = 0 },
+        .{ .keys = "scan\r", .query = "scan", .picked = 0, .initial = 4 },
+        .{ .keys = "leaf\x1b[5~\x7f\x7f\x7f\r", .query = "l", .picked = 0, .hits = &.{ 0, 4, 5, 6 } },
+        .{ .keys = "scan" ++ ("\x1b[17~" ** 4) ++ " shared\r", .query = "scan shared", .picked = 4, .bindings = &rebound },
+        .{ .keys = focus ++ " shared\r", .query = "scan shared", .picked = 0, .bindings = &disabled },
+        .{ .keys = focus ++ " shared\r", .query = "scan shared", .picked = 0, .owned = false },
+        .{ .keys = focus ++ " shared" ++ copy_key, .query = "scan shared", .picked = 4, .copied = true },
+    }) |scenario| {
+        const bindings = scenario.bindings orelse &defaults;
+        var rows = original;
+        var matches: [labels.len]usize = undefined;
+        var copied = false;
+        var menu: Menu = .{
+            .labels = &labels,
+            .matches = &matches,
+            .tree = &rows,
+            .picker_moves = bindings.picker_moves,
+            .tree_copy = .{ .bindings = bindings, .selected = &copied },
+            .direct_tree_filter_toggles = scenario.owned,
+        };
+        const payload = try std.mem.concat(a, u8, &.{ scenario.keys, "Z" });
+        var reader = Io.Reader.fixed(payload);
+        try t.expectEqual(scenario.picked, try menu.choose(a, &reader, null, 80, scenario.initial));
+        try t.expectEqual(scenario.copied, copied);
+        try t.expectEqualStrings(scenario.query, menu.query[0..menu.len]);
+        try t.expectEqualSlices(usize, scenario.hits, menu.matches[0..menu.count]);
+        try t.expectEqualDeep(original, rows);
+        try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
+
+        var output: [512]u8 = undefined;
+        var writer = Io.Writer.fixed(&output);
+        try menu.draw(&writer, 80);
+        if (scenario.picked) |row| {
+            var focus_line: [80]u8 = undefined;
+            const visible = try std.fmt.bufPrint(&focus_line, "\r\x1b[2K>   {s}", .{labels[row]});
+            try t.expect(std.mem.indexOf(u8, writer.buffered(), visible) != null);
+        } else {
+            try t.expect(std.mem.indexOf(u8, writer.buffered(), "[0/0] all Filter: scan!") != null);
+            try t.expect(std.mem.indexOf(u8, writer.buffered(), "\r\x1b[2K> ") == null);
+        }
+    }
+}
+
 test "tree segment projection skips hidden parents without folding search hits" {
     const t = std.testing;
     var nodes = [_]Node{
@@ -2379,6 +2526,154 @@ test "tree segment projection skips hidden parents without folding search hits" 
     menu.branchSegment(false);
     try t.expect(!nodes[2].folded);
     try t.expectEqual(@as(usize, 2), menu.count);
+}
+
+test "named tree branch motion arms query retention only on changed focus" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bound = try keymap.Bindings.parse(a,
+        \\{"app.tree.foldOrUp":"f5","app.tree.unfoldOrDown":"f6"}
+    );
+    const disabled = try keymap.Bindings.parse(a,
+        \\{"app.tree.foldOrUp":[],"app.tree.unfoldOrDown":[]}
+    );
+    const original = [_]Node{
+        .{ .parent = null, .end = 1 },
+        .{ .parent = null, .end = 4 },
+        .{ .parent = 1, .end = 3 },
+        .{ .parent = 1, .end = 4 },
+    };
+    const labels = [_][]const u8{ "needle shared earlier", "needle shared parent", "needle shared leaf", "needle shared sibling" };
+    const parent = "needle\x1b[B";
+    const child = parent ++ "\x1b[B";
+    const branch_up = "\x1b[15~";
+    const branch_down = "\x1b[17~";
+    const query_edit = " shared!\r\x7f";
+    for ([_]struct {
+        keys: []const u8,
+        focused: usize,
+        remembered: ?usize,
+        query: []const u8 = "needle shared",
+        owned: bool = true,
+        unbound: bool = false,
+        cancelled: bool = false,
+        folded: bool = false,
+    }{
+        .{ .keys = parent ++ branch_down ++ query_edit ++ "\r", .focused = 2, .remembered = 2 },
+        .{ .keys = child ++ branch_up ++ query_edit ++ "\r", .focused = 1, .remembered = 1 },
+        .{ .keys = child ++ branch_up ++ query_edit ++ "\x03", .focused = 1, .remembered = 1, .cancelled = true },
+        .{ .keys = parent ++ branch_down ++ query_edit ++ "\r", .focused = 0, .remembered = null, .owned = false },
+        .{ .keys = parent ++ "\x1b[1;5C" ++ query_edit ++ "\r", .focused = 1, .remembered = 1, .unbound = true },
+        .{ .keys = "leaf" ++ branch_down ++ "\x7f\x7f\x7f\r", .focused = 0, .remembered = null, .query = "l" },
+        .{ .keys = parent ++ branch_up ++ "\r", .focused = 1, .remembered = null, .query = "needle", .folded = true },
+    }) |scenario| {
+        const bindings = if (scenario.unbound) disabled else bound;
+        var nodes = original;
+        var indices: [labels.len]usize = undefined;
+        var branch_view: [labels.len]VisibleBranch = undefined;
+        var projected: [labels.len]bool = undefined;
+        var cancelled = false;
+        var menu: Menu = .{
+            .labels = &labels,
+            .tree = &nodes,
+            .matches = &indices,
+            .branch_view = &branch_view,
+            .projected_folds = &projected,
+            .tree_keys = bindings.tree_keys,
+            .picker_moves = bindings.picker_moves,
+            .direct_tree_filter_toggles = scenario.owned,
+            .owned_cancelled = &cancelled,
+        };
+        const bytes = try std.mem.concat(a, u8, &.{ scenario.keys, "Z" });
+        var reader = Io.Reader.fixed(bytes);
+        const picked: ?usize = if (scenario.cancelled) null else scenario.focused;
+        try t.expectEqual(picked, try menu.choose(a, &reader, null, 80, 0));
+        try t.expectEqual(scenario.cancelled, cancelled);
+        try t.expectEqualStrings(scenario.query, menu.query[0..menu.len]);
+        try t.expectEqual(scenario.remembered, menu.tree_query_original);
+        try t.expectEqual(@as(usize, if (scenario.folded) 2 else labels.len), menu.count);
+        try t.expectEqual(scenario.focused, menu.matches[menu.pos]);
+        try t.expectEqualDeep(original, nodes);
+        try t.expectEqualSlices(bool, &.{ false, scenario.folded, false, false }, &projected);
+        try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
+
+        var line_buf: [80]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&line_buf, "\r\x1b[2K> {s}{s}", .{
+            if (scenario.folded) "+ " else "  ",
+            labels[scenario.focused],
+        });
+        var output: [512]u8 = undefined;
+        var writer = Io.Writer.fixed(&output);
+        try menu.draw(&writer, 80);
+        try t.expect(std.mem.indexOf(u8, writer.buffered(), expected) != null);
+    }
+}
+
+test "owned tree raw Ctrl+N and Ctrl+P retain only an actual search move" {
+    const t = std.testing;
+    const a = t.allocator;
+    const labels = [_][]const u8{ "needle shared earlier", "needle shared x near", "needle shared x final q" };
+    const original = [_]Node{
+        .{ .parent = null, .end = 1 },
+        .{ .parent = null, .end = 2 },
+        .{ .parent = null, .end = 3 },
+    };
+    const down = "\x0e";
+    const up = "\x10";
+    const edit_through_empty = " shared!\r\x7f";
+    for ([_]struct {
+        keys: []const u8,
+        selected: usize,
+        remembered: ?usize = null,
+        query: []const u8 = "needle shared",
+        owned: bool = true,
+        cancelled: bool = false,
+    }{
+        .{ .keys = "needle" ++ down ++ edit_through_empty ++ "\r", .selected = 1, .remembered = 1 },
+        .{ .keys = "needle" ++ up ++ edit_through_empty ++ "\r", .selected = 2, .remembered = 2 },
+        .{ .keys = "needle" ++ down ++ down ++ up ++ edit_through_empty ++ "\r", .selected = 1, .remembered = 1 },
+        .{ .keys = "needle x" ++ up ++ down ++ "\x7f\r", .selected = 1, .remembered = 1, .query = "needle " },
+        .{ .keys = "needle q" ++ down ++ "\x7f\r", .selected = 0, .query = "needle " },
+        .{ .keys = "needle q" ++ up ++ "\x7f\r", .selected = 0, .query = "needle " },
+        .{ .keys = "needle!" ++ up ++ down ++ "\x7f\r", .selected = 0, .query = "needle" },
+        .{ .keys = down ++ "needle\r", .selected = 0, .query = "needle" },
+        .{ .keys = "needle\t\r", .selected = 1, .query = "needle" },
+        .{ .keys = "needle\t shared\r", .selected = 0 },
+        .{ .keys = "needle" ++ up ++ edit_through_empty ++ "\r", .selected = 0, .owned = false },
+        .{ .keys = "needle" ++ down ++ edit_through_empty ++ "\x03", .selected = 1, .remembered = 1, .cancelled = true },
+    }) |scenario| {
+        var nodes = original;
+        var indices: [labels.len]usize = undefined;
+        var cancelled = false;
+        var menu: Menu = .{
+            .labels = &labels,
+            .tree = &nodes,
+            .matches = &indices,
+            .direct_tree_filter_toggles = scenario.owned,
+            .owned_cancelled = &cancelled,
+        };
+        const bytes = try std.mem.concat(a, u8, &.{ scenario.keys, "Z" });
+        defer a.free(bytes);
+        var reader = Io.Reader.fixed(bytes);
+        const selected: ?usize = if (scenario.cancelled) null else scenario.selected;
+        try t.expectEqual(selected, try menu.choose(a, &reader, null, 80, 0));
+        try t.expectEqual(scenario.cancelled, cancelled);
+        try t.expectEqualStrings(scenario.query, menu.query[0..menu.len]);
+        try t.expectEqual(scenario.remembered, menu.tree_query_original);
+        try t.expectEqual(@as(usize, labels.len), menu.count);
+        try t.expectEqual(scenario.selected, menu.matches[menu.pos]);
+        try t.expectEqualDeep(original, nodes);
+        try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
+
+        var line_buf: [80]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&line_buf, "\r\x1b[2K>   {s}", .{labels[scenario.selected]});
+        var output: [512]u8 = undefined;
+        var writer = Io.Writer.fixed(&output);
+        try menu.draw(&writer, 80);
+        try t.expect(std.mem.indexOf(u8, writer.buffered(), expected) != null);
+    }
 }
 
 test "picker searches by original index, handles Unicode edits and ignores pasted keys" {

@@ -101,6 +101,41 @@ pub fn requestTerminalCopy(ctx: SlashContext, text: []const u8) !void {
         "No eligible plain text copied.");
 }
 
+fn assistantTerminalCopyText(sess: *const session_mod.Session) ?[]const u8 {
+    const space = @import("../agent/command_space.zig");
+    const clipboard = @import("../tui/clipboard.zig");
+    const transcript = @import("../agent/transcript.zig");
+
+    // Select once using the legacy displayed-text rule. A rejected authored
+    // view of the selected row must not substitute another answer.
+    var current = sess.lastEntryId();
+    while (current) |id| {
+        const row = sess.entry(id) orelse return null;
+        if (row.stopReason()) |reason| {
+            const displayed = space.trim(row.content);
+            if (displayed.len > 0) {
+                const authored = row.projected_assistant_rpc_text orelse return displayed;
+                if (authored.len > row.content.len or !clipboard.eligibleText(displayed)) return "";
+                var authored_view = row.*;
+                authored_view.content = authored;
+                if (transcript.hidden(row) != null or transcript.hidden(&authored_view) != null) return "";
+
+                const text = space.trim(authored);
+                if (!clipboard.eligibleText(text)) return "";
+
+                var display_view = row.*;
+                display_view.content = displayed;
+                authored_view.content = text;
+                if (transcript.hidden(&display_view) != null or transcript.hidden(&authored_view) != null) return "";
+                return text;
+            }
+            if (reason == .stop and !row.is_error) return null;
+        }
+        current = row.parent_id;
+    }
+    return null;
+}
+
 pub const TreeReviewCommand = struct {
     kind: Kind,
     target: ?[]const u8,
@@ -530,10 +565,17 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     }
     if (std.mem.eql(u8, cmd, "compact")) {
         const before = ctx.sess.entries.items.len;
-        if (ctx.store) |store| {
-            _ = try compaction.compactStored(store, ctx.io, .{ .focus = arg }, 0);
-        } else try compaction.compact(ctx.sess, .{ .focus = arg });
-        const changed = ctx.sess.entries.items.len != before;
+        const changed = compact: {
+            const reporter = ctx.program_status;
+            if (reporter) |status| status.report(.working);
+            errdefer if (reporter) |status| status.report(.failed);
+            if (ctx.store) |store| {
+                _ = try compaction.compactStored(store, ctx.io, .{ .focus = arg }, 0);
+            } else try compaction.compact(ctx.sess, .{ .focus = arg });
+            const did_change = ctx.sess.entries.items.len != before;
+            if (reporter) |status| status.report(if (did_change) .done else .idle);
+            break :compact did_change;
+        };
         try tui_render.printLine(ctx.io, if (!changed) "No safe compaction needed." else if (arg.len == 0) "Session compacted." else "Session compacted with local keyword focus.");
         if (changed and ctx.local_compaction_notice) try tui_render.printLine(ctx.io, @import("notices.zig").compaction_note);
         return .handled;
@@ -768,7 +810,11 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
         return .handled;
     }
     if (std.mem.eql(u8, cmd, "copy")) {
-        if (ctx.sess.lastAssistantText()) |t| {
+        const selected = if (ctx.terminal_clipboard and ctx.local_fullscreen and std.mem.eql(u8, line, "/copy"))
+            assistantTerminalCopyText(ctx.sess)
+        else
+            ctx.sess.lastAssistantText();
+        if (selected) |t| {
             if (ctx.terminal_clipboard) try requestTerminalCopy(ctx, t) else try tui_render.printLine(ctx.io, t);
         } else {
             try tui_render.printLine(ctx.io, "(no assistant message yet)");

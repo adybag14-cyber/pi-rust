@@ -16,15 +16,20 @@ pub fn allowed(terminal: bool, opt_in: ?[]const u8, kind: ?[]const u8, remote_or
         !std.mem.startsWith(u8, term, "tmux");
 }
 
-fn encoded(a: std.mem.Allocator, text: []const u8) !?[]u8 {
-    if (text.len == 0 or text.len > max_text_bytes) return null;
-    const view = std.unicode.Utf8View.init(text) catch return null;
+pub fn eligibleText(text: []const u8) bool {
+    if (text.len == 0 or text.len > max_text_bytes) return false;
+    const view = std.unicode.Utf8View.init(text) catch return false;
     var chars = view.iterator();
     while (chars.nextCodepoint()) |cp| {
         if ((cp < 0x20 and cp != '\n' and cp != '\r' and cp != '\t') or
             (cp >= 0x7f and cp <= 0x9f) or (cp >= 0x202a and cp <= 0x202e) or
-            (cp >= 0x2066 and cp <= 0x2069)) return null;
+            (cp >= 0x2066 and cp <= 0x2069)) return false;
     }
+    return true;
+}
+
+fn encoded(a: std.mem.Allocator, text: []const u8) !?[]u8 {
+    if (!eligibleText(text)) return null;
     const encoder = std.base64.standard.Encoder;
     const size = encoder.calcSize(text.len);
     const out = try a.alloc(u8, start.len + size + end.len);
