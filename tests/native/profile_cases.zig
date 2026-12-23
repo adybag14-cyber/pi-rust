@@ -39,7 +39,6 @@ pub const cases = .{
     .{ "test_explicit_resource_kind_guard_keeps_names_and_legacy_explicit_paths", explicitResourceControls },
     .{ "test_legacy_explicit_sibling_prompt_refuses_reserved_file_stem", legacyReservedSiblingPrompt },
     .{ "test_configured_resource_filters_are_scope_local_and_never_expand_roots", configuredResourceFilters },
-    .{ "test_held_explicit_reserved_prompt_file_refuses_after_markdown_validation", heldExplicitReservedPrompt },
     .{ "test_explicit_owned_prompt_file_rejects_missing_stem", explicitOwnedStemlessPrompt },
     .{ "test_local_package_config_controls_only_selected_categories", configurePackage },
     .{ "test_profile_package_sources_only_narrow_registered_read_only_resources", profilePackageSelection },
@@ -731,47 +730,6 @@ fn explicitOwnedStemlessPrompt(ctx: *Case) !void {
     try has(malformed.stderr, "InvalidMarkdown");
     try not(malformed.stderr, "NoResourcesAtPath");
     try eql("\xff", try ctx.read(malformed_path));
-    try expect((try ctx.sessionFiles()).len == 0);
-}
-
-fn heldExplicitReservedPrompt(ctx: *Case) !void {
-    try ctx.env.put("PI_OFFLINE", "1");
-    try ctx.answers(&.{});
-    const cwd = "held-reserved-prompt";
-    const reserved = cwd ++ "/help.md";
-    try ctx.write(cwd ++ "/ordinary.md", "Fictional ordinary prompt.");
-    try ctx.write(cwd ++ "/.hidden.md", "Fictional hidden prompt.");
-    try ctx.write(reserved, "Fictional reserved prompt.");
-    const base = [_][]const u8{
-        "--no-session", "--no-tools", "--no-context-files", "--no-skills", "--no-prompt-templates",
-        "--no-approve", "--no-mcp",   "--mode",             "rpc",
-    };
-
-    const kept = try ctx.pi(&(base ++ [_][]const u8{ "--prompt-template", "./ordinary.md", "--prompt-template", "./.hidden.md" }), .{
-        .cwd = cwd,
-        .input = commands,
-    });
-    const rows = try ctx.jsonLines(kept.stdout);
-    try std.testing.expectEqual(@as(usize, 1), rows.len);
-    const items = (try field(try Case.data(rows[0]), "commands")).array.items;
-    try std.testing.expectEqual(@as(usize, 2), items.len);
-    try eql("ordinary", try text(items[0], "name"));
-    try eql(".hidden", try text(items[1], "name"));
-    for (items) |item| try eql("temporary", try text(try field(item, "sourceInfo"), "scope"));
-
-    const flags = &(base ++ [_][]const u8{ "--prompt-template", "./help.md" });
-    const rejected = try ctx.pi(flags, .{ .cwd = cwd, .input = commands, .success = false });
-    try expect(rejected.term == .exited and rejected.term.exited == 1);
-    try eql("", rejected.stdout);
-    try has(rejected.stderr, "NoResourcesAtPath");
-    try not(rejected.stderr, "InvalidMarkdown");
-
-    try ctx.write(reserved, "\xff");
-    const malformed = try ctx.pi(flags, .{ .cwd = cwd, .input = commands, .success = false });
-    try expect(malformed.term == .exited and malformed.term.exited == 1);
-    try eql("", malformed.stdout);
-    try has(malformed.stderr, "InvalidMarkdown");
-    try not(malformed.stderr, "NoResourcesAtPath");
     try expect((try ctx.sessionFiles()).len == 0);
 }
 

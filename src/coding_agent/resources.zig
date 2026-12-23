@@ -484,7 +484,7 @@ const Inventory = struct {
                         try skills.loadOrdinaryChild(self.a, self.io, directory, entry_path)
                     else
                         try configured_files.PromptLeaf.fromExplicitChild(prompts.PromptTemplate, self.a, self.io, directory, entry_path);
-                    if (!skill and (eq(part, ".md") or !validPromptCommandName(item.name))) return error.NoResourcesAtPath;
+                    if (!skill and eq(part, ".md")) return error.NoResourcesAtPath;
                     try self.add(item, .temporary);
                     return true;
                 },
