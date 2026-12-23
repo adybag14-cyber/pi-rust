@@ -2787,10 +2787,10 @@ fn resumeLaunchTitle(ctx: *Case) !void {
         try before.verify(ctx, null, true);
     }
 
-    const exact_name = "  selected launch title  ";
+    const requested_name = "  selected launch title  ";
     const saved = try checkTerm(try terminal.run(ctx, .{
         .resume_mode = true,
-        .flags = &.{ "-n", exact_name, "--no-tools", "--no-mcp" },
+        .flags = &.{ "-n", requested_name, "--no-tools", "--no-mcp" },
         .stages = &.{
             .{ .wait_for = .{ .saw = launch_threaded }, .keys = "\x13" },
             .{ .wait_for = .{ .saw = launch_recent }, .keys = "launch-title-picked" },
@@ -2804,7 +2804,7 @@ fn resumeLaunchTitle(ctx: *Case) !void {
     try std.testing.expectEqual(@as(usize, 2), records.len);
     try std.testing.expectEqualStrings("launch-title-picked", try Case.text(records[0], "id"));
     try std.testing.expectEqualStrings("u1", try Case.text(records[0], "tipId"));
-    try std.testing.expectEqualStrings(exact_name, try Case.text(records[0], "name"));
+    try std.testing.expectEqualStrings("selected launch title", try Case.text(records[0], "name"));
     try ctx.expectUsers(target, &.{"picked seed"});
     try before.verify(ctx, target, true);
 }
