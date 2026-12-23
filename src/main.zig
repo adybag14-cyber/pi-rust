@@ -332,6 +332,7 @@ fn start(init: std.process.Init) !void {
         break :blk false;
     };
     const output_terminal = Io.File.stdout().isTty(io) catch false;
+    const explicit_print = cli.print and !cli.prompt_sequence;
     const redirected = redirectMode(input_terminal, output_terminal, cli.interactive or cli.mode == .rpc);
     const interactive_terminal = input_terminal and output_terminal and
         !std.mem.eql(u8, environ.get("TERM") orelse "", "dumb");
@@ -728,6 +729,23 @@ fn start(init: std.process.Init) !void {
     var owned_context: ?[]u8 = null;
     defer if (owned_context) |p| gpa.free(p);
 
+    const fresh_collected_print = explicit_print and cli.mode == .text and !cli.stream and !cli.verbose and
+        cli.no_session and cli.name == null and cli.session == null and cli.session_id == null and
+        cli.session_leaf == null and cli.fork == null and !cli.continue_session and !cli.resume_session and
+        !cli.report_output_cutoff and cli.prompt_templates.items.len == 0 and cli.skills.items.len == 0 and
+        cli.system_prompt == null and cli.append_system_prompt.items.len == 0 and
+        cli.tools == null and !(cli.approve orelse false);
+    const EmptyPrintFile = struct {
+        label: []const u8,
+        literal: ?[]const u8 = null,
+
+        fn asciiLine(text: []const u8) bool {
+            for (text) |byte| if (byte < ' ' or byte > '~') return false;
+            return true;
+        }
+    };
+    var empty_print_file: ?EmptyPrintFile = null;
+
     // Explicit attachments must not silently disappear.
     const block_images = cli.no_images or settings.block_images or provider.scopedText();
     const model_blocks_images = coding.models.blocksImages(available, ref.id);
@@ -750,6 +768,19 @@ fn start(init: std.process.Init) !void {
         if (!std.unicode.utf8ValidateSlice(data) or std.mem.indexOfScalar(u8, data, 0) != null) return error.BinaryAttachmentNotSupported;
         try text_budget.add("File :\n".len + located.spelling.len + data.len);
         const labeled = try std.fmt.allocPrint(arena, "File {s}:\n{s}", .{ located.spelling, data });
+        if (fresh_collected_print and cli.file_args.items.len == 1 and data.len == 0 and
+            EmptyPrintFile.asciiLine(located.spelling) and
+            std.ascii.eqlIgnoreCase(std.fs.path.extension(located.spelling), ".txt"))
+        {
+            if (cli.messages.items.len == 0) {
+                empty_print_file = .{ .label = labeled };
+            } else if (cli.messages.items.len == 1) {
+                const literal = cli.messages.items[0];
+                const trimmed = std.mem.trim(u8, literal, " ");
+                if (trimmed.len != 0 and trimmed[0] != '/' and EmptyPrintFile.asciiLine(literal))
+                    empty_print_file = .{ .label = labeled, .literal = literal };
+            }
+        }
         try cli.messages.append(arena, labeled);
     }
 
@@ -1018,11 +1049,37 @@ fn start(init: std.process.Init) !void {
         return;
     }
 
+    // Fresh, stateless collected print has no final answer when no input was
+    // supplied. An explicit blank token still goes through prompt validation.
+    if (fresh_collected_print and cli.messages.items.len == 0 and
+        cli.file_args.items.len == 0 and agent_cfg.input_images.len == 0)
+    {
+        return;
+    }
+
     // Validate the entire sequence before issuing even one model call.
-    const prompts: []const []const u8 = if (cli.print or cli.mode == .json)
+    var prompts: []const []const u8 = if (cli.print or cli.mode == .json)
         try preparePrompts(arena, &live, vendor, cli.messages.items, sequence, max_turns, initial_template_at_front)
     else
         &.{};
+
+    var literal_print_prompt: [1][]const u8 = undefined;
+    if (empty_print_file) |file| {
+        if (prompts.len == 1) {
+            // Keep the old byte budget and validate the entire original prompt.
+            // Omit only the known empty label in the exact literal join.
+            const prepared = prompts[0];
+            if (file.literal) |literal| {
+                if (prepared.len == literal.len + 1 + file.label.len and
+                    std.mem.startsWith(u8, prepared, literal) and prepared[literal.len] == ' ' and
+                    std.mem.eql(u8, prepared[literal.len + 1 ..], file.label))
+                {
+                    literal_print_prompt = .{literal};
+                    prompts = &literal_print_prompt;
+                }
+            } else if (std.mem.eql(u8, prepared, file.label)) return;
+        }
+    }
 
     if (responses_cutoff_cap) |cap| {
         if (prompts.len != 1) return error.ExpectedChatOutputCutoff;
@@ -1081,6 +1138,10 @@ fn start(init: std.process.Init) !void {
     }
 
     if (prompts.len != 0) {
+        // A collected script reports one final answer; its no-tools runs
+        // have no verbose tool output to show between prompts.
+        const collected_script = cli.prompt_sequence and prompts.len > 1 and cli.mode == .text and !cli.stream;
+        const verbose_print = cli.verbose and !collected_script;
         for (prompts, 0..) |prompt, i| {
             if (agent_cfg.max_turns == 0) return error.TurnLimit;
             if (i != 0) agent_cfg.input_images = &.{};
@@ -1115,7 +1176,7 @@ fn start(init: std.process.Init) !void {
                 }
             }
             var json = coding.modes.JsonEmitter{ .io = io };
-            var plain = coding.modes.PrintEmitter{ .io = io, .verbose = cli.verbose, .stream = cli.stream };
+            var plain = coding.modes.PrintEmitter{ .io = io, .verbose = verbose_print, .stream = cli.stream };
             var result = if (cli.mode == .json)
                 try coding.modes.runVisible(gpa, io, cwd, client, &store, prompt, agent_cfg, &json)
             else
@@ -1131,7 +1192,7 @@ fn start(init: std.process.Init) !void {
             defer result.deinit(gpa);
             agent_cfg.max_turns -|= result.turns;
             if (result.hit_turn_limit) return error.TurnLimit;
-            if (i + 1 == prompts.len and cli.mode == .text and !cli.stream and !cli.verbose)
+            if (i + 1 == prompts.len and cli.mode == .text and !cli.stream and !verbose_print)
                 try tui.render.printLine(io, result.final_text);
         }
         return;
@@ -1233,7 +1294,8 @@ fn start(init: std.process.Init) !void {
     const clipboard_image_consent = tui.clipboard.imagePasteAllowed(local_fullscreen_terminal, environ.get("PI_CLIPBOARD_IMAGE"), environ.get("TERM"), false);
     if (cli.messages.items.len > 0) {
         const prompt = try expandInitialPrompt(&live, arena, try joinMessages(arena, cli.messages.items), vendor, initial_template_at_front);
-        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
+        const startup_assistant_pad = presentation.collectedAssistantOutputPad(&settings, local_fullscreen_terminal and screen_open and paste_enabled and !agent_cfg.stream and !agent_cfg.verbose, output_pad);
+        try runOne(gpa, io, cwd, client, &store, prompt, agent_cfg, agent_cfg.verbose, fullscreen and settings.terminal_progress, code_indent, startup_assistant_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
         agent_cfg.input_images = &.{};
         try store.save(io);
     }
@@ -1360,6 +1422,7 @@ fn start(init: std.process.Init) !void {
             settings.project_output_pad orelse (presentation.output_pad orelse false)
         else
             output_pad;
+        const turn_assistant_pad = presentation.collectedAssistantOutputPad(&settings, local_collected_output and !agent_cfg.verbose, turn_output_pad);
         // Local non-verbose turns share the committed owner indent.
         const turn_code_indent = if (local_fullscreen_terminal and !agent_cfg.verbose)
             presentation.codeBlockIndent(settings.project_markdown_code_indent)
@@ -1403,7 +1466,7 @@ fn start(init: std.process.Init) !void {
                 defer attachment.clear(gpa);
                 var with_attachment = agent_cfg;
                 with_attachment.input_images = attachment.view();
-                try runOne(gpa, io, cwd, client, &store, value, with_attachment, agent_cfg.verbose, turn_progress, turn_code_indent, turn_output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
+                try runOne(gpa, io, cwd, client, &store, value, with_attachment, agent_cfg.verbose, turn_progress, turn_code_indent, turn_assistant_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
                 try store.save(io);
             } else {
                 try tui.render.printLine(io, if (attachment.hasImage()) "One PNG is staged." else "No PNG is staged.");
@@ -1418,7 +1481,7 @@ fn start(init: std.process.Init) !void {
                     defer gpa.free(held);
                     // The held text is data; never reparse a slash command
                     // or automatically replay an attempted provider message.
-                    try runOne(gpa, io, cwd, client, &store, held, agent_cfg, agent_cfg.verbose, turn_progress, turn_code_indent, turn_output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
+                    try runOne(gpa, io, cwd, client, &store, held, agent_cfg, agent_cfg.verbose, turn_progress, turn_code_indent, turn_assistant_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
                     try store.save(io);
                     try follow_up_drafts.afterDispatch(gpa, sess.id, sess.tip_id);
                 } else try tui.render.printLine(io, "No follow-up draft is queued.");
@@ -1459,7 +1522,10 @@ fn start(init: std.process.Init) !void {
                 .pad_collected_reports = local_collected_output and turn_output_pad,
                 .mcp_disabled = cli.no_mcp,
                 .bindings = &keymap,
-                .transcript_scrollbar = settings.transcript_scrollbar,
+                .transcript_scrollbar = presentation.transcriptScrollbar(
+                    &settings,
+                    local_fullscreen_terminal and screen_open and paste_enabled and agent_dir != null,
+                ),
                 .transcript_wheel = settings.transcript_wheel,
                 .transcript_wheel_accelerate = !local_mac_terminal,
                 .collapse_changelog = presentation.collapseChangelog(
@@ -1521,7 +1587,7 @@ fn start(init: std.process.Init) !void {
         }
 
         // agent_cfg is var; by-value copy picks up /reload and /model side effects on prompts.
-        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, turn_progress, turn_code_indent, turn_output_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
+        try runOne(gpa, io, cwd, client, &store, if (input.literal) input.text else expanded orelse trimmed, agent_cfg, agent_cfg.verbose, turn_progress, turn_code_indent, turn_assistant_pad, terminal_links, interactive_terminal and presentation.mermaid == .final, interactive_terminal and presentation.mermaid == .streaming, program_status, usage_notices);
         try store.save(io);
     }
 

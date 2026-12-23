@@ -30,9 +30,11 @@ pub const cases = .{
     .{ "test_interactive_png_requires_staging_then_an_explicit_single_send", explicitTerminalAttachment },
     .{ "test_clipboard_image_chord_without_consent_keeps_the_draft", deniedClipboardImageKeepsDraft },
     .{ "test_posix_streamed_markdown_indent_reload_commits_owner_value_and_keeps_last_good", reloadStreamedMarkdownIndent },
+    .{ "test_local_fullscreen_collected_assistant_default_padding_survives_reload", defaultCollectedAssistantPad },
     .{ "test_terminal_output_padding_applies_to_collected_assistant_lines_only", assistantOutputPad },
     .{ "test_local_fullscreen_output_padding_reload_preserves_last_good_and_project_override", reloadCollectedOutputPad },
     .{ "test_local_fullscreen_output_padding_decorates_only_eligible_collected_reports", collectedReportPadding },
+    .{ "test_posix_fullscreen_transcript_scrollbar_reload_preserves_owned_search_paint", reloadOwnedTranscriptScrollbar },
     .{ "test_terminal_hyperlinks_only_link_visible_collected_profile_targets", assistantVisibleLinks },
     .{ "test_posix_fullscreen_editor_padding_reload_changes_only_the_next_owned_composer", reloadOwnedEditorPadding },
     .{ "test_fullscreen_editor_padding_does_not_change_input", editorPadding },
@@ -3814,6 +3816,84 @@ fn terminalEnvironmentFlags(ctx: *Case) !void {
     try Case.absent(redirected.stdout, target);
 }
 
+fn defaultCollectedAssistantPad(ctx: *Case) !void {
+    const profile = "agent/settings.json";
+    const omitted = "{}";
+    const malformed = "{\"outputPad\":true}";
+    const explicit_zero = "{\"outputPad\":0}";
+    const startup = "owner default padding begins";
+    const kept = "owner default padding survived";
+    const disabled = "owner padding explicitly disabled";
+    const restored = "owner default padding restored";
+    const sent_bad = "owned malformed padding sent";
+    const sent_zero = "owned zero padding sent";
+    const sent_omitted = "owned omitted padding sent";
+
+    const Fixture = struct {
+        fn reply(c: *Case, value: []const u8) !Case.Json {
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{ .content = value }, .{}));
+        }
+
+        fn replaceProfile(c: *Case, path: []const u8, value: []const u8) !Case.Json {
+            return c.parse(try std.json.Stringify.valueAlloc(c.a, .{ .tool_calls = .{
+                .{ .id = "owner-default-pad", .name = "write", .arguments = .{ .path = path, .content = value } },
+            } }, .{}));
+        }
+    };
+
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write(profile, omitted);
+    try ctx.answersValue([_]Case.Json{
+        try Fixture.reply(ctx, startup),
+        try Fixture.replaceProfile(ctx, profile, malformed),
+        try Fixture.reply(ctx, sent_bad),
+        try Fixture.reply(ctx, kept),
+        try Fixture.replaceProfile(ctx, profile, explicit_zero),
+        try Fixture.reply(ctx, sent_zero),
+        try Fixture.reply(ctx, disabled),
+        try Fixture.replaceProfile(ctx, profile, omitted),
+        try Fixture.reply(ctx, sent_omitted),
+        try Fixture.reply(ctx, restored),
+    });
+    const output = try stripSgr(ctx, try checkTerm(try terminal.run(ctx, .{
+        .no_session = true,
+        .flags = &.{ "--approve", "--tools", "write" },
+        .timeout_ms = 19000,
+        .stages = &.{
+            .{ .keys = "show initial reply\r" },
+            .{ .wait_for = .{ .saw = startup }, .keys = "stage malformed owner option\r" },
+            .{ .wait_for = .{ .saw = sent_bad }, .keys = "/reload\r" },
+            .{ .wait_for = .{ .saw = "Reloaded:" }, .keys = "show retained reply\r" },
+            .{ .wait_for = .{ .saw = kept }, .keys = "stage zero owner option\r" },
+            .{ .wait_for = .{ .saw = sent_zero }, .keys = "/reload\r" },
+            .{ .wait_for = .{ .saw = "Reloaded:" }, .keys = "show unpadded reply\r" },
+            .{ .wait_for = .{ .saw = disabled }, .keys = "stage omitted owner option\r" },
+            .{ .wait_for = .{ .saw = sent_omitted }, .keys = "/reload\r" },
+            .{ .wait_for = .{ .saw = "Reloaded:" }, .keys = "show restored reply\r" },
+            .{ .wait_for = .{ .saw = restored }, .keys = "/quit\r" },
+        },
+    })));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, output, "Reloaded:"));
+    for ([_][]const u8{ startup, kept, restored }) |witness| {
+        try Case.contains(output, try std.fmt.allocPrint(ctx.a, " {s}", .{witness}));
+        try Case.absent(output, try std.fmt.allocPrint(ctx.a, "  {s}", .{witness}));
+    }
+    try Case.contains(output, disabled);
+    try Case.absent(output, " " ++ disabled);
+    if (comptime builtin.os.tag != .windows) {
+        try std.testing.expect(std.mem.indexOf(u8, output, " " ++ restored ++ " \r\n") != null or
+            std.mem.indexOf(u8, output, " " ++ restored ++ " \n") != null);
+    }
+    try std.testing.expectEqualStrings(omitted, try ctx.read(profile));
+
+    const pipe_reply = "owner default pipe first\nowner default pipe second";
+    try ctx.answers(&.{pipe_reply});
+    const plain = try ctx.pi(&.{ "--no-session", "-i", "--tui-mode", "fullscreen" }, .{ .input = "pipe witness\n/quit\n" });
+    try Case.contains(plain.stdout, pipe_reply);
+    try Case.absent(plain.stdout, "\n owner default pipe second");
+}
+
 fn assistantOutputPad(ctx: *Case) !void {
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
@@ -4143,6 +4223,153 @@ fn collectedReportPadding(ctx: *Case) !void {
     try std.testing.expectEqualStrings(enabled, try ctx.read(profile));
     try std.testing.expectEqualStrings("{}", try ctx.read(project));
     try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+}
+
+fn reloadOwnedTranscriptScrollbar(ctx: *Case) !void {
+    // This asserts the raw clear-row boundary and the first actual painted row.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const Update = struct { value: []const u8, request: []const u8, id: []const u8, done: []const u8 };
+    const Phase = struct {
+        query: []const u8,
+        rail: bool,
+        update: ?Update = null,
+        reload: bool = false,
+    };
+    const Fixture = struct {
+        const Stage = @import("terminal_drive.zig").Stage;
+        const profile = "agent/settings.json";
+        const project = ".pi/settings.json";
+        const initial = "{\"fullscreenScrollbar\":\"hidden\"}";
+        const original_user = "fictional rail source prompt";
+        const original_answer = "qrail-init qrail-pend qrail-now qrail-last qrail-omit";
+        const sibling = "rail fixture private sibling";
+        const archive_bytes = "{\"type\":\"header\",\"id\":\"owned-scrollbar\",\"cwd\":\".\",\"tipId\":\"m2\",\"next_seq\":4}\n" ++
+            "{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"role\":\"user\",\"content\":\"" ++ original_user ++ "\"}\n" ++
+            "{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"m1\",\"role\":\"assistant\",\"content\":\"" ++ original_answer ++ "\"}\n" ++
+            "{\"type\":\"message\",\"id\":\"m3\",\"parentId\":\"m1\",\"role\":\"assistant\",\"content\":\"" ++ sibling ++ "\"}\n";
+        const clear = "\r\x1b[2K";
+        const query_head = clear ++ "  [1/1] Search: ";
+        const excerpt = "[m2] assistant excerpt:";
+
+        fn appendWrite(c: *Case, replies: *std.ArrayList(Case.Json), update: Update) !void {
+            try replies.append(c.a, try c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .tool_calls = .{.{ .id = update.id, .name = "write", .arguments = .{ .path = profile, .content = update.value } }},
+                .expect = .{ .streaming = false, .last_contains = update.request },
+            }, .{})));
+            const receipt = try std.fmt.allocPrint(c.a, "Wrote {d} bytes to agent/settings.json", .{update.value.len});
+            try replies.append(c.a, try c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .content = update.done,
+                .expect = .{ .streaming = false, .last_contains = receipt, .last_tool_call_id = update.id, .last_is_error = false },
+            }, .{})));
+        }
+
+        fn advance(output: *[]const u8, marker: []const u8) !void {
+            try Case.contains(output.*, marker);
+            output.* = output.*[std.mem.indexOf(u8, output.*, marker).? + marker.len ..];
+        }
+
+        fn line(output: *[]const u8) ![]const u8 {
+            const end = std.mem.indexOfScalar(u8, output.*, '\n') orelse return error.MissingScrollbarFixtureLine;
+            const bytes = output.*[0..end];
+            output.* = output.*[end + 1 ..];
+            // The owned POSIX PTY may apply ONLCR; strip that single CR only.
+            return if (std.mem.endsWith(u8, bytes, "\r")) bytes[0 .. bytes.len - 1] else bytes;
+        }
+
+        fn drive(c: *Case, archive: []const u8, project_bytes: []const u8, phases: []const Phase) !void {
+            const t = std.testing;
+            try c.write(profile, initial);
+            try c.write(project, project_bytes);
+            try c.write(archive, archive_bytes);
+            var stages: std.ArrayList(Stage) = .empty;
+            var replies: std.ArrayList(Case.Json) = .empty;
+            var users: std.ArrayList([]const u8) = .empty;
+            try users.append(c.a, original_user);
+            var reloads: usize = 0;
+            var profile_after: []const u8 = initial;
+            for (phases) |phase| {
+                if (phase.update) |update| {
+                    try appendWrite(c, &replies, update);
+                    try users.append(c.a, update.request);
+                    profile_after = update.value;
+                    const submit = try std.fmt.allocPrint(c.a, "{s}\r", .{update.request});
+                    try stages.append(c.a, .{ .wait_for = .prompt, .keys = submit });
+                }
+                if (phase.reload) {
+                    try stages.append(c.a, .{ .wait_for = .prompt, .keys = "/reload\r" });
+                    reloads += 1;
+                }
+                const header = try std.fmt.allocPrint(c.a, "{s}{s}", .{ query_head, phase.query });
+                try stages.appendSlice(c.a, &.{
+                    .{ .wait_for = .prompt, .keys = "/session search\r" },
+                    .{ .wait_for = .{ .saw = "] Search: " }, .keys = phase.query },
+                    .{ .wait_for = .{ .saw = header }, .keys = "\r" },
+                });
+            }
+            try stages.append(c.a, .{ .wait_for = .prompt, .keys = "/quit\r" });
+            try c.answersValue(replies.items);
+            const output = try checkTerm(try terminal.run(c, .{
+                .session = archive,
+                .flags = &.{ "--approve", "--tools", "write" },
+                .stages = stages.items,
+            }));
+            var rest = output;
+            for (phases) |phase| {
+                if (phase.update) |update| try advance(&rest, update.done);
+                if (phase.reload) try advance(&rest, "Reloaded:");
+                const header = try std.fmt.allocPrint(c.a, "{s}{s}", .{ query_head, phase.query });
+                try advance(&rest, header);
+                try t.expectEqualStrings("", try line(&rest));
+                const painted = if (phase.rail)
+                    clear ++ "> # assistant: " ++ original_answer
+                else
+                    clear ++ "> assistant: " ++ original_answer;
+                try t.expectEqualStrings(painted, try line(&rest));
+                try advance(&rest, excerpt);
+                try t.expectEqualStrings("", try line(&rest));
+                try t.expectEqualStrings(original_answer, try line(&rest));
+            }
+            try t.expectEqual(phases.len, std.mem.count(u8, output, excerpt));
+            try t.expectEqual(reloads, std.mem.count(u8, output, "Reloaded:"));
+            try Case.absent(output, sibling);
+            try c.expectUsers(archive, users.items);
+            const saved = try c.jsonLines(try c.read(archive));
+            const selected = try c.pick(saved, "id", "m2");
+            try t.expectEqual(@as(usize, 1), selected.len);
+            try t.expectEqualStrings("m1", try Case.text(selected[0], "parentId"));
+            try t.expectEqualStrings("assistant", try Case.text(selected[0], "role"));
+            try t.expectEqualStrings(original_answer, try Case.text(selected[0], "content"));
+            try t.expectEqualStrings(profile_after, try c.read(profile));
+            try t.expectEqualStrings(project_bytes, try c.read(project));
+            try t.expectEqual(@as(usize, 0), (try c.sessionFiles()).len);
+        }
+    };
+
+    const enable: Update = .{ .value = "{\"fullscreenScrollbar\":\"always\"}", .request = "write fictional rail on", .id = "rail-on", .done = "fictional rail change written" };
+    const bad: Update = .{ .value = "{\"fullscreenScrollbar\":\"never\"}", .request = "write fictional rail mistake", .id = "rail-invalid", .done = "fictional rail mistake written" };
+    const omit: Update = .{ .value = "{}", .request = "write fictional rail default", .id = "rail-omit", .done = "fictional rail default written" };
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+    for ([_][]const u8{ "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "TMUX", "STY" }) |key| _ = ctx.env.swapRemove(key);
+    try Fixture.drive(ctx, "rail-owned.jsonl", "{}", &.{
+        .{ .query = "qrail-init", .rail = false },
+        .{ .query = "qrail-pend", .rail = false, .update = enable },
+        .{ .query = "qrail-now", .rail = true, .reload = true },
+        .{ .query = "qrail-last", .rail = true, .update = bad, .reload = true },
+        .{ .query = "qrail-omit", .rail = false, .update = omit, .reload = true },
+    });
+
+    const startup_only = [_]Phase{
+        .{ .query = "qrail-init", .rail = false },
+        .{ .query = "qrail-now", .rail = false, .update = enable, .reload = true },
+    };
+    try Fixture.drive(ctx, "rail-project.jsonl", "{\"fullscreenScrollbar\":\"auto\"}", &startup_only);
+    // Exercise the existing not-locally-owned gate; no SSH client is launched.
+    try ctx.env.put("SSH_CONNECTION", "inert-scrollbar-fixture");
+    defer _ = ctx.env.swapRemove("SSH_CONNECTION");
+    try Fixture.drive(ctx, "rail-unowned.jsonl", "{}", &startup_only);
 }
 
 fn assistantVisibleLinks(ctx: *Case) !void {

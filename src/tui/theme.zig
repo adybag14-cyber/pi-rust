@@ -240,8 +240,11 @@ pub const Registry = struct {
     fn loadFile(self: *Registry, io: Io, dir: Io.Dir, path: []const u8, origin: Origin) !void {
         try self.reserveFile();
         const stat = try dir.statFile(io, path, .{ .follow_symlinks = false });
-        if (stat.kind != .file) return error.ExpectedThemeFile;
-        const json = try dir.readFileAlloc(io, path, self.arena, .limited(max_file_size));
+        if (stat.kind != .file or !std.ascii.endsWithIgnoreCase(path, ".json")) return error.ExpectedThemeFile;
+        // The reader cutoff is exclusive; reserve one EOF byte without
+        // admitting a palette beyond the documented limit.
+        const json = try dir.readFileAlloc(io, path, self.arena, .limited(max_file_size + 1));
+        if (json.len > max_file_size) return error.StreamTooLong;
         try self.applyFile(json, origin);
     }
 
@@ -249,7 +252,9 @@ pub const Registry = struct {
         var captured: PaletteDepth = undefined;
         const capture = if (self.depth_slots != null) &captured else null;
         if (capture) |entry| entry.* = .{};
-        var parsed = try parseDepthCapturing(self.arena, json, self.rgb_enabled, capture);
+        const bom = "\xef\xbb\xbf";
+        const content = if (origin == .explicit and std.mem.startsWith(u8, json, bom)) json[bom.len..] else json;
+        var parsed = try parseDepthCapturing(self.arena, content, self.rgb_enabled, capture);
         // "system" is the built-in appearance-derived choice, not an
         // inventory name a custom palette can claim.
         if (std.mem.eql(u8, parsed.name, "system")) return;
@@ -302,7 +307,11 @@ pub const Registry = struct {
 
     fn loadDirectoryChild(self: *Registry, io: Io, dir: Io.Dir, leaf: []const u8, origin: Origin) !void {
         try self.reserveFile();
-        const bytes = (try @import("../coding_agent/configured_files.zig").readOrdinaryChild(self.arena, io, dir, leaf, max_file_size, false)) orelse unreachable;
+        const configured = @import("../coding_agent/configured_files.zig");
+        const bytes = if (origin == .explicit)
+            try configured.readHeldExplicitPalette(self.arena, io, dir, leaf)
+        else
+            (try configured.readOrdinaryChild(self.arena, io, dir, leaf, max_file_size, false)) orelse unreachable;
         try self.applyFile(bytes, origin);
     }
 
@@ -465,6 +474,42 @@ pub const Snapshot = struct {
     }
 };
 
+test "a direct explicit palette accepts its exact documented byte limit" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const path = try std.fs.path.join(a, &.{ root, "explicit-boundary.json" });
+    defer a.free(path);
+
+    const bytes = try a.alloc(u8, max_file_size + 1);
+    defer a.free(bytes);
+    @memset(bytes, ' ');
+    const json = "{\"name\":\"explicit-boundary\",\"colors\":{\"accent\":37}}";
+    @memcpy(bytes[0..json.len], json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "explicit-boundary.json", .data = bytes[0..max_file_size] });
+    const opts: Snapshot.Options = .{
+        .agent_dir = null,
+        .project_dir = null,
+        .paths = &.{path},
+        .disabled = true,
+    };
+    var snapshot = try Snapshot.init(a, io, opts);
+    defer snapshot.deinit();
+    try t.expectEqual(@as(usize, 1), snapshot.registry.attempts);
+    try snapshot.registry.select("explicit-boundary");
+    try t.expectEqualStrings("explicit-boundary", snapshot.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;37m", snapshot.registry.get().accent);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "explicit-boundary.json", .data = bytes });
+    try t.expectError(error.StreamTooLong, snapshot.reload(io));
+    try t.expectEqualStrings("explicit-boundary", snapshot.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;37m", snapshot.registry.get().accent);
+}
+
 test "theme appearance follows only a valid ANSI background hint" {
     const t = std.testing;
     for ([_][]const u8{ "0;7", "8;15", "1;xpm;09", "0; 12 ", "7" }) |hint|
@@ -480,6 +525,58 @@ test "theme appearance handles canonical xterm grayscale without guessing other 
         try t.expectEqual(Appearance.dark, terminalAppearance(hint));
     for ([_][]const u8{ "0;244", "0;255", "244", "0; 244 " }) |hint|
         try t.expectEqual(Appearance.light, terminalAppearance(hint));
+}
+
+test "explicit palettes accept one leading UTF-8 BOM without widening discovery" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "profile/themes");
+    try tmp.dir.createDirPath(io, "explicit");
+
+    const bom = "\xef\xbb\xbf";
+    const file_json = "{\"name\":\"explicit-bom-file\",\"colors\":{\"accent\":37}}";
+    const dir_json = "{\"name\":\"explicit-bom-dir\",\"colors\":{\"accent\":54}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile/themes/ordinary.json", .data = bom ++ file_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "explicit/ordinary.json", .data = bom ++ dir_json });
+
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const profile = try std.fs.path.join(a, &.{ root, "profile" });
+    defer a.free(profile);
+    const file = try std.fs.path.join(a, &.{ root, "profile", "themes", "ordinary.json" });
+    defer a.free(file);
+    const folder = try std.fs.path.join(a, &.{ root, "explicit" });
+    defer a.free(folder);
+
+    var discovered = try Snapshot.init(a, io, .{
+        .agent_dir = profile,
+        .project_dir = null,
+        .paths = &.{},
+        .disabled = false,
+    });
+    defer discovered.deinit();
+    try t.expect(discovered.registry.index("explicit-bom-file") == null);
+
+    var explicit = try Snapshot.init(a, io, .{
+        .agent_dir = null,
+        .project_dir = null,
+        .paths = &.{ file, folder },
+        .disabled = true,
+    });
+    defer explicit.deinit();
+    try t.expectEqual(@as(usize, 2), explicit.registry.attempts);
+    try explicit.registry.select("explicit-bom-file");
+    try t.expectEqualStrings("\x1b[38;5;37m", explicit.registry.get().accent);
+    try explicit.registry.select("explicit-bom-dir");
+    try t.expectEqualStrings("\x1b[38;5;54m", explicit.registry.get().accent);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile/themes/ordinary.json", .data = bom ++ bom ++ file_json });
+    try t.expectError(error.SyntaxError, explicit.reload(io));
+    try t.expectEqualStrings("explicit-bom-dir", explicit.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;54m", explicit.registry.get().accent);
 }
 
 test "system and paired themes resolve without changing named palettes or failed selections" {
@@ -512,6 +609,82 @@ test "system and paired themes resolve without changing named palettes or failed
         try snapshot.registry.select("dark");
         try t.expectEqualStrings(ansi.cyan, snapshot.registry.get().accent);
     }
+}
+
+test "direct explicit palettes check the JSON filename before opening the payload" {
+    const t = std.testing;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    const Observation = struct {
+        threadlocal var wrong_stats: usize = 0;
+        threadlocal var followed_stats: usize = 0;
+        threadlocal var wrong_opens: usize = 0;
+        threadlocal var json_opens: usize = 0;
+
+        fn reset() void {
+            wrong_stats = 0;
+            followed_stats = 0;
+            wrong_opens = 0;
+            json_opens = 0;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (std.mem.eql(u8, std.fs.path.basename(path), "ordinary.txt")) {
+                wrong_stats += 1;
+                if (opts.follow_symlinks) followed_stats += 1;
+            }
+            return t.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn openFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            const leaf = std.fs.path.basename(path);
+            if (std.mem.eql(u8, leaf, "ordinary.txt")) wrong_opens += 1;
+            if (std.mem.eql(u8, leaf, "lower.json") or std.mem.eql(u8, leaf, "upper.JSON")) json_opens += 1;
+            return t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+    };
+    try tmp.dir.writeFile(plain, .{ .sub_path = "ordinary.txt", .data = "{\"name\":\"non-json-name\",\"colors\":{\"accent\":44}}" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "lower.json", .data = "{\"name\":\"lower-choice\",\"colors\":{\"accent\":37}}" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "upper.JSON", .data = "{\"name\":\"upper-choice\",\"colors\":{\"accent\":54}}" });
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(plain, &path_buf)];
+    const wrong = try std.fs.path.join(a, &.{ root, "ordinary.txt" });
+    const lower = try std.fs.path.join(a, &.{ root, "lower.json" });
+    const upper = try std.fs.path.join(a, &.{ root, "upper.JSON" });
+
+    var table = plain.vtable.*;
+    table.dirStatFile = Observation.stat;
+    table.dirOpenFile = Observation.openFile;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    Observation.reset();
+    defer Observation.reset();
+    try t.expectError(error.ExpectedThemeFile, Snapshot.init(t.allocator, io, .{
+        .agent_dir = null,
+        .project_dir = null,
+        .paths = &.{wrong},
+        .disabled = true,
+    }));
+    try t.expectEqual(@as(usize, 2), Observation.wrong_stats);
+    try t.expectEqual(@as(usize, 0), Observation.followed_stats);
+    try t.expectEqual(@as(usize, 0), Observation.wrong_opens);
+
+    var good = try Snapshot.init(t.allocator, io, .{
+        .agent_dir = null,
+        .project_dir = null,
+        .paths = &.{ lower, upper },
+        .disabled = true,
+    });
+    defer good.deinit();
+    try t.expectEqual(@as(usize, 2), Observation.json_opens);
+    try good.registry.select("lower-choice");
+    try t.expectEqualStrings("\x1b[38;5;37m", good.registry.get().accent);
+    try good.registry.select("upper-choice");
+    try t.expectEqualStrings("\x1b[38;5;54m", good.registry.get().accent);
 }
 
 test "declared and explicit palettes cannot replace the built-in system choice" {
@@ -607,6 +780,50 @@ test "profile palette choices exclude transient and project definitions and pres
     try palette.applyFile("{\"name\":\"profile-dark\",\"colors\":{\"accent\":88}}", .project);
     try t.expect(!palette.canSaveProfileChoice("profile-light/profile-dark"));
     try t.expectEqualStrings("demo-project", palette.get().name);
+}
+
+test "an explicit held palette directory accepts its exact documented byte limit" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const configured = @import("../coding_agent/configured_files.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "explicit");
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const folder = try std.fs.path.join(a, &.{ root, "explicit" });
+    defer a.free(folder);
+
+    const bytes = try a.alloc(u8, max_file_size + 1);
+    defer a.free(bytes);
+    @memset(bytes, ' ');
+    const json = "{\"name\":\"held-directory-boundary\",\"colors\":{\"accent\":54}}";
+    @memcpy(bytes[0..json.len], json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "explicit/palette.json", .data = bytes[0..max_file_size] });
+
+    // The same already held leaf retains the shared ordinary reader's cutoff.
+    var ordinary = try tmp.dir.openDir(io, "explicit", .{ .follow_symlinks = false });
+    defer ordinary.close(io);
+    try t.expectError(error.StreamTooLong, configured.readOrdinaryChild(a, io, ordinary, "palette.json", max_file_size, false));
+
+    const opts: Snapshot.Options = .{
+        .agent_dir = null,
+        .project_dir = null,
+        .paths = &.{folder},
+        .disabled = true,
+    };
+    var snapshot = try Snapshot.init(a, io, opts);
+    defer snapshot.deinit();
+    try t.expectEqual(@as(usize, 1), snapshot.registry.attempts);
+    try snapshot.registry.select("held-directory-boundary");
+    try t.expectEqualStrings("held-directory-boundary", snapshot.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;54m", snapshot.registry.get().accent);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "explicit/palette.json", .data = bytes });
+    try t.expectError(error.ConfiguredResourceTooLarge, snapshot.reload(io));
+    try t.expectEqualStrings("held-directory-boundary", snapshot.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;54m", snapshot.registry.get().accent);
 }
 
 test "theme discovery off admits explicit palettes only and keeps that gate on reload" {

@@ -1896,6 +1896,59 @@ test "SDK current stored turn owns only its completed visible answer and keeps l
     try t.expectEqualStrings("current completed reply", owned);
 }
 
+test "SDK current-turn answers keep authored image labels but omit synthetic placeholders" {
+    const t = std.testing;
+    const a = t.allocator;
+    const fixture =
+        \\{"type":"session","version":3,"id":"assistant-image-fixture","cwd":"source-only"}
+        \\{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"fictional question"}}
+        \\{"type":"message","id":"image-only","parentId":"root","message":{"role":"assistant","stopReason":"stop","content":[{"type":"image","mimeType":"image/gif","data":"R0lGODlhMDAwMA=="}]}}
+        \\{"type":"message","id":"mixed","parentId":"root","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"before "},{"type":"image","mimeType":"image/gif","data":"R0lGODlhMDAwMA=="},{"type":"text","text":"after [image omitted]"}]}}
+        \\{"type":"message","id":"unselected","parentId":"root","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"inactive fictional reply"}]}}
+    ;
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+
+    const owned = retained: {
+        var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "authored-image-reply-owner" });
+        defer live.deinit();
+
+        try live.importJsonl(fixture, .{ .leaf = "image-only" });
+        try t.expectEqualStrings("image-only", live.state().active_leaf.?);
+        try t.expectEqual(@as(usize, 2), try live.getEntryCount());
+        var no_copy = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try t.expect((try live.getCurrentTurnAssistantText(no_copy.allocator())) == null);
+        try t.expect(!no_copy.has_induced_failure);
+
+        const generic = (try live.getLastAssistantText(a)) orelse return error.MissingImageDisplayFixture;
+        defer a.free(generic);
+        try t.expectEqualStrings("[image omitted]", generic);
+        var image_view = try live.transcript(a);
+        defer image_view.deinit();
+        try t.expectEqualStrings("[image omitted]", image_view.rows[1].text.?);
+
+        try live.importJsonl(fixture, .{ .leaf = "mixed" });
+        try t.expectEqualStrings("mixed", live.state().active_leaf.?);
+        try t.expectEqual(@as(usize, 2), try live.getEntryCount());
+        const before = try live.checkpointActiveHistory();
+        const authored = (try live.getCurrentTurnAssistantText(a)) orelse return error.MissingAuthoredImageFixture;
+        errdefer a.free(authored);
+        try t.expectEqualStrings("before after [image omitted]", authored);
+
+        const mixed_generic = (try live.getLastAssistantText(a)) orelse return error.MissingImageDisplayFixture;
+        defer a.free(mixed_generic);
+        try t.expectEqualStrings("before [image omitted]after [image omitted]", mixed_generic);
+        var mixed_view = try live.transcript(a);
+        defer mixed_view.deinit();
+        try t.expectEqualStrings(mixed_generic, mixed_view.rows[1].text.?);
+        try t.expectEqualDeep(before, try live.checkpointActiveHistory());
+        try t.expect(live.state().session_file == null and mock.index == 0);
+        break :retained authored;
+    };
+    defer a.free(owned);
+    try t.expectEqualStrings("before after [image omitted]", owned);
+}
+
 test "SDK current stored turn withholds noncompleted text and retains strict error precedence" {
     const t = std.testing;
     const a = t.allocator;
@@ -3290,11 +3343,12 @@ pub const AgentSession = struct {
     }
 
     /// Copy only a completed visible answer to the current stored user
-    /// turn. A blocked, unfinished or tool-only turn does not fall back
-    /// to older text. Free any returned bytes with the supplied allocator.
+    /// turn. An imported image placeholder is not authored answer text.
+    /// A blocked, unfinished or tool-only turn does not fall back to older
+    /// text. Free any returned bytes with the supplied allocator.
     pub fn getCurrentTurnAssistantText(self: *const AgentSession, allocator: Allocator) !?[]u8 {
         if (self.running) return error.AgentBusy;
-        return switch (try agent.transcript.currentTurnAssistantText(&self.store.session)) {
+        return switch (try agent.transcript.currentTurnAssistantRpcText(&self.store.session)) {
             .complete => |text| try allocator.dupe(u8, text),
             else => null,
         };

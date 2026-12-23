@@ -53,6 +53,7 @@ pub const cases = .{
     .{ "test_rpc_fork_target_pages_preserve_eligibility_and_reject_stale_selection", pagedVisibleForkTargets },
     .{ "test_rpc_visible_stored_fork_messages_preserves_append_order_and_bounds", visibleStoredForkView },
     .{ "test_rpc_pi_fork_messages_preserve_only_authored_text", piForkMediaText },
+    .{ "test_rpc_pi_fork_reply_uses_only_authored_selected_user_text", piForkReplyMediaText },
     .{ "test_rpc_guarded_entry_pages_reject_moved_or_replaced_selection", stableEntryPages },
     .{ "test_rpc_tree_neighborhood_keeps_exact_stored_edges_without_payloads", treeNeighborhoodEdges },
     .{ "test_rpc_compaction_preview_matches_local_cut_without_mutation", rpcCompactionPreview },
@@ -2436,6 +2437,66 @@ fn piForkMediaText(ctx: *Case) !void {
     try ctx.expectJson("{\"id\":\"active\"" ++ success ++ root ++ "," ++ mixed ++ "]}}", replies[1]);
     try ctx.expectJson("{\"id\":\"stored\"" ++ success ++ root ++ "," ++ mixed ++ "]}}", replies[2]);
     try eql(source, try ctx.read(archive));
+}
+
+fn piForkReplyMediaText(ctx: *Case) !void {
+    const archive = "pi-fork-reply-authored.jsonl";
+    const source =
+        \\{"type":"session","version":3,"id":"pi-fork-owned-reply","cwd":"."}
+        \\{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"older retained text"}}
+        \\{"type":"message","id":"image","parentId":"root","message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"fictional-no-bytes"}]}}
+        \\{"type":"message","id":"mixed","parentId":"image","message":{"role":"user","content":[{"type":"text","text":"before "},{"type":"image","mimeType":"image/png","data":"fictional-no-path"},{"type":"text","text":"literal [image omitted] after"}]}}
+        \\{"type":"message","id":"literal","parentId":"mixed","message":{"role":"user","content":"the authored [image omitted] marker"}}
+        \\{"type":"message","id":"local","parentId":"literal","message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"fictional-local"},{"type":"text","text":"/login fictional-control"}]}}
+        \\{"type":"message","id":"answer","parentId":"local","message":{"role":"assistant","content":"ordinary answer","stopReason":"stop"}}
+        \\
+    ;
+    try ctx.write(archive, source);
+    try ctx.answers(&.{});
+    const flags = &.{ "--session", archive, "--no-session", "--no-tools", "--no-mcp" };
+
+    for ([_]struct { id: []const u8, content: []const u8, tip: []const u8, count: usize, visible: bool = false }{
+        .{ .id = "image", .content = "", .tip = "root", .count = 1 },
+        .{ .id = "mixed", .content = "before literal [image omitted] after", .tip = "image", .count = 2, .visible = true },
+        .{ .id = "literal", .content = "the authored [image omitted] marker", .tip = "mixed", .count = 3 },
+        .{ .id = "local", .content = "[image omitted]/login fictional-control", .tip = "literal", .count = 4 },
+    }) |item| {
+        const request = if (item.visible)
+            try std.json.Stringify.valueAlloc(ctx.a, .{ .type = "fork", .id = "fork", .entryId = item.id, .forkScope = "active-visible" }, .{})
+        else
+            try std.json.Stringify.valueAlloc(ctx.a, .{ .type = "fork", .id = "fork", .entryId = item.id }, .{});
+        const input = try std.mem.concat(ctx.a, u8, &.{ request, "\n{\"type\":\"get_entries\",\"id\":\"retained\"}\n" });
+        const rows = try responses(ctx, input, flags, 2);
+        try expect(try truth(rows[0], "success"));
+        try expect(try truth(rows[1], "success"));
+        const reply = try Case.data(rows[0]);
+        try eql(item.content, try text(reply, "text"));
+        try expect(!try truth(reply, "cancelled"));
+        const after = try Case.data(rows[1]);
+        try eql(item.tip, try text(after, "leafId"));
+        const entries = try Case.field(after, "entries");
+        try expect(entries == .array);
+        try expect(entries.array.items.len == item.count);
+        try eql("root", try text(entries.array.items[0], "id"));
+        const root_message = try Case.field(entries.array.items[0], "message");
+        const root_content = try Case.field(root_message, "content");
+        try expect(root_content == .array and root_content.array.items.len == 1);
+        try eql("text", try text(root_content.array.items[0], "type"));
+        try eql("older retained text", try text(root_content.array.items[0], "text"));
+        try eql(item.tip, try text(entries.array.items[entries.array.items.len - 1], "id"));
+        try eql(source, try ctx.read(archive));
+    }
+
+    const refused = try responses(ctx,
+        \\{"type":"fork","id":"refused","entryId":"answer"}
+        \\{"type":"get_entries","id":"old"}
+        \\
+    , flags, 2);
+    try expect(!try truth(refused[0], "success"));
+    try has(try text(refused[0], "error"), "ExpectedUserEntry");
+    try eql("answer", try text(try Case.data(refused[1]), "leafId"));
+    try eql(source, try ctx.read(archive));
+    try expect((try ctx.sessionFiles()).len == 0);
 }
 
 fn visibleStoredForkView(ctx: *Case) !void {
