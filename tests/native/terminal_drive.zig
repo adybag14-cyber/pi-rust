@@ -78,10 +78,14 @@ pub const Drive = struct {
                 // Truecolor wraps the rendered prompt in start and reset SGR.
                 // Wait for the complete prompt, not just a marker earlier in
                 // the status screen or an incomplete escape sequence.
+                const software_caret = "\x1b7\x1b[7m \x1b[27m\x1b8";
                 break :blk if (windows)
                     std.mem.indexOfScalar(u8, view, '>') != null
                 else
-                    std.mem.endsWith(u8, view, "> ") or std.mem.endsWith(u8, view, "> \x1b[0m");
+                    std.mem.endsWith(u8, view, "> ") or
+                        std.mem.endsWith(u8, view, "> \x1b[0m") or
+                        std.mem.endsWith(u8, view, "> " ++ software_caret) or
+                        std.mem.endsWith(u8, view, "> \x1b[0m" ++ software_caret);
             },
             .saw => |pattern| std.mem.indexOf(u8, view, pattern) != null,
         };
@@ -116,3 +120,55 @@ pub const Drive = struct {
         self.deadline = proc.now(io, self.options.stage_timeout_ms);
     }
 };
+
+test "POSIX drive waits for a complete fresh composer even when tested on Windows" {
+    const testing = std.testing;
+    const io = testing.io;
+    const status = "\x1b[?2004h\x1b[?1049h\x1b[Hpi (pi-zig)\r\nmock / mock  |  0 session entries\r\n";
+    const clear = "\r\x1b[2K";
+    const hide = "\x1b[?25l";
+    const caret = "\x1b7\x1b[7m \x1b[27m\x1b8";
+    const color = "\x1b[38;2;170;187;204m";
+    const reset = "\x1b[0m";
+    const plain = status ++ hide ++ "> " ++ clear ++ "> " ++ caret;
+    const colored = status ++ hide ++ clear ++ color ++ "> " ++ reset ++ caret;
+    const padded = status ++ hide ++ clear ++ "   > " ++ caret;
+    const first: Options = .{ .keys = "fixture keys" };
+
+    for ([_][]const u8{
+        status ++ "> ",
+        status ++ color ++ "> " ++ reset,
+        plain,
+        colored,
+        padded,
+        status ++ hide ++ clear ++ "   " ++ color ++ "> " ++ reset ++ caret,
+    }) |capture| {
+        var d = try Drive.init(io, first);
+        try testing.expectEqualStrings("fixture keys", (try d.next(io, capture, true, false)).?);
+    }
+
+    for ([_][]const u8{
+        plain[0 .. plain.len - 1],
+        colored[0 .. colored.len - 2],
+        status ++ hide ++ clear ++ "> \x1b7\x1b[7m \x1b[28m\x1b8",
+        padded ++ "trailing",
+        clear ++ "> " ++ caret,
+    }) |capture| {
+        var d = try Drive.init(io, first);
+        try testing.expect((try d.next(io, capture, true, false)) == null);
+        try testing.expect(!d.started);
+    }
+    var nonraw = try Drive.init(io, first);
+    try testing.expect((try nonraw.next(io, plain, false, false)) == null);
+
+    var later = try Drive.init(io, .{ .stages = &.{
+        .{ .keys = "A" },
+        .{ .wait_for = .prompt, .keys = "B" },
+    } });
+    try testing.expectEqualStrings("A", (try later.next(io, plain, true, false)).?);
+    try later.written(io, 1, plain.len);
+    try testing.expect((try later.next(io, plain, true, false)) == null);
+    try testing.expect((try later.next(io, plain ++ clear ++ "> " ++ caret, true, false)) == null);
+    try testing.expect((try later.next(io, plain ++ colored[0 .. colored.len - 1], true, false)) == null);
+    try testing.expectEqualStrings("B", (try later.next(io, plain ++ colored, true, false)).?);
+}
