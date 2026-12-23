@@ -18,6 +18,7 @@ pub const cases = .{
     .{ "test_usage_notices_report_known_cache_drop_and_local_compaction_only_in_opted_in_terminal", terminalUsageNotices },
     .{ "test_terminal_clipboard_copies_selected_visible_text_without_switching_branch", terminalClipboardCopy },
     .{ "test_terminal_environment_cursor_and_link_flags_keep_profile_and_output_boundaries", terminalEnvironmentFlags },
+    .{ "test_posix_fullscreen_owner_hyperlink_reload_never_creates_startup_permission", reloadOwnedAssistantLinks },
     .{ "test_terminal_markdown_indent_is_limited_to_fenced_bodies", markdownIndent },
     .{ "test_posix_inline_collected_markdown_indent_uses_startup_profile", inlineCollectedMarkdownIndent },
     .{ "test_posix_inline_streamed_markdown_indent_uses_startup_profile", inlineStreamedMarkdownIndent },
@@ -42,6 +43,7 @@ pub const cases = .{
     .{ "test_native_composer_drawn_caret_remains_presentation_only", drawnCaret },
     .{ "test_fullscreen_profile_settings_with_utf8_bom", bomProfileSettings },
     .{ "test_fullscreen_editor_keyboard_history_paste_and_terminal_restore", rawEditor },
+    .{ "test_posix_fullscreen_clear_on_shrink_follows_owner_reload_and_environment", reloadOwnedClearOnShrink },
     .{ "test_fullscreen_history_restores_cursor_and_moves_duplicate_to_recent", historyDraft },
     .{ "test_posix_confirmed_transcript_detail_does_not_split_the_final_grapheme", confirmedTranscriptDetailBoundary },
     .{ "test_fullscreen_browses_active_only_transcript_without_sending", browseTranscript },
@@ -52,6 +54,7 @@ pub const cases = .{
     .{ "test_stable_keymap_reassigns_native_editor_chords_with_exact_submitted_bytes", stableEditorRebind },
     .{ "test_fullscreen_search_shortcut_opens_only_active_transcript_excerpts", transcriptSearchEntry },
     .{ "test_profile_wheel_scopes_motion_and_restores_transcript_input", scopedTranscriptWheel },
+    .{ "test_posix_fullscreen_transcript_wheel_changes_only_after_owner_reload", reloadOwnedTranscriptWheel },
     .{ "test_fullscreen_uses_only_the_user_profile_keymap_unless_an_explicit_file_wins", profileKeymap },
     .{ "test_transcript_browser_motion_aliases_remain_in_active_visible_history", transcriptMotionAliases },
     .{ "test_transcript_browser_scrollbar_is_display_only_and_scope_aware", transcriptScrollbar },
@@ -119,6 +122,7 @@ pub const cases = .{
     .{ "test_windows_fullscreen_idle_composer_repaints_after_width_and_height_resize_without_input", idleComposerWindows },
     .{ "test_fullscreen_tree_search_matches_unicode_terms_in_any_order", treeUnicodeSearch },
     .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
+    .{ "test_posix_tree_filter_reload_uses_committed_owner_mode_without_selecting", reloadOwnedTreeFilter },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
     .{ "test_fullscreen_multiline_navigation_sends_one_literal_turn", multiline },
     .{ "test_fullscreen_encoded_editor_keys_keep_literal_and_grapheme_semantics", encodedEditing },
@@ -608,6 +612,152 @@ fn settings(ctx: *Case) !void {
     try ctx.expectUsers("windows.jsonl", &.{"actual prompt"});
 }
 
+fn reloadOwnedClearOnShrink(ctx: *Case) !void {
+    // This witnesses the relative raw erase frame, not a ConPTY cell view.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const Change = struct { value: []const u8, request: []const u8, id: []const u8, done: []const u8 };
+    const Reload = enum { none, ok, refused };
+    const Probe = struct {
+        tag: []const u8,
+        clear_tail: bool,
+        change: ?Change = null,
+        reload: Reload = .none,
+    };
+    const Fixture = struct {
+        const Stage = @import("terminal_drive.zig").Stage;
+        const profile = "agent/settings.json";
+        const on = "{\"editorPaddingX\":0,\"terminal\":{\"clearOnShrink\":true}}";
+        const off = "{\"editorPaddingX\":0,\"terminal\":{\"clearOnShrink\":false}}";
+        const bad = "{\"editorPaddingX\":0,\"terminal\":{\"clearOnShrink\":\"true\"}}";
+        const absent = "{\"editorPaddingX\":0}";
+        const clear_row = "\r\x1b[2K";
+        const start_paste = "\x1b[200~";
+        const end_paste = "\x1b[201~";
+        const refused = "InvalidTerminalClearOnShrink";
+
+        fn writeProfile(c: *Case, answers: *std.ArrayList(Case.Json), change: Change) !void {
+            try answers.append(c.a, try c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .tool_calls = .{.{ .id = change.id, .name = "write", .arguments = .{ .path = profile, .content = change.value } }},
+                .expect = .{ .streaming = false, .last_contains = change.request },
+            }, .{})));
+            const receipt = try std.fmt.allocPrint(c.a, "Wrote {d} bytes to agent/settings.json", .{change.value.len});
+            try answers.append(c.a, try c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .content = change.done,
+                .expect = .{ .streaming = false, .last_contains = receipt, .last_tool_call_id = change.id, .last_is_error = false },
+            }, .{})));
+        }
+
+        fn advance(output: *[]const u8, marker: []const u8) !void {
+            try Case.contains(output.*, marker);
+            output.* = output.*[std.mem.indexOf(u8, output.*, marker).? + marker.len ..];
+        }
+
+        fn expectShrink(bytes: []const u8, clear_tail: bool) !void {
+            // Raw relative drawing climbs two rows from the active third row.
+            // Only the PTY's known ONLCR transformation is tolerated here.
+            const eol = "\r\n";
+            const onlcr = "\r\r\n";
+            const erase = "\r\x1b[J";
+            const back_two = "\x1b[2A";
+            const back_one = "\x1b[1A";
+            const normal = if (clear_tail)
+                back_two ++ eol ++ erase ++ back_one
+            else
+                back_two ++ eol ++ clear_row ++ eol ++ clear_row ++ back_two;
+            const translated = if (clear_tail)
+                back_two ++ onlcr ++ erase ++ back_one
+            else
+                back_two ++ onlcr ++ clear_row ++ onlcr ++ clear_row ++ back_two;
+            if (!std.mem.eql(u8, bytes, translated)) try std.testing.expectEqualStrings(normal, bytes);
+        }
+
+        fn drive(c: *Case, initial: []const u8, probes: []const Probe) !void {
+            const t = std.testing;
+            try c.write(profile, initial);
+            var stages: std.ArrayList(Stage) = .empty;
+            var answers: std.ArrayList(Case.Json) = .empty;
+            var profile_after = initial;
+            var ok_count: usize = 0;
+            var refused_count: usize = 0;
+            for (probes) |probe| {
+                if (probe.change) |change| {
+                    try writeProfile(c, &answers, change);
+                    const submit = try std.fmt.allocPrint(c.a, "{s}\r", .{change.request});
+                    try stages.append(c.a, .{ .wait_for = .prompt, .keys = submit });
+                    profile_after = change.value;
+                }
+                if (probe.reload != .none) {
+                    try stages.append(c.a, .{ .wait_for = .prompt, .keys = "/reload\r" });
+                    if (probe.reload == .ok) ok_count += 1 else refused_count += 1;
+                }
+                const prefix = try std.fmt.allocPrint(c.a, "shrink-{s}", .{probe.tag});
+                const held = try std.fmt.allocPrint(c.a, start_paste ++ "\nshrink-middle\ntail-{s}" ++ end_paste, .{probe.tag});
+                const plain = try std.fmt.allocPrint(c.a, clear_row ++ "> {s}", .{prefix});
+                const tall = try std.fmt.allocPrint(c.a, clear_row ++ "| tail-{s}", .{probe.tag});
+                const short = try std.fmt.allocPrint(c.a, clear_row ++ "| {s}", .{prefix});
+                try stages.appendSlice(c.a, &.{
+                    .{ .wait_for = .prompt, .keys = prefix },
+                    .{ .wait_for = .{ .saw = plain }, .keys = held },
+                    .{ .wait_for = .{ .saw = tall }, .keys = "\x1f" },
+                    .{ .wait_for = .{ .saw = short }, .keys = "\x03" },
+                });
+            }
+            try stages.append(c.a, .{ .wait_for = .prompt, .keys = "/quit\r" });
+            try c.answersValue(answers.items);
+            const output = try checkTerm(try terminal.run(c, .{
+                .no_session = true,
+                .flags = &.{ "--approve", "--tools", "write" },
+                .stages = stages.items,
+            }));
+
+            var rest = output;
+            for (probes) |probe| {
+                if (probe.change) |change| try advance(&rest, change.done);
+                switch (probe.reload) {
+                    .none => {},
+                    .ok => try advance(&rest, "Reloaded:"),
+                    .refused => try advance(&rest, refused),
+                }
+                const tall = try std.fmt.allocPrint(c.a, clear_row ++ "| tail-{s}", .{probe.tag});
+                const short = try std.fmt.allocPrint(c.a, clear_row ++ "| shrink-{s}", .{probe.tag});
+                try advance(&rest, tall);
+                try Case.contains(rest, short);
+                const end = std.mem.indexOf(u8, rest, short).?;
+                try expectShrink(rest[0..end], probe.clear_tail);
+                rest = rest[end + short.len ..];
+                try advance(&rest, clear_row ++ "^C");
+            }
+            try t.expectEqual(ok_count, std.mem.count(u8, output, "Reloaded:"));
+            try t.expectEqual(refused_count, std.mem.count(u8, output, refused));
+            try t.expectEqualStrings(profile_after, try c.read(profile));
+            try t.expectEqual(@as(usize, 0), (try c.sessionFiles()).len);
+        }
+    };
+
+    const enable: Change = .{ .value = Fixture.on, .request = "write fictional shrink on", .id = "shrink-on", .done = "fictional shrink on written" };
+    const invalid: Change = .{ .value = Fixture.bad, .request = "write fictional malformed shrink", .id = "shrink-invalid", .done = "fictional malformed shrink written" };
+    const omit: Change = .{ .value = Fixture.absent, .request = "write fictional absent shrink", .id = "shrink-absent", .done = "fictional absent shrink written" };
+    const disable: Change = .{ .value = Fixture.off, .request = "write fictional shrink off", .id = "shrink-off", .done = "fictional shrink off written" };
+
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+    try ctx.env.put("PI_CLEAR_ON_SHRINK", "0");
+    try Fixture.drive(ctx, Fixture.off, &.{
+        .{ .tag = "startup", .clear_tail = false },
+        .{ .tag = "pending", .clear_tail = false, .change = enable },
+        .{ .tag = "enabled", .clear_tail = true, .reload = .ok },
+        .{ .tag = "lastgood", .clear_tail = true, .change = invalid, .reload = .refused },
+        .{ .tag = "default", .clear_tail = false, .change = omit, .reload = .ok },
+    });
+    try ctx.env.put("PI_CLEAR_ON_SHRINK", "1");
+    try Fixture.drive(ctx, Fixture.absent, &.{
+        .{ .tag = "environment", .clear_tail = true },
+        .{ .tag = "override", .clear_tail = false, .change = disable, .reload = .ok },
+        .{ .tag = "fallback", .clear_tail = true, .change = omit, .reload = .ok },
+    });
+}
+
 fn historyDraft(ctx: *Case) !void {
     try ctx.answers(&.{ "first receipt", "second receipt", "repeated receipt", "restored receipt", "deduped receipt" });
     const keys = "first\rsecond\rfirst\r" ++ "a👩‍💻b\x1b[D\x1b[A\x1b[B!\r" ++ ("\x1b[A" ** 3) ++ "\r/quit\r";
@@ -615,6 +765,132 @@ fn historyDraft(ctx: *Case) !void {
     try ctx.expectUsers("windows.jsonl", &.{ "first", "second", "first", "a👩‍💻!b", "second" });
     try Case.contains(output, "restored receipt");
     try Case.contains(output, "deduped receipt");
+}
+
+const WindowsExitRecapScreen = struct {
+    // The unresized owned Windows fixture uses this size. Zero denotes an
+    // unknown cell of the primary buffer, not a painted space.
+    const columns = 100;
+    const rows = 30;
+    const Position = struct { row: usize, column: usize };
+
+    cells: [rows][columns]u8 = @splat(@splat(0)),
+    cursor: ?Position = null,
+
+    fn coordinate(digits: []const u8, limit: usize) ?usize {
+        if (digits.len == 0 or digits.len > 3) return null;
+        var n: usize = 0;
+        for (digits) |byte| {
+            if (!std.ascii.isDigit(byte)) return null;
+            n = n * 10 + byte - '0';
+        }
+        if (n == 0 or n > limit) return null;
+        return n - 1;
+    }
+
+    fn csi(self: *WindowsExitRecapScreen, argument: []const u8, final: u8) bool {
+        switch (final) {
+            'h', 'l' => {
+                // Only the nonpainting modes used by this fixture. They may
+                // arrive before, between, or after the actual paint.
+                if (std.mem.eql(u8, argument, "?25")) return true;
+                return final == 'l' and
+                    (std.mem.eql(u8, argument, "?2004") or
+                        std.mem.eql(u8, argument, "?9001") or
+                        std.mem.eql(u8, argument, "?1004"));
+            },
+            'H' => {
+                const position: Position = if (argument.len == 0)
+                    .{ .row = 0, .column = 0 }
+                else blk: {
+                    const split = std.mem.indexOfScalar(u8, argument, ';') orelse return false;
+                    break :blk .{
+                        .row = coordinate(argument[0..split], rows) orelse return false,
+                        .column = coordinate(argument[split + 1 ..], columns) orelse return false,
+                    };
+                };
+                if (self.cursor == null and (position.row != 0 or position.column != 0)) return false;
+                self.cursor = position;
+                return true;
+            },
+            'K' => {
+                const position = self.cursor orelse return false;
+                const row = &self.cells[position.row];
+                if (argument.len == 0 or std.mem.eql(u8, argument, "0")) {
+                    @memset(row[position.column..], ' ');
+                } else if (std.mem.eql(u8, argument, "1")) {
+                    @memset(row[0 .. position.column + 1], ' ');
+                } else if (std.mem.eql(u8, argument, "2")) {
+                    @memset(row, ' ');
+                } else return false;
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    fn replay(self: *WindowsExitRecapScreen, raw: []const u8) bool {
+        const leave = "\x1b[?1049l";
+        if (raw.len > 8192 or !std.mem.startsWith(u8, raw, leave)) return false;
+        var at: usize = leave.len;
+        while (at < raw.len) {
+            const byte = raw[at];
+            at += 1;
+            if (byte == 0x1b) {
+                if (at == raw.len or raw[at] != '[') return false;
+                at += 1;
+                const start = at;
+                while (at < raw.len and raw[at] >= 0x30 and raw[at] <= 0x3f) : (at += 1) {
+                    if (at - start == 8) return false;
+                }
+                if (at == raw.len or !self.csi(raw[start..at], raw[at])) return false;
+                at += 1;
+                continue;
+            }
+
+            var position = self.cursor orelse return false;
+            switch (byte) {
+                '\r' => position.column = 0,
+                '\n' => {
+                    // Scrolling could move the original role and answer.
+                    if (position.row + 1 == rows) return false;
+                    position.row += 1;
+                },
+                else => {
+                    // Do not infer the terminal's pending-autowrap state.
+                    if (!std.ascii.isPrint(byte) or position.column + 1 == columns) return false;
+                    self.cells[position.row][position.column] = byte;
+                    position.column += 1;
+                },
+            }
+            self.cursor = position;
+        }
+
+        // With incomplete repaint evidence we do not know the contents of
+        // the restored primary buffer, even where it is expected to be blank.
+        for (&self.cells) |*row| {
+            if (std.mem.indexOfScalar(u8, row, 0) != null) return false;
+        }
+        return true;
+    }
+
+    fn rowIs(self: *const WindowsExitRecapScreen, index: usize, expected: []const u8) bool {
+        const row = &self.cells[index];
+        if (!std.mem.startsWith(u8, row, expected)) return false;
+        for (row[expected.len..]) |byte| if (byte != ' ') return false;
+        return true;
+    }
+};
+
+fn windowsExitRecapMatchesScreen(
+    raw: []const u8,
+    comptime recap: []const u8,
+    comptime question: []const u8,
+    comptime reply: []const u8,
+) bool {
+    var screen: WindowsExitRecapScreen = .{};
+    return screen.replay(raw) and screen.rowIs(0, recap) and
+        screen.rowIs(1, "user: " ++ question) and screen.rowIs(2, "assistant: " ++ reply);
 }
 
 fn reloadFullscreenExitOutput(ctx: *Case) !void {
@@ -625,6 +901,7 @@ fn reloadFullscreenExitOutput(ctx: *Case) !void {
     const invalid = "{\"fullscreenExitOutput\":true}";
     const saved = "Saved session ID: owner-exit-reload";
     const recap = "Recent conversation (active branch):";
+    const question = "owned active exit question";
     const active = "owned active exit reply";
     const hidden = "INACTIVE-OWNER-EXIT-RELOAD";
     const leave = "\x1b[?1049l";
@@ -642,6 +919,30 @@ fn reloadFullscreenExitOutput(ctx: *Case) !void {
             } }, .{}));
         }
     };
+    if (comptime builtin.os.tag == .windows) {
+        const opening = leave ++ "\x1b[?2004l\x1b[?25l\x1b[H" ++ recap ++ "\x1b[K\r\nuser: " ++ question ++
+            "\x1b[K\r\nassistant:\x1b[K\r\n" ++ ("\x1b[K\r\n" ** 26);
+        const position = "\x1b[K\x1b[3;12H";
+        const modes = "\x1b[?9001l\x1b[?1004l";
+        const cursor_mode = "\x1b[?25h";
+        const painted = active ++ "\r\nuser: another ordinary row\r\n";
+        const normal = opening ++ position ++ cursor_mode ++ painted ++ modes;
+        try std.testing.expect(windowsExitRecapMatchesScreen(normal, recap, question, active));
+        try std.testing.expect(windowsExitRecapMatchesScreen(opening ++ position ++ cursor_mode ++ modes ++ painted, recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(opening ++ "\x1b[K\x1b[4;12H" ++ cursor_mode ++ painted, recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(opening ++ "\x1b[K\x1b[3;11H" ++ cursor_mode ++ painted, recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(opening ++ "\x1b[K\r\n" ++ position ++ cursor_mode ++ painted, recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(opening ++ "\x1b[3;12H" ++ cursor_mode ++ painted, recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(opening ++ position ++ cursor_mode ++ "wrong answer\r\n", recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(normal, "wrong header", question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(normal, recap, "wrong question", active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(normal ++ "\x1b[3;1Hcorrupted", recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(normal ++ "\x1b[3;12H\x1b[K", recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(normal ++ "\x1b[6;1H" ++ ("r" ** 101), recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(normal ++ "\x1b[2;5r", recap, question, active));
+        try std.testing.expect(!windowsExitRecapMatchesScreen(normal ++ "\x1b[30;101H", recap, question, active));
+    }
+
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
     for ([_][]const u8{ "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "TMUX", "STY" }) |name| {
@@ -683,7 +984,12 @@ fn reloadFullscreenExitOutput(ctx: *Case) !void {
             try Case.absent(output[end..], active);
         } else {
             try Case.contains(output[end..], recap);
-            try Case.contains(output[end..], "assistant: " ++ active);
+            if (comptime builtin.os.tag == .windows) {
+                const after_exit = output[end..];
+                if (std.mem.indexOf(u8, after_exit, "assistant: " ++ active) == null and
+                    !windowsExitRecapMatchesScreen(after_exit, recap, question, active))
+                    try Case.contains(after_exit, "assistant: " ++ active);
+            } else try Case.contains(output[end..], "assistant: " ++ active);
             try Case.absent(output, saved);
         }
         try std.testing.expectEqualStrings(invalid, try ctx.read(profile));
@@ -4422,6 +4728,125 @@ fn assistantVisibleLinks(ctx: *Case) !void {
     try std.testing.expectEqualStrings(enabled, try ctx.read(".pi/settings.json"));
 }
 
+fn reloadOwnedAssistantLinks(ctx: *Case) !void {
+    // The assertions are exact raw POSIX OSC 8 bytes, not a ConPTY cell claim.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const Change = struct { value: []const u8, request: []const u8, id: []const u8, done: []const u8 };
+    const Probe = struct {
+        tag: []const u8,
+        linked: bool,
+        change: ?Change = null,
+        reload: bool = false,
+    };
+    const Fixture = struct {
+        const Stage = @import("terminal_drive.zig").Stage;
+        const profile = "agent/settings.json";
+        const project = ".pi/settings.json";
+        const allow = "{\"terminal\":{\"hyperlinks\":true}}";
+        const deny = "{\"terminal\":{\"hyperlinks\":false}}";
+        const target = "https://guide.example.invalid/owner-pref";
+        const label = "[owned link](";
+        const plain = label ++ target ++ ")";
+        const linked = label ++ "\x1b]8;;" ++ target ++ "\x1b\\" ++ target ++ "\x1b]8;;\x1b\\)";
+        const begin = "owner link probe begin ";
+        const end = "owner link probe end ";
+
+        fn appendChange(c: *Case, answers: *std.ArrayList(Case.Json), change: Change) !void {
+            try answers.append(c.a, try c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .tool_calls = .{.{ .id = change.id, .name = "write", .arguments = .{ .path = profile, .content = change.value } }},
+                .expect = .{ .streaming = false, .last_contains = change.request },
+            }, .{})));
+            const receipt = try std.fmt.allocPrint(c.a, "Wrote {d} bytes to agent/settings.json", .{change.value.len});
+            try answers.append(c.a, try c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                .content = change.done,
+                .expect = .{ .streaming = false, .last_contains = receipt, .last_tool_call_id = change.id, .last_is_error = false },
+            }, .{})));
+        }
+
+        fn advance(output: *[]const u8, marker: []const u8) !void {
+            try Case.contains(output.*, marker);
+            output.* = output.*[std.mem.indexOf(u8, output.*, marker).? + marker.len ..];
+        }
+
+        fn drive(c: *Case, initial: []const u8, probes: []const Probe) !void {
+            const t = std.testing;
+            try c.write(profile, initial);
+            // Even a trusted project requesting hyperlinks cannot grant them.
+            try c.write(project, allow);
+            var stages: std.ArrayList(Stage) = .empty;
+            var answers: std.ArrayList(Case.Json) = .empty;
+            var profile_after = initial;
+            var reloads: usize = 0;
+            for (probes) |probe| {
+                if (probe.change) |change| {
+                    try appendChange(c, &answers, change);
+                    const keys = try std.fmt.allocPrint(c.a, "{s}\r", .{change.request});
+                    try stages.append(c.a, .{ .wait_for = .prompt, .keys = keys });
+                    profile_after = change.value;
+                }
+                if (probe.reload) {
+                    try stages.append(c.a, .{ .wait_for = .prompt, .keys = "/reload\r" });
+                    reloads += 1;
+                }
+                const content = try std.fmt.allocPrint(c.a, "{s}{s}\n{s}\n{s}{s}", .{ begin, probe.tag, plain, end, probe.tag });
+                try answers.append(c.a, try c.parse(try std.json.Stringify.valueAlloc(c.a, .{
+                    .content = content,
+                    .expect = .{ .streaming = false, .last_contains = "show fictional owner links" },
+                }, .{})));
+                try stages.append(c.a, .{ .wait_for = .prompt, .keys = "show fictional owner links\r" });
+            }
+            try stages.append(c.a, .{ .wait_for = .prompt, .keys = "/quit\r" });
+            try c.answersValue(answers.items);
+            const output = try checkTerm(try terminal.run(c, .{
+                .no_session = true,
+                .flags = &.{ "--approve", "--tools", "write" },
+                .stages = stages.items,
+            }));
+
+            var rest = output;
+            for (probes) |probe| {
+                if (probe.change) |change| try advance(&rest, change.done);
+                if (probe.reload) try advance(&rest, "Reloaded:");
+                try advance(&rest, try std.fmt.allocPrint(c.a, "{s}{s}", .{ begin, probe.tag }));
+                const bound = try std.fmt.allocPrint(c.a, "{s}{s}", .{ end, probe.tag });
+                try Case.contains(rest, bound);
+                const stop = std.mem.indexOf(u8, rest, bound).?;
+                const paint = rest[0..stop];
+                try Case.contains(paint, if (probe.linked) linked else plain);
+                try Case.absent(paint, if (probe.linked) plain else linked);
+                try t.expectEqual(@as(usize, if (probe.linked) 2 else 0), std.mem.count(u8, paint, "\x1b]8;"));
+                rest = rest[stop + bound.len ..];
+            }
+            try t.expectEqual(reloads, std.mem.count(u8, output, "Reloaded:"));
+            try t.expectEqualStrings(profile_after, try c.read(profile));
+            try t.expectEqualStrings(allow, try c.read(project));
+            try t.expectEqual(@as(usize, 0), (try c.sessionFiles()).len);
+        }
+    };
+
+    const opt_out: Change = .{ .value = Fixture.deny, .request = "write fictional link opt out", .id = "links-off", .done = "fictional opt out written" };
+    const missing: Change = .{ .value = "{}", .request = "write fictional absent links", .id = "links-absent", .done = "fictional omission written" };
+    const opt_in: Change = .{ .value = Fixture.allow, .request = "write fictional link opt in", .id = "links-on", .done = "fictional opt in written" };
+    const invalid: Change = .{ .value = "{\"terminal\":{\"hyperlinks\":\"true\"}}", .request = "write fictional malformed links", .id = "links-invalid", .done = "fictional malformed links written" };
+
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+    try ctx.env.put("PI_HYPERLINKS", "1");
+    try Fixture.drive(ctx, Fixture.allow, &.{
+        .{ .tag = "startup", .linked = true },
+        .{ .tag = "pending", .linked = true, .change = opt_out },
+        .{ .tag = "off", .linked = false, .reload = true },
+        .{ .tag = "omitted", .linked = false, .change = missing, .reload = true },
+        .{ .tag = "restored", .linked = true, .change = opt_in, .reload = true },
+        .{ .tag = "malformed", .linked = false, .change = invalid, .reload = true },
+    });
+    try Fixture.drive(ctx, Fixture.deny, &.{
+        .{ .tag = "startup-denied", .linked = false },
+        .{ .tag = "still-denied", .linked = false, .change = opt_in, .reload = true },
+    });
+}
+
 fn markdownIndent(ctx: *Case) !void {
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
@@ -5216,6 +5641,92 @@ fn configuredTree(ctx: *Case) !void {
     try std.testing.expectEqualStrings(startup, try ctx.read("agent/settings.json"));
     try std.testing.expectEqualStrings(project, try ctx.read(".pi/settings.json"));
     try Case.contains(output, "Branch selected.");
+}
+
+fn reloadOwnedTreeFilter(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const Stage = @import("terminal_drive.zig").Stage;
+    const profile = "agent/settings.json";
+    const project = ".pi/settings.json";
+    const initial = "{\"treeFilterMode\":\"labeled-only\"}";
+    const fresh = "{\"treeFilterMode\":\"user-only\"}";
+    const malformed = "{\"treeFilterMode\":false}";
+    const omitted = "{}";
+    const labeled = " labeled Filter: ";
+    const users = " users Filter: ";
+    const archive_text =
+        \\{"type":"header","id":"cfg17-owned-tree-only","cwd":".","tipId":"m3"}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"cfg17 original bookmarked question","piZigLabel":"anchor"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"cfg17 original assistant reply","stopReason":"stop"}
+        \\{"type":"message","id":"m3","parentId":"m2","role":"user","content":"cfg17 unbookmarked original question"}
+        \\
+    ;
+    const changes = [_]struct { request: []const u8, event: []const u8, id: []const u8, bytes: []const u8 }{
+        .{ .request = "set fictional tree preference", .event = "q17 owner preference written", .id = "q17-valid", .bytes = fresh },
+        .{ .request = "write fictional invalid tree preference", .event = "q17 invalid preference written", .id = "q17-invalid", .bytes = malformed },
+        .{ .request = "omit fictional tree preference", .event = "q17 absent preference written", .id = "q17-absent", .bytes = omitted },
+    };
+
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+    for ([_]bool{ false, true }) |project_masks| {
+        const archive = if (project_masks) "tree-mode-project.jsonl" else "tree-mode-owner.jsonl";
+        const project_bytes = if (project_masks) initial else "{}";
+        try ctx.write(archive, archive_text);
+        try ctx.write(profile, initial);
+        try ctx.write(project, project_bytes);
+        var replies: [changes.len * 2]Case.Json = undefined;
+        var stages: std.ArrayList(Stage) = .empty;
+        try stages.appendSlice(ctx.a, &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = labeled }, .keys = "\x03" },
+        });
+        var last: []const u8 = labeled;
+        for (changes, 0..) |change, i| {
+            replies[2 * i] = try ctx.parse(try std.json.Stringify.valueAlloc(ctx.a, .{
+                .tool_calls = .{.{ .id = change.id, .name = "write", .arguments = .{ .path = profile, .content = change.bytes } }},
+                .expect = .{ .streaming = false, .last_contains = change.request },
+            }, .{}));
+            const receipt = try std.fmt.allocPrint(ctx.a, "Wrote {d} bytes to agent/settings.json", .{change.bytes.len});
+            replies[2 * i + 1] = try ctx.parse(try std.json.Stringify.valueAlloc(ctx.a, .{
+                .content = change.event,
+                .expect = .{ .streaming = false, .last_contains = receipt, .last_tool_call_id = change.id, .last_is_error = false },
+            }, .{}));
+            const submitted = try std.fmt.allocPrint(ctx.a, "{s}\r", .{change.request});
+            const next = if (project_masks) labeled else users;
+            try stages.appendSlice(ctx.a, &.{
+                .{ .wait_for = .prompt, .keys = submitted },
+                .{ .wait_for = .{ .saw = change.event }, .keys = "/tree\r" },
+                .{ .wait_for = .{ .saw = last }, .keys = "\x03" },
+                .{ .wait_for = .prompt, .keys = "/reload\r" },
+                .{ .wait_for = .{ .saw = "Reloaded:" }, .keys = "/tree\r" },
+                .{ .wait_for = .{ .saw = next }, .keys = "\x03" },
+            });
+            last = next;
+        }
+        try stages.append(ctx.a, .{ .wait_for = .prompt, .keys = "/quit\r" });
+        try ctx.answersValue(replies);
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{ "--approve", "--tools", "write", "--session", archive },
+            .timeout_ms = 25000,
+            .stages = stages.items,
+        }));
+        try Case.contains(output, "cfg17 original bookmarked question");
+        if (project_masks) {
+            try Case.absent(output, users);
+            try Case.absent(output, "cfg17 unbookmarked original question");
+        } else {
+            try Case.contains(output, "cfg17 unbookmarked original question");
+        }
+        try Case.absent(output, "Branch selected.");
+        try std.testing.expectEqual(changes.len, std.mem.count(u8, output, "Reloaded:"));
+        try std.testing.expectEqualStrings(archive_text, try ctx.read(archive));
+        try std.testing.expectEqualStrings(project_bytes, try ctx.read(project));
+        try std.testing.expectEqualStrings(omitted, try ctx.read(profile));
+        try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+    }
 }
 
 fn skillCompletion(ctx: *Case) !void {
@@ -6665,6 +7176,76 @@ fn scopedTranscriptWheel(ctx: *Case) !void {
     try Case.contains(output, "oldest entry");
     try Case.absent(output, "pi-zig changelog (summary):");
     try std.testing.expectEqualStrings(history, try ctx.read(archive));
+}
+
+fn reloadOwnedTranscriptWheel(ctx: *Case) !void {
+    // Exact raw wheel-scope and fresh selector receipts are POSIX PTY evidence.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const archive = "wheel-owner-reload.jsonl";
+    const history =
+        \\{"type":"header","id":"wheel-owner-reload","cwd":".","tipId":"m8","next_seq":9}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"wheel oldest original"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"wheel second original"}
+        \\{"type":"message","id":"m3","parentId":"m2","role":"user","content":"wheel third original"}
+        \\{"type":"message","id":"m4","parentId":"m3","role":"assistant","content":"wheel fourth original"}
+        \\{"type":"message","id":"m5","parentId":"m4","role":"user","content":"wheel fifth original"}
+        \\{"type":"message","id":"m6","parentId":"m5","role":"assistant","content":"wheel sixth original"}
+        \\{"type":"message","id":"m7","parentId":"m6","role":"user","content":"wheel seventh original"}
+        \\{"type":"message","id":"m8","parentId":"m7","role":"assistant","content":"wheel latest original"}
+        \\
+    ;
+    const profile = "agent/settings.json";
+    const fixture_down = "\x1b[<65;18;4M";
+    const first = "[1/8] Filter:";
+    const before = "[7/8] Filter:";
+    const after = "[8/8] Filter:";
+    const saved = "Saved to your user profile for future starts.";
+    const wheel_on = "\x1b[?1000h\x1b[?1006h";
+    const wheel_off = "\x1b[?1006l\x1b[?1000l";
+
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+    try ctx.write(archive, history);
+    try ctx.write(profile, "{\"fullscreenWheelScrollLines\":6,\"untouched\":\"kept\"}");
+    try ctx.answers(&.{});
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            .{ .keys = "/session browse\r" },
+            .{ .wait_for = .{ .saw = first }, .keys = fixture_down },
+            .{ .wait_for = .{ .saw = before }, .keys = "\r" },
+            .{ .wait_for = .prompt, .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = "Runtime settings (this process only)" }, .keys = "\x1b[A\x1b[A\r" },
+            .{ .wait_for = .{ .saw = "Display defaults (user profile)" }, .keys = "transcript mouse wheel\r" },
+            .{ .wait_for = .{ .saw = "Choose default: Transcript mouse wheel" }, .keys = "100 rows\r" },
+            .{ .wait_for = .{ .saw = "Save Transcript mouse wheel: 100 rows?" }, .keys = "\x1b[A\r" },
+            .{ .wait_for = .prompt, .keys = "/session browse\r" },
+            .{ .wait_for = .{ .saw = first }, .keys = fixture_down },
+            .{ .wait_for = .{ .saw = before }, .keys = "\r" },
+            .{ .wait_for = .prompt, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = "/session browse\r" },
+            .{ .wait_for = .{ .saw = first }, .keys = fixture_down },
+            .{ .wait_for = .{ .saw = after }, .keys = "\r" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    }));
+
+    var rest = output;
+    const earlier = [_][]const u8{ wheel_on, first, before, wheel_off, "[m2] assistant excerpt:", "wheel second original" };
+    const committed = [_][]const u8{ wheel_on, first, after, wheel_off, "[m1] user excerpt:", "wheel oldest original" };
+    for (earlier ++ [_][]const u8{saved} ++ earlier ++ [_][]const u8{"Reloaded:"} ++ committed) |marker| {
+        try Case.contains(rest, marker);
+        rest = rest[std.mem.indexOf(u8, rest, marker).? + marker.len ..];
+    }
+    try t.expectEqual(@as(usize, 3), std.mem.count(u8, output, wheel_on));
+    try t.expectEqual(@as(usize, 3), std.mem.count(u8, output, wheel_off));
+    try t.expectEqualStrings(history, try ctx.read(archive));
+    const persisted = try ctx.parse(try ctx.read(profile));
+    try t.expectEqual(@as(i64, 100), try Case.number(persisted, "fullscreenWheelScrollLines"));
+    try t.expectEqualStrings("kept", try Case.text(persisted, "untouched"));
+    try t.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn transcriptSearchEntry(ctx: *Case) !void {

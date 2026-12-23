@@ -905,7 +905,12 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             };
             label.* = try treeRowText(a, row, e, i, view.selected, e.label);
         }
-        const configured = if (ctx.live) |live| if (live.settings) |settings| settings.tree_filter else null else null;
+        const configured = initial_filter: {
+            const live = ctx.live orelse break :initial_filter null;
+            const settings = live.settings orelse break :initial_filter null;
+            if (ctx.local_presentation) |presentation| break :initial_filter presentation.treeFilter(settings);
+            break :initial_filter settings.tree_filter;
+        };
         const layout: picker.Layout = if (configured) |mode| .{ .tree_with_filter = .{ .nodes = nodes, .initial = mode } } else .{ .tree = nodes };
         const tree_keys: keymap.TreeBindings = if (ctx.bindings) |bindings| bindings.tree_keys else .{};
         const edit_enabled = store.path != null and ctx.sess == &store.session;

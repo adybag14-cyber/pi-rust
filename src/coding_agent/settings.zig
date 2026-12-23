@@ -184,6 +184,16 @@ fn parseEditorPadding(value: Value) ?usize {
     };
 }
 
+const WheelPreference = @import("../tui/wheel.zig").Preference;
+
+fn parseTranscriptWheel(value: Value) ?WheelPreference {
+    return switch (value) {
+        .string => |mode| if (std.mem.eql(u8, mode, "auto")) .auto else null,
+        .integer => |lines| if (lines >= 1 and lines <= 100) .{ .lines = @intCast(lines) } else null,
+        else => null,
+    };
+}
+
 fn parseCodeBlockIndent(value: Value) ?CodeIndent {
     if (value != .string) return null;
     return CodeIndent.parse(value.string);
@@ -235,11 +245,14 @@ const PaletteDepthPreference = enum {
 pub const LocalPresentation = struct {
     pub const Escape = @import("../tui/editor.zig").DoubleEscapeAction;
     pub const Mermaid = enum { off, final, streaming };
+    const TreeFilter = @import("../tui/picker.zig").Filter;
 
     double_escape: Escape = .none,
+    tree_filter: ?TreeFilter = null,
     // A malformed owner preference does not replace the last committed choice.
     show_hardware_cursor: ?bool = false,
     clear_on_shrink: ?bool = null,
+    transcript_wheel: ?WheelPreference = null,
     mermaid: Mermaid = .off,
     // A staged malformed hint holds the previous committed padding.
     output_pad: ?bool = false,
@@ -251,6 +264,7 @@ pub const LocalPresentation = struct {
     code_block_indent: ?CodeIndent = CodeIndent.standard,
     // A present malformed exit preference holds the last good owner choice.
     fullscreen_exit_output: ?FullscreenExitOutput = .unchanged,
+    terminal_links: ?bool = null,
     terminal_progress: ?bool = default_terminal_progress,
     collapse_changelog: ?bool = default_collapse_changelog,
     // A malformed present setting holds the last good owner depth.
@@ -265,8 +279,10 @@ pub const LocalPresentation = struct {
     pub fn fromStartup(s: Settings) LocalPresentation {
         return .{
             .double_escape = s.double_escape,
+            .tree_filter = s.tree_filter,
             .show_hardware_cursor = s.show_hardware_cursor,
             .clear_on_shrink = s.terminal_clear_on_shrink,
+            .transcript_wheel = s.transcript_wheel,
             .mermaid = if (s.markdown_mermaid_final) .final else if (s.markdown_mermaid_streaming) .streaming else .off,
             .output_pad = s.output_pad,
             .output_pad_omitted = !s.output_pad_explicit,
@@ -274,6 +290,7 @@ pub const LocalPresentation = struct {
             .code_block_indent = s.markdown_code_indent,
             .editor_padding_x = s.editor_padding_x,
             .fullscreen_exit_output = s.fullscreen_exit_output,
+            .terminal_links = if (s.terminal_links_explicit) s.terminal_links else null,
             .terminal_progress = s.terminal_progress,
             .collapse_changelog = s.collapse_changelog,
             .palette_depth = PaletteDepthPreference.fromSetting(s.true_color),
@@ -310,11 +327,26 @@ pub const LocalPresentation = struct {
         return self.fullscreen_exit_output orelse startup;
     }
 
+    /// A later owned local picker may change its cadence, never whether it
+    /// requests or consumes wheel reports.
+    pub fn transcriptWheel(self: LocalPresentation, startup: ?WheelPreference, owned_local_fullscreen: bool) ?WheelPreference {
+        const admitted = startup orelse return null;
+        if (!owned_local_fullscreen) return admitted;
+        return self.transcript_wheel orelse admitted;
+    }
+
     /// A committed owner preference can only tune a previously admitted
     /// progress channel for a later turn; it cannot create one.
     pub fn laterTurnProgress(self: LocalPresentation, startup_enabled: bool, owner_reload_allowed: bool) bool {
         if (!startup_enabled or !owner_reload_allowed) return startup_enabled;
         return self.terminal_progress orelse startup_enabled;
+    }
+
+    /// Later owned local output can change its presentation only within
+    /// the launcher's already established hyperlink allowance.
+    pub fn laterTurnLinks(self: LocalPresentation, startup_enabled: bool, owner_reload_allowed: bool) bool {
+        if (!startup_enabled or !owner_reload_allowed) return startup_enabled;
+        return self.terminal_links orelse startup_enabled;
     }
 
     /// Only the owner preference for the next admitted local /changelog.
@@ -327,6 +359,10 @@ pub const LocalPresentation = struct {
     pub fn transcriptScrollbar(self: LocalPresentation, startup: *const Settings, owned_local_fullscreen: bool) TranscriptScrollbar {
         if (!owned_local_fullscreen) return startup.transcript_scrollbar;
         return startup.project_transcript_scrollbar orelse (self.transcript_scrollbar orelse startup.transcript_scrollbar);
+    }
+
+    pub fn treeFilter(self: LocalPresentation, startup: *const Settings) ?TreeFilter {
+        return startup.project_tree_filter orelse (self.tree_filter orelse startup.tree_filter);
     }
 
     pub fn composerHardwareCursor(self: LocalPresentation, startup: *const Settings, owned_local_fullscreen: bool) bool {
@@ -345,11 +381,15 @@ pub const LocalPresentation = struct {
         var out = self;
         if (obj.get("fullscreenScrollbar")) |value| out.transcript_scrollbar = parseFullscreenScrollbar(value);
         if (obj.get("collapseChangelog")) |value| out.collapse_changelog = parseCollapseChangelog(value);
+        if (obj.get("treeFilterMode")) |value| {
+            out.tree_filter = if (value == .string) (TreeFilter.fromConfig(value.string) catch null) else null;
+        }
         if (obj.get("showHardwareCursor")) |value| out.show_hardware_cursor = if (value == .bool) value.bool else null;
         if (obj.get("outputPad")) |value| {
             out.output_pad = parseOutputPad(value);
             out.output_pad_omitted = false;
         }
+        if (obj.get("fullscreenWheelScrollLines")) |value| out.transcript_wheel = parseTranscriptWheel(value);
         if (obj.get("editorPaddingX")) |value| out.editor_padding_x = parseEditorPadding(value);
         if (obj.get("fullscreenExitOutput")) |value| {
             out.fullscreen_exit_output = if (value == .string)
@@ -368,6 +408,7 @@ pub const LocalPresentation = struct {
             };
             if (terminal == .object) {
                 if (terminal.object.get("showTerminalProgress")) |value| out.terminal_progress = parseTerminalProgress(value);
+                if (terminal.object.get("hyperlinks")) |value| out.terminal_links = value == .bool and value.bool;
                 if (terminal.object.get("trueColor")) |value| out.palette_depth = PaletteDepthPreference.parse(value);
             } else {
                 out.terminal_progress = null;
@@ -396,14 +437,18 @@ pub const LocalPresentation = struct {
         const last_good_pad = self.output_pad orelse false;
         const last_good_pad_omitted = self.output_pad_omitted;
         const last_good_cursor = self.show_hardware_cursor orelse true;
+        const last_good_wheel = self.transcript_wheel;
         const last_good_indent = self.code_block_indent orelse CodeIndent.standard;
         const last_good_editor_padding = self.editor_padding_x orelse 0;
         const last_good_exit = self.fullscreen_exit_output orelse .unchanged;
+        const last_good_links = self.terminal_links;
         const last_good_progress = self.terminal_progress orelse default_terminal_progress;
         const last_good_changelog = self.collapse_changelog orelse default_collapse_changelog;
         const last_good_depth = self.palette_depth orelse .automatic;
+        const last_good_tree_filter = self.tree_filter;
         const last_good_scrollbar = self.transcript_scrollbar orelse .auto;
         self.* = staged;
+        if (self.tree_filter == null) self.tree_filter = last_good_tree_filter;
         if (self.transcript_scrollbar == null) self.transcript_scrollbar = last_good_scrollbar;
         if (self.palette_depth == null) self.palette_depth = last_good_depth;
         if (self.output_pad == null) {
@@ -414,7 +459,9 @@ pub const LocalPresentation = struct {
         if (self.editor_padding_x == null) self.editor_padding_x = last_good_editor_padding;
         if (self.fullscreen_exit_output == null) self.fullscreen_exit_output = last_good_exit;
         if (self.terminal_progress == null) self.terminal_progress = last_good_progress;
+        if (self.terminal_links == null) self.terminal_links = last_good_links;
         if (self.collapse_changelog == null) self.collapse_changelog = last_good_changelog;
+        self.transcript_wheel = if (last_good_wheel) |admitted| self.transcript_wheel orelse admitted else null;
         if (self.show_hardware_cursor == null) self.show_hardware_cursor = last_good_cursor;
     }
 
@@ -611,7 +658,8 @@ pub const Settings = struct {
     double_escape: @import("../tui/editor.zig").DoubleEscapeAction = .none,
     show_hardware_cursor: bool = false,
     project_show_hardware_cursor: ?bool = null,
-    tree_filter: ?@import("../tui/picker.zig").Filter = null,
+    tree_filter: ?LocalPresentation.TreeFilter = null,
+    project_tree_filter: ?LocalPresentation.TreeFilter = null,
     enable_skill_commands: bool = true,
     steering_mode: QueueMode = .@"one-at-a-time",
     follow_up_mode: QueueMode = .@"one-at-a-time",
@@ -769,14 +817,7 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
         // Capturing terminal mouse reports and erase-to-end controls belong
         // to the user's profile; even a trusted project cannot turn them on.
         if (obj.get("fullscreenWheelScrollLines")) |value| {
-            s.transcript_wheel = switch (value) {
-                .string => if (std.mem.eql(u8, value.string, "auto")) .auto else return error.InvalidFullscreenWheelLines,
-                .integer => if (value.integer >= 1 and value.integer <= 100)
-                    .{ .lines = @intCast(value.integer) }
-                else
-                    return error.InvalidFullscreenWheelLines,
-                else => return error.InvalidFullscreenWheelLines,
-            };
+            s.transcript_wheel = parseTranscriptWheel(value) orelse return error.InvalidFullscreenWheelLines;
         }
         if (obj.get("fullscreenCopyOnSelect")) |value| {
             if (value != .bool) return error.InvalidFullscreenCopyOnSelect;
@@ -886,7 +927,11 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
         s.editor_padding_x = padding orelse 0;
         if (!profile_deadline) s.project_editor_padding_x = padding;
     }
-    if (obj.get("treeFilterMode")) |v| s.tree_filter = try @import("../tui/picker.zig").Filter.fromConfig(try string(v));
+    if (obj.get("treeFilterMode")) |v| {
+        const mode = try LocalPresentation.TreeFilter.fromConfig(try string(v));
+        s.tree_filter = mode;
+        if (!profile_deadline) s.project_tree_filter = mode;
+    }
     if (obj.get("enableSkillCommands") orelse blk: {
         const legacy = obj.get("skills") orelse break :blk null;
         if (legacy != .object) break :blk null;
@@ -1355,6 +1400,52 @@ test "terminal image preferences are profile only and never infer capability" {
     try layer(t.allocator, &s, "{\"terminal\":{\"images\":false}}");
     try t.expectEqual(p.Protocol.disabled, s.terminal_images.protocol);
     try t.expectEqual(@as(?usize, null), s.terminal_images.kittyColumns(.owned_local_view, .kitty_direct_rgba, 80));
+}
+
+test "owner hyperlink reload keeps startup permission and fails closed on a present nontrue value" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const allowed_profile = "{\"terminal\":{\"hyperlinks\":true}}";
+    var startup = try parse(a, allowed_profile);
+    defer startup.deinit(a);
+    var owner = LocalPresentation.fromStartup(startup);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const profile = "settings.json";
+    const absent_file = try LocalPresentation.stage(a, io, home);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = profile, .data = "{\"terminal\":{\"hyperlinks\":false}}" });
+    const suppression = try LocalPresentation.stage(a, io, home);
+    try t.expect(owner.laterTurnLinks(true, true));
+    owner.commit(suppression);
+    try t.expect(!owner.laterTurnLinks(true, true));
+    try t.expect(owner.laterTurnLinks(true, false));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = profile, .data = "{\"terminal\":{}}" });
+    owner.commit(try LocalPresentation.stage(a, io, home));
+    owner.commit(absent_file);
+    try t.expect(!owner.laterTurnLinks(true, true));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = profile, .data = allowed_profile });
+    const explicit_true = try LocalPresentation.stage(a, io, home);
+    owner.commit(explicit_true);
+    try t.expect(owner.laterTurnLinks(true, true));
+    try t.expect(!owner.laterTurnLinks(false, true));
+    try t.expect(!owner.laterTurnLinks(false, false));
+
+    for ([_][]const u8{ "\"auto\"", "\"true\"", "null", "1", "{}" }) |value| {
+        owner.commit(explicit_true);
+        const invalid = try std.fmt.allocPrint(a, "{{\"terminal\":{{\"hyperlinks\":{s}}}}}", .{value});
+        defer a.free(invalid);
+        try tmp.dir.writeFile(io, .{ .sub_path = profile, .data = invalid });
+        owner.commit(try LocalPresentation.stage(a, io, home));
+        try t.expect(!owner.laterTurnLinks(true, true));
+        owner.commit(absent_file);
+        try t.expect(!owner.laterTurnLinks(true, true));
+    }
 }
 
 test "terminal hyperlinks require a deliberate boolean profile value" {
@@ -2209,6 +2300,52 @@ test "only profile settings can opt into transcript mouse, tail erase or condens
     try t.expectError(error.InvalidCollapseChangelog, layer(t.allocator, &s, "{\"collapseChangelog\":1}"));
 }
 
+test "owner wheel reload tunes only an already admitted transcript picker" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var startup = try parse(a, "{\"fullscreenWheelScrollLines\":6}");
+    defer startup.deinit(a);
+    var disabled = try parse(a, "{}");
+    defer disabled.deinit(a);
+    try layerScoped(a, &startup, "{\"fullscreenWheelScrollLines\":100}", false);
+    try layerScoped(a, &disabled, "{\"fullscreenWheelScrollLines\":\"auto\"}", false);
+    try t.expectEqual(@as(u8, 6), startup.transcript_wheel.?.lines);
+    try t.expect(disabled.transcript_wheel == null);
+
+    var owner = LocalPresentation.fromStartup(startup);
+    var unopened = LocalPresentation.fromStartup(disabled);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const profile = "settings.json";
+    const absent_file = try LocalPresentation.stage(a, io, home);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = profile, .data = "{\"fullscreenWheelScrollLines\":100}" });
+    const staged = try LocalPresentation.stage(a, io, home);
+    try t.expectEqual(@as(u8, 6), owner.transcriptWheel(startup.transcript_wheel, true).?.lines);
+    owner.commit(staged);
+    unopened.commit(staged);
+    try t.expectEqual(@as(u8, 100), owner.transcriptWheel(startup.transcript_wheel, true).?.lines);
+    try t.expectEqual(@as(u8, 6), owner.transcriptWheel(startup.transcript_wheel, false).?.lines);
+    try t.expect(unopened.transcript_wheel == null);
+    try t.expect(unopened.transcriptWheel(disabled.transcript_wheel, true) == null);
+    try t.expect(owner.transcriptWheel(null, true) == null);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = profile, .data = "{\"fullscreenWheelScrollLines\":\"auto\"}" });
+    owner.commit(try LocalPresentation.stage(a, io, home));
+    try t.expect(owner.transcriptWheel(startup.transcript_wheel, true).? == .auto);
+    for ([_][]const u8{ "{\"fullscreenWheelScrollLines\":101}", "{\"fullscreenWheelScrollLines\":\"AUTO\"}", "{}" }) |bad_or_missing| {
+        try tmp.dir.writeFile(io, .{ .sub_path = profile, .data = bad_or_missing });
+        owner.commit(try LocalPresentation.stage(a, io, home));
+        try t.expect(owner.transcriptWheel(startup.transcript_wheel, true).? == .auto);
+    }
+    owner.commit(absent_file);
+    try t.expect(owner.transcriptWheel(startup.transcript_wheel, true).? == .auto);
+    try t.expectEqual(@as(u8, 6), startup.transcript_wheel.?.lines);
+}
+
 test "fullscreen scrollbar accepts only the three configured modes" {
     const t = std.testing;
     var s: Settings = .{};
@@ -2330,6 +2467,53 @@ test "profile WebSocket connect budget cannot remove an independent request dead
         try t.expectError(error.ProviderConnectionDeadlineElapsed, profile.websocket_connect.remaining(0));
         try t.expectEqual(@as(?usize, 7900), profile.http_idle_timeout_ms);
     }
+}
+
+test "owner tree filter stages only supported values and keeps project precedence" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const Filter = LocalPresentation.TreeFilter;
+    var temp = t.tmpDir(.{});
+    defer temp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try temp.dir.realPath(io, &path_buf)];
+
+    var startup = try parse(a, "{\"treeFilterMode\":\"labeled-only\"}");
+    defer startup.deinit(a);
+    var owner = LocalPresentation.fromStartup(startup);
+    try t.expectEqual(@as(?Filter, .labeled), owner.treeFilter(&startup));
+
+    for ([_]struct { []const u8, Filter }{
+        .{ "{\"treeFilterMode\":\"all\"}", .all },
+        .{ "{\"treeFilterMode\":\"default\"}", .default },
+        .{ "{\"treeFilterMode\":\"no-tools\"}", .no_tools },
+        .{ "{\"treeFilterMode\":\"labeled-only\"}", .labeled },
+        .{ "{\"treeFilterMode\":\"user-only\"}", .users },
+    }) |item| {
+        const old = owner.treeFilter(&startup);
+        try temp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = item[0] });
+        const staged = try LocalPresentation.stage(a, io, dir);
+        try t.expectEqual(@as(?Filter, item[1]), staged.tree_filter);
+        try t.expectEqual(old, owner.treeFilter(&startup));
+        owner.commit(staged);
+        try t.expectEqual(@as(?Filter, item[1]), owner.treeFilter(&startup));
+    }
+    for ([_][]const u8{ "{}", "{\"treeFilterMode\":false}", "{\"treeFilterMode\":\"bad\"}", "{\"treeFilterMode\":null}" }) |bad| {
+        try temp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = bad });
+        const staged = try LocalPresentation.stage(a, io, dir);
+        try t.expect(staged.tree_filter == null);
+        owner.commit(staged);
+        try t.expectEqual(@as(?Filter, .users), owner.treeFilter(&startup));
+    }
+    try temp.dir.deleteFile(io, "settings.json");
+    owner.commit(try LocalPresentation.stage(a, io, dir));
+    try t.expectEqual(@as(?Filter, .users), owner.treeFilter(&startup));
+    try t.expectEqual(@as(?Filter, .labeled), startup.tree_filter);
+
+    try layerScoped(a, &startup, "{\"treeFilterMode\":\"no-tools\"}", false);
+    try t.expectEqual(@as(?Filter, .no_tools), startup.project_tree_filter);
+    try t.expectEqual(@as(?Filter, .no_tools), owner.treeFilter(&startup));
 }
 
 test "owned composer hardware cursor reload keeps the last good value and startup overrides" {
