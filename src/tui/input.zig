@@ -178,11 +178,26 @@ pub const ComposerJob = struct {
 };
 
 pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, history: *editor.History, commands: []const []const u8, bindings: @import("keys.zig").Bindings, initial_literal: ?[]const u8, prefs: DraftPreferences) !Message {
+    return switch (try readWithOwnedChooser(reader, a, io, enabled, history, commands, bindings, initial_literal, prefs, null)) {
+        .message => |message| message,
+        .chooser => unreachable,
+    };
+}
+
+pub const ForegroundRead = union(enum) {
+    message: Message,
+    chooser: editor.OwnedChooserAction,
+};
+
+pub fn readWithOwnedChooser(reader: *Io.Reader, a: Allocator, io: Io, enabled: bool, history: *editor.History, commands: []const []const u8, bindings: @import("keys.zig").Bindings, initial_literal: ?[]const u8, prefs: DraftPreferences, chooser: ?*editor.OwnedChooser) !ForegroundRead {
     if (prefs.seeded_literal_entered) |entered| entered.* = false;
+    const owned = if (enabled and initial_literal == null and prefs.fullscreen_ownership != null) chooser else null;
+    if (chooser) |previous| if (previous.willRestore() and owned == null) return error.TerminalForegroundLost;
     var keyboard = (if (enabled) Keyboard.enter(io) else null) orelse {
+        if (owned) |previous| if (previous.willRestore()) return error.TerminalForegroundLost;
         if (initial_literal != null) try render.printLine(io, "Cannot edit here; no draft was sent.");
         try render.prompt(io);
-        return read(reader, a, io);
+        return .{ .message = try read(reader, a, io) };
     };
     var restore = true;
     defer if (restore) keyboard.restore() catch {};
@@ -197,7 +212,7 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
         .{ .ownership = ownership, .keyboard = &keyboard, .raw = &restore, .hidden = &cursor_hidden }
     else
         null;
-    const message = try readBounded(reader, a, io, limit, .{
+    const from_reader = readBoundedWithOwnedChooser(reader, a, io, limit, .{
         .history = history,
         .bindings = bindings,
         .commands = commands,
@@ -216,17 +231,26 @@ pub fn readWithDraftPreferences(reader: *Io.Reader, a: Allocator, io: Io, enable
         .composer_job = if (job) |*control| control else null,
         .external_editor = prefs.external_editor,
         .intent = &intent,
-    });
-    errdefer a.free(message.text);
+    }, owned);
+    const received: ?Message = if (from_reader) |message| message else |err| parked: {
+        const previous = owned orelse return err;
+        if (err != error.OwnedChooserReady or !previous.inputPending()) return err;
+        break :parked null;
+    };
+    errdefer if (received) |message| a.free(message.text);
     if (cursor_hidden) {
         try render.writeAll(io, "\x1b[?25h");
         cursor_hidden = false;
     }
     try keyboard.restore();
     restore = false;
-    if (message.intent == .submit) try history.remember(a, message);
-    if (prefs.seeded_literal_entered) |entered| entered.* = didEnterLiteralSeed(initial_literal, message);
-    return message;
+    if (received) |message| {
+        if (message.intent == .submit) try history.remember(a, message);
+        if (prefs.seeded_literal_entered) |entered| entered.* = didEnterLiteralSeed(initial_literal, message);
+        return .{ .message = message };
+    }
+    const action = owned.?.releaseInput() orelse return error.InvalidInput;
+    return .{ .chooser = action };
 }
 
 // Called only after a successful raw editor read. A non-null seed is copied
@@ -235,11 +259,11 @@ fn didEnterLiteralSeed(raw_editor_seed: ?[]const u8, message: Message) bool {
     return raw_editor_seed != null and message.literal and message.intent == .submit;
 }
 
-fn physical(reader: *Io.Reader, a: Allocator, io: ?Io, budget: *usize, opts: ?editor.Options, block: bool) !PhysicalLine {
+fn physical(reader: *Io.Reader, a: Allocator, io: ?Io, budget: *usize, opts: ?editor.Options, block: bool, chooser: ?*editor.OwnedChooser) !PhysicalLine {
     var config = opts orelse return readLine(reader, a, budget);
     var receipt: ?editor.SeededReviewFrame = null;
     config.seeded_review_frame = &receipt;
-    const text = try editor.edit(reader, a, io, config, budget.*, block);
+    const text = try editor.editWithOwnedChooser(reader, a, io, config, budget.*, block, chooser);
     errdefer a.free(text);
     const charge = if (receipt) |frame| owned: {
         const framing = start.len + end.len;
@@ -256,6 +280,10 @@ fn physical(reader: *Io.Reader, a: Allocator, io: ?Io, budget: *usize, opts: ?ed
 pub const containsLogin = @import("../agent/transcript.zig").containsLogin;
 
 fn readBounded(reader: *Io.Reader, a: Allocator, io: ?Io, max: usize, opts: ?editor.Options) !Message {
+    return readBoundedWithOwnedChooser(reader, a, io, max, opts, null);
+}
+
+fn readBoundedWithOwnedChooser(reader: *Io.Reader, a: Allocator, io: ?Io, max: usize, opts: ?editor.Options, chooser: ?*editor.OwnedChooser) !Message {
     var remaining = max;
     var block = false;
     var pasted = false;
@@ -265,7 +293,8 @@ fn readBounded(reader: *Io.Reader, a: Allocator, io: ?Io, max: usize, opts: ?edi
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     while (true) {
-        const physical_line = physical(reader, a, io, &remaining, opts, block) catch |err| switch (err) {
+        const owned = if (first and !block and !open) chooser else null;
+        const physical_line = physical(reader, a, io, &remaining, opts, block, owned) catch |err| switch (err) {
             error.EndOfStream => if (block or open) return error.UnterminatedPaste else return err,
             else => return err,
         };

@@ -175,7 +175,7 @@ Profile and trusted project `settings.json` files accept one optional UTF-8 byte
 
 ### Choose what /tree shows first
 
-Set `"treeFilterMode": "labeled-only"` in your Pi settings to open the fullscreen `/tree` picker on labeled branches. The accepted modes are `default`, `no-tools`, `user-only`, `labeled-only`, and `all`. A trusted project can override your global choice. Omitting the setting keeps the native picker's previous starting view.
+Set `"treeFilterMode": "labeled-only"` in your Pi settings to open the fullscreen `/tree` picker on labeled branches. The accepted modes are `default`, `no-tools`, `user-only`, `labeled-only`, and `all`. A trusted project can override your global choice. An owned fullscreen tree starts in Pi's default view when the setting is absent. Removing the owner setting and running /reload restores that view unless a trusted project overrides it; an invalid value keeps the last good view. Set "treeFilterMode" to "all" to restore the previous all-mode starting choice. Nonowned and low-level tree behavior is unchanged.
 
 Filtering changes only what the picker shows, not the stored tree or the active branch. Select a row to change branches, or cancel to leave the session untouched. The explicit `default` mode hides native bookkeeping rows; `no-tools` also hides tool results. Hidden custom text remains hidden under every filter.
 
@@ -468,7 +468,7 @@ Add `{"tui.input.tab":["f2","f3"]}` to that explicit keymap to complete or accep
 
 An explicit keymap can add a normal fullscreen submit key with `{"tui.input.submit":"f8"}` (F2–F12). When the suggestion list is visible, it accepts the selection just like Enter, without submitting. It never submits a literal draft, masked login text or block input. Physical Enter and cancellation remain unchanged.
 
-With `"doubleEscapeAction": "tree"` or `"fork"` in the user profile, a standalone pair of Escape keys in an empty fullscreen editor opens the corresponding picker. Confirmation is still required; the key pair never saves or forks by itself. `"none"` is the native default. Project settings, nonempty, masked or literal drafts, and piped input do not trigger this shortcut.
+In a directly owned local fullscreen editor, a standalone pair of Escape keys with an empty draft opens the tree picker when `doubleEscapeAction` is omitted. Set `"doubleEscapeAction": "none"` in the user profile to restore the previous no-shortcut behavior. Explicit `"tree"` and `"fork"` still open their respective pickers in the supported fullscreen editor. Opening a picker never selects a branch, forks, or saves without confirmation. Project settings, nonempty, masked or literal drafts, and piped input do not trigger this shortcut.
 
 `/scoped-models` shows the current cycling list. Supply a comma-separated model pattern list, `*` for all current-provider models, or `reset` for the startup selection. A scope change only affects cycling, not the live model or saved settings. `/reload` stages new theme files alongside Markdown resources; a broken explicit theme does not replace the live palette.
 

@@ -16,6 +16,13 @@ const session = @import("../agent/session.zig");
 const slash = @import("slash.zig");
 const live_state = @import("live_state.zig");
 
+pub const OwnedChooserResult = union(enum) {
+    cancelled,
+    normal: Result,
+};
+
+const max_picker_entries = 20000;
+
 pub const Result = union(enum) {
     skip,
     handled,
@@ -43,10 +50,28 @@ fn selectFlat(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, la
 }
 
 fn selectFlatWithStatus(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, state: @import("../tui/capabilities.zig").ProgramState) !?usize {
+    return selectFlatTracked(ctx, reader, title, labels, initial, state, null);
+}
+
+fn selectFlatTracked(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, state: @import("../tui/capabilities.zig").ProgramState, cancelled: ?*bool) !?usize {
     const status = if (labels.len != 0) ctx.program_status else null;
     if (status) |active| active.report(state);
     defer if (status) |active| active.report(.idle);
-    return picker.selectMenuWithKeys(ctx.gpa, ctx.io, reader, title, labels, initial, .flat, .{ .moves = profileMoves(ctx) });
+    return selectTracked(ctx, reader, title, labels, initial, .flat, .{ .moves = profileMoves(ctx) }, cancelled);
+}
+
+fn selectTracked(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: picker.Layout, bindings: picker.PickerKeys, cancelled: ?*bool) !?usize {
+    if (cancelled) |receipt| {
+        return switch (try picker.selectMenuWithOwnedCancel(ctx.gpa, ctx.io, reader, title, labels, initial, layout, bindings)) {
+            .selected => |row| row,
+            .closed => null,
+            .cancelled => action: {
+                receipt.* = true;
+                break :action null;
+            },
+        };
+    }
+    return picker.selectMenuWithKeys(ctx.gpa, ctx.io, reader, title, labels, initial, layout, bindings);
 }
 
 /// Both startup and slash commands select by position in the original
@@ -712,7 +737,38 @@ fn showLocalBranchSummary(ctx: slash.SlashContext, reader: *Io.Reader, id: ?[]co
     return .handled;
 }
 
+pub fn hasOwnedChooserTarget(sess: *const session.Session, action: editor.DoubleEscapeAction) bool {
+    const entries = sess.entries.items;
+    if (entries.len == 0 or entries.len > max_picker_entries) return false;
+    if (action == .tree) return true;
+    if (action != .fork) return false;
+    for (entries) |*entry| {
+        if (entry.canForkBefore()) return true;
+    }
+    return false;
+}
+
+pub fn dispatchOwnedChooser(ctx: slash.SlashContext, reader: *Io.Reader, action: editor.OwnedChooserAction) !OwnedChooserResult {
+    if (!ctx.local_fullscreen or !ctx.local_transcript_viewport or ctx.store == null)
+        return .{ .normal = .skip };
+    var cancelled = false;
+    const command: []const u8 = switch (action) {
+        .tree => "/tree",
+        .fork => "/fork",
+    };
+    const result = try dispatchImpl(ctx, reader, command, &cancelled);
+    if (cancelled) {
+        std.debug.assert(result == .handled);
+        return .cancelled;
+    }
+    return .{ .normal = result };
+}
+
 pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8) !Result {
+    return dispatchImpl(ctx, reader, command, null);
+}
+
+fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8, cancelled: ?*bool) !Result {
     if (slash.treeReviewCommand(command)) |request| {
         if (request.kind == .summary) return showLocalBranchSummary(ctx, reader, request.target);
         try slash.showTreePreview(ctx, request.target);
@@ -884,7 +940,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
     }
 
     const entries = ctx.sess.entries.items;
-    if (entries.len > 20000) return error.TooManyEntriesForPicker;
+    if (entries.len > max_picker_entries) return error.TooManyEntriesForPicker;
     if (tree) {
         const view = try tree_project.outline(a, ctx.sess);
         const nodes = try a.alloc(picker.Node, entries.len);
@@ -930,7 +986,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             if (ctx.bindings) |bindings| .{ .bindings = bindings, .selected = &copy_requested } else null
         else
             null;
-        const chosen = try picker.selectMenuWithKeys(ctx.gpa, ctx.io, reader, "Select branch tip", labels, view.selected, layout, .{
+        const chosen = try selectTracked(ctx, reader, "Select branch tip", labels, view.selected, layout, .{
             .tree = tree_keys,
             .direct_tree_filter_toggles = true,
             .moves = profileMoves(ctx),
@@ -941,7 +997,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
                 .current = TreeLabelState.current,
                 .apply = TreeLabelState.apply,
             } else null,
-        }) orelse return .handled;
+        }, cancelled) orelse return .handled;
         const chosen_entry = &entries[view.rows[chosen].index];
         if (copy_requested) {
             const visible_message = chosen_entry.kind == .message and !chosen_entry.hiddenCustom() and
@@ -969,7 +1025,7 @@ pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
         }));
         try indices.append(a, remaining);
     }
-    const chosen = try selectFlat(ctx, reader, "Fork before a user turn and edit its text", labels.items, 0) orelse return .handled;
+    const chosen = try selectFlatTracked(ctx, reader, "Fork before a user turn and edit its text", labels.items, 0, .blocked_question, cancelled) orelse return .handled;
     const entry = entries[indices.items[chosen]];
     if (!editor.validDraft(entry.content)) return error.InvalidDraft;
     const text = try store.forkBefore(ctx.io, ctx.gpa, entry.id);
