@@ -248,7 +248,9 @@ pub const LocalPresentation = struct {
     const TreeFilter = @import("../tui/picker.zig").Filter;
 
     double_escape: Escape = .none,
+    double_escape_explicit_none: bool = false,
     tree_filter: ?TreeFilter = null,
+    tree_filter_rejected: bool = false,
     // A malformed owner preference does not replace the last committed choice.
     show_hardware_cursor: ?bool = false,
     clear_on_shrink: ?bool = null,
@@ -279,6 +281,7 @@ pub const LocalPresentation = struct {
     pub fn fromStartup(s: Settings) LocalPresentation {
         return .{
             .double_escape = s.double_escape,
+            .double_escape_explicit_none = s.double_escape_explicit_none,
             .tree_filter = s.tree_filter,
             .show_hardware_cursor = s.show_hardware_cursor,
             .clear_on_shrink = s.terminal_clear_on_shrink,
@@ -296,6 +299,11 @@ pub const LocalPresentation = struct {
             .palette_depth = PaletteDepthPreference.fromSetting(s.true_color),
             .transcript_scrollbar = s.transcript_scrollbar,
         };
+    }
+
+    pub fn composerDoubleEscape(self: LocalPresentation, owned_local_fullscreen: bool) Escape {
+        if (owned_local_fullscreen and self.double_escape == .none and !self.double_escape_explicit_none) return .tree;
+        return self.double_escape;
     }
 
     /// The automatic depth is captured once from the launcher's existing hints.
@@ -362,7 +370,7 @@ pub const LocalPresentation = struct {
     }
 
     pub fn treeFilter(self: LocalPresentation, startup: *const Settings) ?TreeFilter {
-        return startup.project_tree_filter orelse (self.tree_filter orelse startup.tree_filter);
+        return startup.project_tree_filter orelse self.tree_filter orelse .default;
     }
 
     pub fn composerHardwareCursor(self: LocalPresentation, startup: *const Settings, owned_local_fullscreen: bool) bool {
@@ -383,6 +391,7 @@ pub const LocalPresentation = struct {
         if (obj.get("collapseChangelog")) |value| out.collapse_changelog = parseCollapseChangelog(value);
         if (obj.get("treeFilterMode")) |value| {
             out.tree_filter = if (value == .string) (TreeFilter.fromConfig(value.string) catch null) else null;
+            out.tree_filter_rejected = out.tree_filter == null;
         }
         if (obj.get("showHardwareCursor")) |value| out.show_hardware_cursor = if (value == .bool) value.bool else null;
         if (obj.get("outputPad")) |value| {
@@ -400,6 +409,7 @@ pub const LocalPresentation = struct {
         if (obj.get("doubleEscapeAction")) |value| {
             if (value != .string) return error.InvalidDoubleEscapeAction;
             out.double_escape = std.meta.stringToEnum(Escape, value.string) orelse return error.InvalidDoubleEscapeAction;
+            out.double_escape_explicit_none = out.double_escape == .none;
         }
         if (obj.get("terminal")) |terminal| {
             if (terminal == .object) if (terminal.object.get("clearOnShrink")) |value| {
@@ -448,7 +458,8 @@ pub const LocalPresentation = struct {
         const last_good_tree_filter = self.tree_filter;
         const last_good_scrollbar = self.transcript_scrollbar orelse .auto;
         self.* = staged;
-        if (self.tree_filter == null) self.tree_filter = last_good_tree_filter;
+        if (self.tree_filter_rejected) self.tree_filter = last_good_tree_filter;
+        self.tree_filter_rejected = false;
         if (self.transcript_scrollbar == null) self.transcript_scrollbar = last_good_scrollbar;
         if (self.palette_depth == null) self.palette_depth = last_good_depth;
         if (self.output_pad == null) {
@@ -656,6 +667,7 @@ pub const Settings = struct {
     editor_padding_x: usize = 0,
     project_editor_padding_x: ?usize = null,
     double_escape: @import("../tui/editor.zig").DoubleEscapeAction = .none,
+    double_escape_explicit_none: bool = false,
     show_hardware_cursor: bool = false,
     project_show_hardware_cursor: ?bool = null,
     tree_filter: ?LocalPresentation.TreeFilter = null,
@@ -804,6 +816,7 @@ fn layerScoped(gpa: Allocator, s: *Settings, raw: []const u8, profile_deadline: 
     if (profile_deadline) {
         const presentation = try LocalPresentation.fromStartup(s.*).merged(obj);
         s.double_escape = presentation.double_escape;
+        s.double_escape_explicit_none = presentation.double_escape_explicit_none;
         s.terminal_clear_on_shrink = presentation.clear_on_shrink;
         s.markdown_mermaid_final = presentation.mermaid == .final;
         s.markdown_mermaid_streaming = presentation.mermaid == .streaming;
@@ -2255,6 +2268,56 @@ test "HTTP idle time limit is bounded, independent and user-profile only" {
     try t.expectEqual(@as(?usize, 8125), s.provider_timeout_ms);
 }
 
+test "owned composer alone defaults to tree and reload keeps explicit double Escape choices" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var startup = try parse(a, "{}");
+    defer startup.deinit(a);
+    try layerScoped(a, &startup, "{\"doubleEscapeAction\":\"fork\"}", false);
+    const omitted = LocalPresentation.fromStartup(startup);
+    try t.expectEqual(LocalPresentation.Escape.tree, omitted.composerDoubleEscape(true));
+    try t.expectEqual(LocalPresentation.Escape.none, omitted.composerDoubleEscape(false));
+
+    try layer(a, &startup, "{\"doubleEscapeAction\":\"none\"}");
+    try layerScoped(a, &startup, "{\"doubleEscapeAction\":\"tree\"}", false);
+    var live = LocalPresentation.fromStartup(startup);
+    try t.expectEqual(LocalPresentation.Escape.none, live.composerDoubleEscape(true));
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const missing = try LocalPresentation.stage(a, io, root);
+    try t.expectEqual(LocalPresentation.Escape.tree, missing.composerDoubleEscape(true));
+    try t.expectEqual(LocalPresentation.Escape.none, live.composerDoubleEscape(true));
+    for ([_]struct {
+        raw: []const u8,
+        before: LocalPresentation.Escape,
+        owned: LocalPresentation.Escape,
+        unowned: LocalPresentation.Escape,
+        valid: bool = true,
+    }{
+        .{ .raw = "{\"doubleEscapeAction\":\"fork\"}", .before = .none, .owned = .fork, .unowned = .fork },
+        .{ .raw = "{\"doubleEscapeAction\":true}", .before = .fork, .owned = .fork, .unowned = .fork, .valid = false },
+        .{ .raw = "{\"doubleEscapeAction\":\"tree\"}", .before = .fork, .owned = .tree, .unowned = .tree },
+        .{ .raw = "{\"doubleEscapeAction\":\"none\"}", .before = .tree, .owned = .none, .unowned = .none },
+        .{ .raw = "{\"doubleEscapeAction\":\"unknown\"}", .before = .none, .owned = .none, .unowned = .none, .valid = false },
+        .{ .raw = "{}", .before = .none, .owned = .tree, .unowned = .none },
+    }) |case| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = case.raw });
+        const stage = LocalPresentation.stage(a, io, root);
+        try t.expectEqual(case.before, live.composerDoubleEscape(true));
+        if (case.valid) {
+            live.commit(try stage);
+        } else {
+            try t.expectError(error.InvalidDoubleEscapeAction, stage);
+        }
+        try t.expectEqual(case.owned, live.composerDoubleEscape(true));
+        try t.expectEqual(case.unowned, live.composerDoubleEscape(false));
+    }
+}
+
 test "standalone double Escape is explicitly controlled by the user profile" {
     const t = std.testing;
     var s: Settings = .{};
@@ -2499,16 +2562,25 @@ test "owner tree filter stages only supported values and keeps project precedenc
         owner.commit(staged);
         try t.expectEqual(@as(?Filter, item[1]), owner.treeFilter(&startup));
     }
-    for ([_][]const u8{ "{}", "{\"treeFilterMode\":false}", "{\"treeFilterMode\":\"bad\"}", "{\"treeFilterMode\":null}" }) |bad| {
+    for ([_][]const u8{ "{\"treeFilterMode\":false}", "{\"treeFilterMode\":\"bad\"}", "{\"treeFilterMode\":null}" }) |bad| {
         try temp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = bad });
         const staged = try LocalPresentation.stage(a, io, dir);
-        try t.expect(staged.tree_filter == null);
+        try t.expect(staged.tree_filter == null and staged.tree_filter_rejected);
         owner.commit(staged);
         try t.expectEqual(@as(?Filter, .users), owner.treeFilter(&startup));
     }
+    try temp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{}" });
+    const omitted = try LocalPresentation.stage(a, io, dir);
+    try t.expect(omitted.tree_filter == null and !omitted.tree_filter_rejected);
+    try t.expectEqual(@as(?Filter, .users), owner.treeFilter(&startup));
+    owner.commit(omitted);
+    try t.expectEqual(@as(?Filter, .default), owner.treeFilter(&startup));
+    try temp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"treeFilterMode\":\"all\"}" });
+    owner.commit(try LocalPresentation.stage(a, io, dir));
+    try t.expectEqual(@as(?Filter, .all), owner.treeFilter(&startup));
     try temp.dir.deleteFile(io, "settings.json");
     owner.commit(try LocalPresentation.stage(a, io, dir));
-    try t.expectEqual(@as(?Filter, .users), owner.treeFilter(&startup));
+    try t.expectEqual(@as(?Filter, .default), owner.treeFilter(&startup));
     try t.expectEqual(@as(?Filter, .labeled), startup.tree_filter);
 
     try layerScoped(a, &startup, "{\"treeFilterMode\":\"no-tools\"}", false);

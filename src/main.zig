@@ -1307,6 +1307,10 @@ fn start(init: std.process.Init) !void {
 
     var next_draft: ?[]u8 = null;
     defer if (next_draft) |draft| gpa.free(draft);
+    var chooser_draft: tui.editor.OwnedChooser = .{};
+    defer chooser_draft.discard(gpa);
+    var chooser_owner: ?ComposerChooserOwner = null;
+    defer clearChooserOwner(gpa, &chooser_owner);
     var follow_up_drafts: coding.followup_drafts.Queue = .{};
     defer follow_up_drafts.deinit(gpa);
     var follow_up_review_pending = false;
@@ -1349,14 +1353,127 @@ fn start(init: std.process.Init) !void {
         follow_up_review_pending = false;
         var queued_review_entered = false;
         const initial_literal: ?[]const u8 = if (queued_review) |text| text else draft;
-        const input = tui.input.readWithDraftPreferences(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, initial_literal, .{ .autocomplete_max_visible = autocomplete_limit, .seeded_literal_entered = if (queued_review != null) &queued_review_entered else null, .editor_padding_x = presentation.composerPadding(&settings, local_fullscreen_terminal and screen_open and paste_enabled), .double_escape = presentation.double_escape, .software_caret = !hardware_cursor, .clear_on_shrink = fullscreen and (presentation.clear_on_shrink orelse clear_shrinking_frame_env), .escape_timeout_ms = tui.input.escapeTimeout(environ.get("PI_TUI_ESC_TIMEOUT")), .draft_clipboard = terminal_clipboard, .draft_copy_on_select = settings.draft_copy_on_select, .external_editor = if (settings.external_editor) |program| (if (agent_dir) |profile| .{ .program = program, .profile = profile, .environment = environ } else null) else null, .fullscreen_ownership = if (screen_open and paste_enabled) .{ .screen = &screen_open, .paste = &paste_enabled, .idle_resize = local_fullscreen_terminal } else null }) catch |err| switch (err) {
-            error.EndOfStream => break,
-            error.CredentialsInPaste => {
-                try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");
-                continue;
-            },
-            else => return err,
+        const escape_timeout = tui.input.escapeTimeout(environ.get("PI_TUI_ESC_TIMEOUT"));
+        const posix = @import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos;
+        const owned_chooser = local_fullscreen_terminal and screen_open and paste_enabled;
+        const double_escape_action = presentation.composerDoubleEscape(owned_chooser);
+        const can_park = posix and owned_chooser and
+            initial_literal == null and escape_timeout != null and
+            coding.pickers.hasOwnedChooserTarget(sess, double_escape_action);
+        if (chooser_draft.willRestore()) {
+            const same_owner = if (chooser_owner) |*owner| owner.matches(&store) else false;
+            if (!can_park or !same_owner) {
+                chooser_draft.discard(gpa);
+                clearChooserOwner(gpa, &chooser_owner);
+            }
+        }
+        // An allocation refusal disables only this optional handoff, before
+        // any draft is parked or the chooser is allowed to read.
+        if (can_park and chooser_owner == null) {
+            if (ComposerChooserOwner.capture(gpa, &store)) |owner| {
+                chooser_owner = owner;
+            } else |_| {}
+        }
+        const composer_read_outcome = tui.input.readWithOwnedChooser(prompt_reader, gpa, io, fullscreen, &history, command_names[0..visible_commands], keymap, initial_literal, .{ .autocomplete_max_visible = autocomplete_limit, .seeded_literal_entered = if (queued_review != null) &queued_review_entered else null, .editor_padding_x = presentation.composerPadding(&settings, local_fullscreen_terminal and screen_open and paste_enabled), .double_escape = double_escape_action, .software_caret = !hardware_cursor, .clear_on_shrink = fullscreen and (presentation.clear_on_shrink orelse clear_shrinking_frame_env), .escape_timeout_ms = escape_timeout, .draft_clipboard = terminal_clipboard, .draft_copy_on_select = settings.draft_copy_on_select, .external_editor = if (settings.external_editor) |program| (if (agent_dir) |profile| .{ .program = program, .profile = profile, .environment = environ } else null) else null, .fullscreen_ownership = if (screen_open and paste_enabled) .{ .screen = &screen_open, .paste = &paste_enabled, .idle_resize = local_fullscreen_terminal } else null }, if (can_park and chooser_owner != null) &chooser_draft else null) catch |err| {
+            chooser_draft.discard(gpa);
+            clearChooserOwner(gpa, &chooser_owner);
+            switch (err) {
+                error.EndOfStream => break,
+                error.CredentialsInPaste => {
+                    try tui.render.printLine(io, "Paste discarded: do not paste login commands into the chat.");
+                    continue;
+                },
+                else => return err,
+            }
         };
+        // Only collected presentation in the current direct fullscreen
+        // session sees the committed owner setting and admitted project override.
+        const local_collected_output = local_fullscreen_terminal and !agent_cfg.stream;
+        const turn_output_pad = if (local_collected_output)
+            settings.project_output_pad orelse (presentation.output_pad orelse false)
+        else
+            output_pad;
+        const slash_ctx = coding.slash.SlashContext{
+            .gpa = gpa,
+            .io = io,
+            .cwd = cwd,
+            .sess = sess,
+            .store = &store,
+            .session_dir = session_dir,
+            .agent_dir = agent_dir,
+            .model = &model,
+            .provider = &provider_name,
+            .settings_text = settings_text,
+            .trust_project = trust_project,
+            .live = &live,
+            .themes = &themes,
+            .local_presentation = if (local_fullscreen_terminal) &presentation else null,
+            .owner_palette_auto_rgb = owner_palette_auto_rgb,
+            .pad_collected_reports = local_collected_output and turn_output_pad,
+            .mcp_disabled = cli.no_mcp,
+            .bindings = &keymap,
+            .transcript_scrollbar = presentation.transcriptScrollbar(
+                &settings,
+                local_fullscreen_terminal and screen_open and paste_enabled and agent_dir != null,
+            ),
+            .transcript_wheel = presentation.transcriptWheel(settings.transcript_wheel, local_fullscreen_terminal and screen_open and paste_enabled and agent_dir != null),
+            .transcript_wheel_accelerate = !local_mac_terminal,
+            .collapse_changelog = presentation.collapseChangelog(
+                settings.collapse_changelog,
+                local_fullscreen_terminal and screen_open and paste_enabled and !trust_project,
+            ),
+            .terminal_clipboard = terminal_clipboard,
+            .local_fullscreen = local_fullscreen_terminal,
+            .local_transcript_viewport = local_fullscreen_terminal and screen_open and paste_enabled,
+            .local_compaction_notice = usage_notices.compaction_costs,
+            .program_status = if (local_fullscreen_terminal) program_status else null,
+            .keybindings_source = keybindings_source,
+        };
+
+        if (composer_read_outcome == .chooser) {
+            const owner = if (chooser_owner) |*current| current else return error.InvalidInput;
+            if (!can_park or !owner.matches(&store)) {
+                chooser_draft.discard(gpa);
+                clearChooserOwner(gpa, &chooser_owner);
+                continue;
+            }
+            const outcome = coding.pickers.dispatchOwnedChooser(slash_ctx, prompt_reader, composer_read_outcome.chooser) catch |err| {
+                chooser_draft.discard(gpa);
+                clearChooserOwner(gpa, &chooser_owner);
+                switch (err) {
+                    error.EndOfStream => break,
+                    error.InvalidPaste, error.InvalidInput, error.UnterminatedPaste, error.LineTooLong, error.TerminalRestoreFailed, error.ReadFailed, error.WriteFailed => return err,
+                    else => {
+                        try tui.render.printLine(io, @errorName(err));
+                        continue;
+                    },
+                }
+            };
+            switch (outcome) {
+                .cancelled => {
+                    if (owner.matches(&store) and chooser_draft.restoreAfterCancel()) continue;
+                    chooser_draft.discard(gpa);
+                    clearChooserOwner(gpa, &chooser_owner);
+                    continue;
+                },
+                .normal => |result| {
+                    chooser_draft.discard(gpa);
+                    clearChooserOwner(gpa, &chooser_owner);
+                    switch (result) {
+                        .skip, .handled => continue,
+                        .switched => |prefill| {
+                            next_draft = prefill;
+                            history.clear(gpa);
+                            try store.save(io);
+                            continue;
+                        },
+                    }
+                },
+            }
+        }
+        chooser_draft.discard(gpa);
+        clearChooserOwner(gpa, &chooser_owner);
+        const input = composer_read_outcome.message;
         var owned_input_text: ?[]u8 = input.text;
         defer if (owned_input_text) |text| gpa.free(text);
         switch (input.intent) {
@@ -1420,13 +1537,6 @@ fn start(init: std.process.Init) !void {
         const trimmed = std.mem.trim(u8, input.text, " \t\r\n");
         if (trimmed.len == 0) continue;
         const command_end = std.mem.indexOfAny(u8, trimmed, " \t") orelse trimmed.len;
-        // Only collected presentation in the current direct fullscreen
-        // session sees the committed owner setting and admitted project override.
-        const local_collected_output = local_fullscreen_terminal and !agent_cfg.stream;
-        const turn_output_pad = if (local_collected_output)
-            settings.project_output_pad orelse (presentation.output_pad orelse false)
-        else
-            output_pad;
         const turn_assistant_pad = presentation.collectedAssistantOutputPad(&settings, local_collected_output and !agent_cfg.verbose, turn_output_pad);
         // Local non-verbose turns share the committed owner indent.
         const turn_code_indent = if (local_fullscreen_terminal and !agent_cfg.verbose)
@@ -1512,42 +1622,6 @@ fn start(init: std.process.Init) !void {
         };
         defer if (expanded) |msg| gpa.free(msg);
         if (!input.literal and expanded == null and trimmed[0] == '/') {
-            const slash_ctx = coding.slash.SlashContext{
-                .gpa = gpa,
-                .io = io,
-                .cwd = cwd,
-                .sess = sess,
-                .store = &store,
-                .session_dir = session_dir,
-                .agent_dir = agent_dir,
-                .model = &model,
-                .provider = &provider_name,
-                .settings_text = settings_text,
-                .trust_project = trust_project,
-                .live = &live,
-                .themes = &themes,
-                .local_presentation = if (local_fullscreen_terminal) &presentation else null,
-                .owner_palette_auto_rgb = owner_palette_auto_rgb,
-                .pad_collected_reports = local_collected_output and turn_output_pad,
-                .mcp_disabled = cli.no_mcp,
-                .bindings = &keymap,
-                .transcript_scrollbar = presentation.transcriptScrollbar(
-                    &settings,
-                    local_fullscreen_terminal and screen_open and paste_enabled and agent_dir != null,
-                ),
-                .transcript_wheel = presentation.transcriptWheel(settings.transcript_wheel, local_fullscreen_terminal and screen_open and paste_enabled and agent_dir != null),
-                .transcript_wheel_accelerate = !local_mac_terminal,
-                .collapse_changelog = presentation.collapseChangelog(
-                    settings.collapse_changelog,
-                    local_fullscreen_terminal and screen_open and paste_enabled and !trust_project,
-                ),
-                .terminal_clipboard = terminal_clipboard,
-                .local_fullscreen = local_fullscreen_terminal,
-                .local_transcript_viewport = local_fullscreen_terminal and screen_open and paste_enabled,
-                .local_compaction_notice = usage_notices.compaction_costs,
-                .program_status = if (local_fullscreen_terminal) program_status else null,
-                .keybindings_source = keybindings_source,
-            };
             if (try coding.slash.handleReadOnly(slash_ctx, trimmed)) continue;
             if (fullscreen) {
                 const result = coding.pickers.dispatch(slash_ctx, prompt_reader, trimmed) catch |err| switch (err) {
@@ -2363,10 +2437,68 @@ test "startup named prompt templates keep their rendered text without a second l
     try t.expectError(error.LoginCommandInPrompt, expandInitialPrompt(&live, arena, "/blocked", "fictional", false));
 }
 
+const ComposerChooserOwner = struct {
+    store: *const agent.session.Store,
+    id: []u8,
+    tip: ?[]u8,
+
+    fn capture(a: std.mem.Allocator, store: *const agent.session.Store) !ComposerChooserOwner {
+        const id = try a.dupe(u8, store.session.id);
+        errdefer a.free(id);
+        return .{
+            .store = store,
+            .id = id,
+            .tip = if (store.session.tip_id) |tip| try a.dupe(u8, tip) else null,
+        };
+    }
+
+    fn matches(self: *const ComposerChooserOwner, store: *const agent.session.Store) bool {
+        if (self.store != store or !std.mem.eql(u8, self.id, store.session.id)) return false;
+        const tip = store.session.tip_id;
+        if (self.tip) |wanted| return std.mem.eql(u8, wanted, tip orelse return false);
+        return tip == null;
+    }
+};
+
+fn clearChooserOwner(a: std.mem.Allocator, active: *?ComposerChooserOwner) void {
+    if (active.*) |owner| {
+        a.free(owner.id);
+        if (owner.tip) |tip| a.free(tip);
+        active.* = null;
+    }
+}
+
 fn retainRefusedFollowUpDraft(next_draft: *?[]u8, input_text: *?[]u8) void {
     std.debug.assert(next_draft.* == null);
     next_draft.* = input_text.* orelse unreachable;
     input_text.* = null;
+}
+
+test "parked composer owner refuses another store or a changed exact leaf" {
+    const t = std.testing;
+    const a = t.allocator;
+    var active: agent.session.Store = .{ .session = try agent.session.Session.init(a, "fictional-owner", "."), .dir = "." };
+    defer active.deinit();
+    var other: agent.session.Store = .{ .session = try agent.session.Session.init(a, "fictional-owner", "."), .dir = "." };
+    defer other.deinit();
+    const entry: agent.session.SessionEntry = .{ .id = "", .parent_id = null, .role = "user", .content = "fictional original" };
+    const original = try active.session.append(entry);
+    _ = try other.session.append(entry);
+    var owner: ?ComposerChooserOwner = try ComposerChooserOwner.capture(a, &active);
+    defer clearChooserOwner(a, &owner);
+    try t.expect(owner.?.matches(&active));
+    try t.expect(!owner.?.matches(&other));
+
+    _ = try active.session.append(.{ .id = "", .parent_id = original, .role = "assistant", .content = "fictional new leaf" });
+    try t.expect(!owner.?.matches(&active));
+
+    var no_leaf: agent.session.Store = .{ .session = try agent.session.Session.init(a, "fictional-empty", "."), .dir = "." };
+    defer no_leaf.deinit();
+    var empty: ?ComposerChooserOwner = try ComposerChooserOwner.capture(a, &no_leaf);
+    defer clearChooserOwner(a, &empty);
+    try t.expect(empty.?.matches(&no_leaf));
+    _ = try no_leaf.session.append(entry);
+    try t.expect(!empty.?.matches(&no_leaf));
 }
 
 test "refused foreground follow-up reuses the owned draft without allocating" {

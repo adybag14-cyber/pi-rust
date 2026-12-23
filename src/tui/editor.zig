@@ -1009,9 +1009,186 @@ pub fn validDraft(text: []const u8) bool {
         std.unicode.utf8ValidateSlice(text) and !input.containsLogin(text);
 }
 
+pub const OwnedChooserAction = enum { tree, fork };
+
+/// One foreground owner may park an ordinary draft for its existing picker.
+/// No reader, terminal lease, frame, or borrowed options are retained.
+pub const OwnedChooser = struct {
+    const Draft = struct {
+        action: OwnedChooserAction,
+        buffer: Buffer,
+        edits: Edits,
+    };
+
+    phase: enum { idle, in_input, released, restore_next } = .idle,
+    draft: ?Draft = null,
+
+    fn park(self: *OwnedChooser, a: Allocator, action: OwnedChooserAction, buffer: *Buffer, edits: *Edits) void {
+        std.debug.assert(self.phase == .idle and self.draft == null);
+        std.debug.assert(buffer.suggestions.items.len == 0);
+        buffer.suggestions.deinit(a);
+        buffer.suggestions = .empty;
+        self.draft = .{ .action = action, .buffer = buffer.*, .edits = edits.* };
+        self.phase = .in_input;
+        buffer.* = .{};
+        edits.* = .{};
+    }
+
+    /// Call only after the existing raw input lease was successfully restored.
+    pub fn releaseInput(self: *OwnedChooser) ?OwnedChooserAction {
+        if (self.phase != .in_input) return null;
+        const action = if (self.draft) |*draft| draft.action else return null;
+        self.phase = .released;
+        return action;
+    }
+
+    pub fn inputPending(self: *const OwnedChooser) bool {
+        return self.phase == .in_input;
+    }
+
+    /// Caller has verified an actual cancellation in the same owner and tip.
+    pub fn restoreAfterCancel(self: *OwnedChooser) bool {
+        if (self.phase != .released or self.draft == null) return false;
+        self.phase = .restore_next;
+        return true;
+    }
+
+    pub fn willRestore(self: *const OwnedChooser) bool {
+        return self.phase == .restore_next and self.draft != null;
+    }
+
+    fn take(self: *OwnedChooser) ?Draft {
+        if (!self.willRestore()) return null;
+        const draft = self.draft;
+        self.* = .{};
+        return draft;
+    }
+
+    pub fn discard(self: *OwnedChooser, a: Allocator) void {
+        if (self.draft) |*draft| {
+            draft.buffer.deinit(a);
+            draft.edits.clear(a);
+        }
+        self.* = .{};
+    }
+};
+
+/// Match the whitespace-only result of Pi's String.trim without changing it.
+fn piChooserWhitespace(text: []const u8) bool {
+    return @import("../agent/command_space.zig").trim(text).len == 0;
+}
+
+const ResolvedEscapePair = struct {
+    at: ?i128 = null,
+
+    fn clear(self: *ResolvedEscapePair) void {
+        self.at = null;
+    }
+
+    fn resolve(self: *ResolvedEscapePair, at: i128) bool {
+        const previous_resolved_at = self.at;
+        self.at = if (at > 0) at else null;
+        const now = self.at orelse return false;
+        const first = previous_resolved_at orelse return false;
+        const elapsed = std.math.sub(i128, now, first) catch {
+            self.clear();
+            return false;
+        };
+        if (elapsed < 0) {
+            self.clear();
+            return false;
+        }
+        if (elapsed >= 500 * std.time.ns_per_ms) return false;
+        self.clear();
+        return true;
+    }
+};
+
+test "resolved standalone Escape pairs use a strict awake half-second window and clear stale evidence" {
+    const t = std.testing;
+    const start: i128 = 10 * std.time.ns_per_s;
+    var pair: ResolvedEscapePair = .{};
+    try t.expect(!pair.resolve(start));
+    try t.expect(pair.resolve(start + 499_999_999));
+    try t.expect(pair.at == null);
+
+    try t.expect(!pair.resolve(start));
+    try t.expect(!pair.resolve(start + 500_000_000));
+    try t.expect(pair.resolve(start + 500_000_001));
+    try t.expect(!pair.resolve(start + 1));
+    try t.expect(!pair.resolve(start));
+    try t.expect(pair.at == null);
+    try t.expect(!pair.resolve(0));
+
+    try t.expect(!pair.resolve(start));
+    pair.clear();
+    try t.expect(!pair.resolve(start + 1));
+    try t.expect(!pair.resolve(0));
+    try t.expect(!pair.resolve(start + 2));
+}
+
+test "owned chooser parks only Pi whitespace and moves ordinary draft ownership once" {
+    const t = std.testing;
+    const a = t.allocator;
+    try t.expect(piChooserWhitespace(" \t\u{a0}\u{1680}\u{2003}\u{2028}\u{202f}\u{3000}\u{feff}"));
+    try t.expect(!piChooserWhitespace(" \u{85}"));
+    try t.expect(!piChooserWhitespace(" \u{200b}"));
+    try t.expect(!piChooserWhitespace(" \u{180e}"));
+    try t.expect(!piChooserWhitespace(" \x80"));
+    try t.expect(!piChooserWhitespace(" a "));
+
+    var buffer: Buffer = .{};
+    defer buffer.deinit(a);
+    var edits: Edits = .{};
+    defer edits.clear(a);
+    var parked: OwnedChooser = .{};
+    defer parked.discard(a);
+    try buffer.insert(a, " \u{a0}κ", 32);
+    const before_cut = " \u{a0}".len;
+    buffer.cursor = before_cut;
+    try edits.kill(a, &buffer, buffer.cursor, buffer.bytes.items.len, false, false);
+    buffer.cursor = 1;
+    buffer.selection_anchor = 0;
+    buffer.draft = try a.dupe(u8, "fictional history scratch");
+    buffer.draft_cursor = 2;
+    const original = buffer.bytes.items.ptr;
+    parked.park(a, .tree, &buffer, &edits);
+    try t.expect(buffer.bytes.items.len == 0 and edits.count == 0 and edits.len == 0);
+    try t.expect(parked.inputPending());
+    try t.expect(parked.take() == null);
+    try t.expect(!parked.restoreAfterCancel());
+    try t.expectEqual(@as(?OwnedChooserAction, .tree), parked.releaseInput());
+    try t.expect(parked.releaseInput() == null);
+    try t.expect(parked.restoreAfterCancel());
+    try t.expect(!parked.restoreAfterCancel());
+    const restored = parked.take() orelse return error.MissingOwnedChooserDraft;
+    buffer = restored.buffer;
+    edits = restored.edits;
+    try t.expect(parked.take() == null);
+    try t.expect(buffer.bytes.items.ptr == original);
+    try t.expectEqualStrings(" \u{a0}", buffer.bytes.items);
+    try t.expectEqual(@as(usize, 1), buffer.cursor);
+    try t.expectEqual(@as(?usize, 0), buffer.selection_anchor);
+    try t.expectEqualStrings("fictional history scratch", buffer.draft.?);
+    try t.expectEqual(@as(usize, 2), buffer.draft_cursor);
+    try t.expectEqualStrings("κ", edits.cuts[0].text());
+    try t.expectEqual(@as(usize, 1), edits.len);
+    try t.expectEqualStrings(" \u{a0}κ", edits.undo[0].text);
+
+    parked.park(a, .fork, &buffer, &edits);
+    try t.expectEqual(@as(?OwnedChooserAction, .fork), parked.releaseInput());
+    parked.discard(a);
+    try t.expect(!parked.restoreAfterCancel());
+    try t.expect(parked.take() == null);
+}
+
 /// Work against a reader, not individual OS events. File-reader buffering
 /// allows adjacent commands and split escape/UTF-8 sequences on one tty.
 pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options, budget: usize, block: bool) ![]u8 {
+    return editWithOwnedChooser(reader, a, io, initial_options, budget, block, null);
+}
+
+pub fn editWithOwnedChooser(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options, budget: usize, block: bool, chooser: ?*OwnedChooser) ![]u8 {
     var opts = initial_options;
     if (opts.seeded_review_frame) |receipt| receipt.* = null;
     var buf: Buffer = .{};
@@ -1027,8 +1204,20 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
     defer edits.clear(a);
     var frame: Frame = .{};
     var pending_jump: ?Jump = null;
-    if (block or buf.literal or opts.software_caret) try frame.paint(io, &buf, opts, block, false);
+    var escape_pair: ResolvedEscapePair = .{};
     const terminal = @import("terminal.zig");
+    var restored = false;
+    if (chooser) |owned| if (owned.willRestore()) {
+        if (!terminal.idle_composer_resize or block or installed_seed or io == null or !opts.live_viewport)
+            return error.TerminalForegroundLost;
+        const job = opts.composer_job orelse return error.TerminalForegroundLost;
+        if (!job.ownsIdleResize()) return error.TerminalForegroundLost;
+        const parked = owned.take() orelse return error.TerminalForegroundLost;
+        buf = parked.buffer;
+        edits = parked.edits;
+        restored = true;
+    };
+    if (block or buf.literal or opts.software_caret or restored) try frame.paint(io, &buf, opts, block, false);
     var windows_idle: terminal.WindowsComposerRead = .{};
     defer if (comptime terminal.windows_idle_composer) windows_idle.close();
     while (true) {
@@ -1105,7 +1294,53 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
         edits.killing = false;
         const escape_channel = if (raw == 0x1b and opts.escape_timeout_ms != null) io else null;
         if (escape_channel) |channel| {
-            if (!try terminal.waitEscapeByte(reader, channel, opts.escape_timeout_ms.?)) {
+            const timed_command: ?[]const u8 = timed: {
+                if (comptime !terminal.idle_composer_resize) break :timed null;
+                if (!opts.live_viewport or block or buf.literal or buf.masked or jump != null)
+                    break :timed null;
+                if (buf.bytes.items.len != 0) {
+                    const owned = chooser orelse break :timed null;
+                    if (owned.phase != .idle or buf.suggestions.items.len != 0 or !piChooserWhitespace(buf.bytes.items))
+                        break :timed null;
+                }
+                const job = opts.composer_job orelse break :timed null;
+                if (!job.ownsIdleResize()) break :timed null;
+                break :timed opts.double_escape.command();
+            };
+            const readable = if (timed_command) |command|
+                switch (try terminal.waitPosixEscapeByte(reader, channel, opts.escape_timeout_ms.?)) {
+                    .readable => ready: {
+                        escape_pair.clear();
+                        break :ready true;
+                    },
+                    .expired => elapsed: {
+                        const now = Io.Timestamp.now(channel, .awake);
+                        if (escape_pair.resolve(now.nanoseconds)) {
+                            if (buf.bytes.items.len != 0) {
+                                const action: OwnedChooserAction = switch (opts.double_escape) {
+                                    .none => unreachable,
+                                    .tree => .tree,
+                                    .fork => .fork,
+                                };
+                                try frame.paint(channel, &buf, opts, block, true);
+                                chooser.?.park(a, action, &buf, &edits);
+                                return error.OwnedChooserReady;
+                            }
+                            try render.printLine(channel, command);
+                            return a.dupe(u8, command);
+                        }
+                        break :elapsed false;
+                    },
+                    .closed_or_unavailable => unavailable: {
+                        escape_pair.clear();
+                        break :unavailable false;
+                    },
+                }
+            else legacy: {
+                escape_pair.clear();
+                break :legacy try terminal.waitEscapeByte(reader, channel, opts.escape_timeout_ms.?);
+            };
+            if (!readable) {
                 try frame.paint(io, &buf, opts, block, false);
                 continue;
             }
@@ -1113,6 +1348,8 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
             // the byte immediately follows an unpaired Escape.
             const next_key = try reader.peekByte();
             if (next_key == 3 or next_key == 4) continue;
+        } else {
+            escape_pair.clear();
         }
         // Only a standalone double Escape in an empty normal composer
         // opens a picker. Never consume a real CSI/SS3 prefix, or interpret
@@ -1122,7 +1359,21 @@ pub fn edit(reader: *Io.Reader, a: Allocator, io: ?Io, initial_options: Options,
                 if (try reader.peekByte() == 0x1b) {
                     reader.toss(1);
                     if (escape_channel) |channel| {
-                        if (!try terminal.waitEscapeByte(reader, channel, opts.escape_timeout_ms.?)) {
+                        const readable = readiness: {
+                            if (comptime terminal.idle_composer_resize) {
+                                if (opts.live_viewport) if (opts.composer_job) |job| {
+                                    if (job.ownsIdleResize()) {
+                                        switch (try terminal.waitPosixEscapeByte(reader, channel, opts.escape_timeout_ms.?)) {
+                                            .readable => break :readiness true,
+                                            .expired => break :readiness false,
+                                            .closed_or_unavailable => continue,
+                                        }
+                                    }
+                                };
+                            }
+                            break :readiness try terminal.waitEscapeByte(reader, channel, opts.escape_timeout_ms.?);
+                        };
+                        if (!readable) {
                             try render.printLine(channel, command);
                             return a.dupe(u8, command);
                         }

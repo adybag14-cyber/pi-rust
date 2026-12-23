@@ -78,6 +78,16 @@ pub fn waitEscapeByte(reader: *Io.Reader, io: Io, ms: u16) !bool {
     return Keyboard.escapeReady(io, ms);
 }
 
+pub const PosixEscapeReadiness = enum { readable, expired, closed_or_unavailable };
+
+/// Only for the already-owned composer using its explicitly enabled wait.
+/// Keep the same bounded poll and never take an input byte here.
+pub fn waitPosixEscapeByte(reader: *Io.Reader, io: Io, ms: u16) !PosixEscapeReadiness {
+    if (reader.bufferedLen() != 0) return .readable;
+    if (comptime supported_posix) return Posix.escapeReadiness(io, ms);
+    return .closed_or_unavailable;
+}
+
 /// Read the editor's own terminal dimensions; never switch mode, install
 /// a resize handler, send a query escape, or read another input event.
 pub fn viewport(io: Io) ?Viewport {
@@ -235,10 +245,20 @@ const Posix = struct {
         return .{ .columns = size.col, .rows = size.row };
     }
 
-    fn escapeReady(_: Io, ms: u16) !bool {
+    fn escapeReady(io: Io, ms: u16) !bool {
+        return (try escapeReadiness(io, ms)) == .readable;
+    }
+
+    fn escapeReadiness(_: Io, ms: u16) !PosixEscapeReadiness {
         var descriptors = [_]std.posix.pollfd{.{ .fd = Io.File.stdin().handle, .events = std.posix.POLL.IN, .revents = 0 }};
-        if (try std.posix.poll(&descriptors, @intCast(ms)) == 0) return false;
-        return descriptors[0].revents & std.posix.POLL.IN != 0;
+        const count = try std.posix.poll(&descriptors, @intCast(ms));
+        return classifyEscapeReadiness(count != 0, descriptors[0]);
+    }
+
+    fn classifyEscapeReadiness(signalled: bool, descriptor: std.posix.pollfd) PosixEscapeReadiness {
+        if (!signalled) return .expired;
+        if (descriptor.revents & std.posix.POLL.IN != 0) return .readable;
+        return .closed_or_unavailable;
     }
 
     fn interrupt(reader: *Io.Reader, bindings: InterruptBindings) !bool {
@@ -573,6 +593,27 @@ test "Escape timeout recognizes only explicit bounded milliseconds and never flu
     var data = Io.Reader.fixed("b");
     try t.expect(try waitEscapeByte(&data, t.io, 10));
     try t.expectEqual(@as(u8, 'b'), try data.takeByte());
+}
+
+test "owned POSIX escape readiness distinguishes elapsed polls, closure and bytes to drain" {
+    if (comptime !supported_posix) return error.SkipZigTest;
+    const t = std.testing;
+    const poll = std.posix.POLL;
+    var descriptor: std.posix.pollfd = .{ .fd = 0, .events = poll.IN, .revents = 0 };
+    try t.expectEqual(PosixEscapeReadiness.expired, Posix.classifyEscapeReadiness(false, descriptor));
+    try t.expectEqual(PosixEscapeReadiness.closed_or_unavailable, Posix.classifyEscapeReadiness(true, descriptor));
+    inline for (.{ poll.HUP, poll.ERR, poll.NVAL }) |closed| {
+        descriptor.revents = closed;
+        try t.expectEqual(PosixEscapeReadiness.closed_or_unavailable, Posix.classifyEscapeReadiness(true, descriptor));
+        descriptor.revents |= poll.IN;
+        try t.expectEqual(PosixEscapeReadiness.readable, Posix.classifyEscapeReadiness(true, descriptor));
+    }
+    descriptor.revents = poll.IN;
+    try t.expectEqual(PosixEscapeReadiness.readable, Posix.classifyEscapeReadiness(true, descriptor));
+
+    var reader = Io.Reader.fixed("suffix");
+    try t.expectEqual(PosixEscapeReadiness.readable, try waitPosixEscapeByte(&reader, t.io, 35));
+    try t.expectEqual(@as(u8, 's'), try reader.takeByte());
 }
 
 /// No global signal handler and no background keyboard reader. While waiting

@@ -76,9 +76,14 @@ pub const cases = .{
     .{ "test_fullscreen_external_editor_imports_only_successful_owned_drafts_for_review", externalEditorDraft },
     .{ "test_fullscreen_command_suggestions_complete_without_immediate_dispatch", suggestions },
     .{ "test_fullscreen_tab_aliases_edit_visible_suggestions_without_dispatch", completionAliases },
+    .{ "test_posix_owned_fullscreen_omitted_double_escape_opens_tree_without_mutation", ownedOmittedEscapePair },
     .{ "test_native_composer_double_escape_opens_only_the_chosen_picker", configuredEscapePair },
+    .{ "test_posix_owned_escape_pair_preserves_cancel_suffix_paste_and_raw_eof", ownedEscapePairBoundaries },
     .{ "test_escape_timeout_does_not_steal_later_printable_or_immediate_alt_key", escapeTimeoutEditor },
+    .{ "test_posix_owned_double_escape_pairs_resolved_input_within_half_second", ownedResolvedEscapeTiming },
+    .{ "test_posix_owned_double_escape_restores_whitespace_draft_only_on_cancel", ownedWhitespaceChooser },
     .{ "test_native_composer_submit_alias_does_not_submit_a_literal_draft", submitAlias },
+    .{ "test_posix_owned_omitted_double_escape_uses_the_same_whitespace_cancel_path", ownedDefaultWhitespaceChooser },
     .{ "test_native_composer_clear_and_exit_aliases_are_only_for_the_local_draft", draftClearExitAliases },
     .{ "test_fullscreen_draft_selection_copies_only_underlined_text_and_replaces_its_graphemes", draftSelection },
     .{ "test_fullscreen_copy_on_select_needs_both_profile_and_terminal_opt_in", autoCopyDraft },
@@ -122,6 +127,7 @@ pub const cases = .{
     .{ "test_windows_fullscreen_idle_composer_repaints_after_width_and_height_resize_without_input", idleComposerWindows },
     .{ "test_fullscreen_tree_search_matches_unicode_terms_in_any_order", treeUnicodeSearch },
     .{ "test_fullscreen_tree_starts_with_the_configured_label_filter", configuredTree },
+    .{ "test_owned_fullscreen_tree_omission_uses_default_and_preserves_explicit_all", omittedOwnedTreeFilter },
     .{ "test_posix_tree_filter_reload_uses_committed_owner_mode_without_selecting", reloadOwnedTreeFilter },
     .{ "test_fullscreen_tree_folds_active_branch_before_selecting_a_sibling", folding },
     .{ "test_fullscreen_multiline_navigation_sends_one_literal_turn", multiline },
@@ -1353,6 +1359,7 @@ fn treeFilterKeys(ctx: *Case) !void {
     );
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", "{\"treeFilterMode\":\"all\"}");
     const flags: []const []const u8 = &.{ "--keybindings", "tree-keymap.json" };
     const protected = try checkTerm(try terminal.run(ctx, .{
         .session = "tree-keys.jsonl",
@@ -1411,6 +1418,8 @@ fn prepareDirectTreeFixture(ctx: *Case) !void {
     try ctx.write(direct_tree_fixture_file, direct_tree_fixture);
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
+    // Keep these exact legacy raw/empty-row witnesses on the existing nonowned view.
+    try ctx.env.put("SSH_CONNECTION", "inert-remote-tree-fixture");
 }
 
 fn expectDirectTreeReadOnly(ctx: *Case, output: []const u8) !void {
@@ -1617,6 +1626,7 @@ fn treeDefaultAndUserToggles(ctx: *Case) !void {
     const disabled_map = "{\"app.tree.filter.userOnly\":[],\"app.tree.filter.default\":[]}";
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", "{\"treeFilterMode\":\"all\"}");
     try ctx.write(Witness.archive, Witness.history);
     try ctx.write(aliases, alias_map);
     try ctx.write(disabled, disabled_map);
@@ -1679,6 +1689,7 @@ fn treeLabelTimes(ctx: *Case) !void {
     try ctx.write("tree-time-keys.json", "{\"app.tree.toggleLabelTimestamp\":\"f8\"}");
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", "{\"treeFilterMode\":\"all\"}");
     const flags: []const []const u8 = &.{ "--keybindings", "tree-time-keys.json" };
     const normal = try checkTerm(try terminal.run(ctx, .{
         .session = name,
@@ -1744,6 +1755,7 @@ fn treeBranchChords(ctx: *Case) !void {
     );
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", "{\"treeFilterMode\":\"all\"}");
     const default = try checkTerm(try terminal.run(ctx, .{
         .session = name,
         .timeout_ms = 16000,
@@ -1843,6 +1855,7 @@ fn treeScopedProjectionFolds(ctx: *Case) !void {
     try ctx.write(Witness.profile, Witness.bindings);
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", "{\"treeFilterMode\":\"all\"}");
     const fold_key = "\x1b[18~";
     const expand_key = "\x1b[19~";
     const output = try checkTerm(try terminal.run(ctx, .{
@@ -1905,6 +1918,7 @@ fn pickerMotionBindings(ctx: *Case) !void {
     );
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", "{\"treeFilterMode\":\"all\"}");
     const out = try checkTerm(try terminal.run(ctx, .{
         .session = archive,
         .flags = &.{ "--keybindings", "picker-motion-keys.json" },
@@ -1962,6 +1976,7 @@ fn editableTreeLabels(ctx: *Case) !void {
     try ctx.write("label-edit-keys.json", bindings);
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", "{\"treeFilterMode\":\"all\"}");
     var network: Endpoint = undefined;
     const address = try network.create(ctx, &.{});
     defer network.destroy();
@@ -2044,6 +2059,7 @@ fn scopedTreeLabelEdit(ctx: *Case) !void {
     try ctx.write("tree-label-disabled.json", disabled);
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", "{\"treeFilterMode\":\"all\"}");
 
     // Each .saw is in the capture after the last stage's completed write.
     // The query only hits the three equal labels, not their bodies or IDs.
@@ -2158,6 +2174,7 @@ fn pickerCommitKeys(ctx: *Case) !void {
     try ctx.write("picker-commit-keys.json", bindings);
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", "{\"treeFilterMode\":\"all\"}");
     var network: Endpoint = undefined;
     const address = try network.create(ctx, &.{});
     defer network.destroy();
@@ -2220,6 +2237,7 @@ fn pickerResizes(ctx: *Case) !void {
     try ctx.write(archive, fixture.written());
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", "{\"treeFilterMode\":\"all\"}");
     var network: Endpoint = undefined;
     const address = try network.create(ctx, &.{});
     defer network.destroy();
@@ -2384,6 +2402,7 @@ fn filteredTreeBranchBindings(ctx: *Case) !void {
     try ctx.write("tree-projection-disabled.json", disabled);
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
+    try ctx.write("agent/settings.json", "{\"treeFilterMode\":\"all\"}");
 
     const projected = try checkTerm(try terminal.run(ctx, .{
         .session = archive,
@@ -5643,6 +5662,60 @@ fn configuredTree(ctx: *Case) !void {
     try Case.contains(output, "Branch selected.");
 }
 
+fn omittedOwnedTreeFilter(ctx: *Case) !void {
+    const archive = "tree-mode-implicit-default.jsonl";
+    const profile = "agent/settings.json";
+    const source =
+        \\{"type":"header","id":"tree-mode-implicit-default","cwd":".","tipId":"m5","next_seq":6}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"root of the implicit tree"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"","stopReason":"stop","piZigLabel":"empty-side"}
+        \\{"type":"message","id":"m3","parentId":"m1","role":"custom","customType":"fiction","display":false,"content":"UNPAINTED-TREE-BOOKKEEPING"}
+        \\{"type":"message","id":"m4","parentId":"m1","role":"user","content":"current tree question"}
+        \\{"type":"message","id":"m5","parentId":"m4","role":"assistant","content":"current tree reply","stopReason":"stop"}
+        \\
+    ;
+    try ctx.write(archive, source);
+    try ctx.write(".pi/settings.json", "{}");
+    try ctx.answers(&.{"unexpected model call for implicit tree"});
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    for ([_][]const u8{ "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "TMUX", "STY" }) |key| {
+        _ = ctx.env.swapRemove(key);
+    }
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+    for ([_]struct { profile_bytes: []const u8, mode: []const u8 }{
+        .{ .profile_bytes = "{}", .mode = " default Filter:" },
+        .{ .profile_bytes = "{\"treeFilterMode\":\"all\"}", .mode = " all Filter:" },
+    }) |case| {
+        try ctx.write(profile, case.profile_bytes);
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{ "--no-tools", "--session", archive },
+            .stages = &.{
+                .{ .keys = "/tree\r" },
+                .{ .wait_for = .{ .saw = case.mode }, .keys = "\x03" },
+                .{ .wait_for = .prompt, .keys = "/quit\r" },
+            },
+        }));
+        try Case.contains(output, case.mode);
+        try Case.contains(output, "current tree reply");
+        if (Case.eql(case.profile_bytes, "{}")) {
+            try Case.absent(output, " all Filter:");
+            try Case.absent(output, "[hidden custom message]");
+        } else {
+            try Case.absent(output, " default Filter:");
+            try Case.contains(output, "[hidden custom message]");
+        }
+        try Case.absent(output, "empty-side");
+        try Case.absent(output, "UNPAINTED-TREE-BOOKKEEPING");
+        try Case.absent(output, "Branch selected.");
+        try Case.absent(output, "unexpected model call for implicit tree");
+        try std.testing.expectEqualStrings(case.profile_bytes, try ctx.read(profile));
+        try std.testing.expectEqualStrings(source, try ctx.read(archive));
+        try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+    }
+}
+
 fn reloadOwnedTreeFilter(ctx: *Case) !void {
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
     const Stage = @import("terminal_drive.zig").Stage;
@@ -5654,6 +5727,7 @@ fn reloadOwnedTreeFilter(ctx: *Case) !void {
     const omitted = "{}";
     const labeled = " labeled Filter: ";
     const users = " users Filter: ";
+    const default_filter = " default Filter: ";
     const archive_text =
         \\{"type":"header","id":"cfg17-owned-tree-only","cwd":".","tipId":"m3"}
         \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"cfg17 original bookmarked question","piZigLabel":"anchor"}
@@ -5694,7 +5768,7 @@ fn reloadOwnedTreeFilter(ctx: *Case) !void {
                 .expect = .{ .streaming = false, .last_contains = receipt, .last_tool_call_id = change.id, .last_is_error = false },
             }, .{}));
             const submitted = try std.fmt.allocPrint(ctx.a, "{s}\r", .{change.request});
-            const next = if (project_masks) labeled else users;
+            const next = if (project_masks) labeled else if (i + 1 == changes.len) default_filter else users;
             try stages.appendSlice(ctx.a, &.{
                 .{ .wait_for = .prompt, .keys = submitted },
                 .{ .wait_for = .{ .saw = change.event }, .keys = "/tree\r" },
@@ -5716,9 +5790,11 @@ fn reloadOwnedTreeFilter(ctx: *Case) !void {
         try Case.contains(output, "cfg17 original bookmarked question");
         if (project_masks) {
             try Case.absent(output, users);
+            try Case.absent(output, default_filter);
             try Case.absent(output, "cfg17 unbookmarked original question");
         } else {
             try Case.contains(output, "cfg17 unbookmarked original question");
+            try Case.contains(output, default_filter);
         }
         try Case.absent(output, "Branch selected.");
         try std.testing.expectEqual(changes.len, std.mem.count(u8, output, "Reloaded:"));
@@ -5876,6 +5952,69 @@ fn reloadAutocompleteLimit(ctx: *Case) !void {
     try std.testing.expectEqualStrings(changed, try ctx.read(profile));
 }
 
+fn ownedOmittedEscapePair(ctx: *Case) !void {
+    // The negative phases require a fresh, exact empty compositor row.
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const fixture =
+        \\{"type":"header","id":"owned-default-escape","cwd":".","tipId":"response","next_seq":3}
+        \\{"type":"message","id":"start","parentId":null,"role":"user","content":"fictional earlier prompt"}
+        \\{"type":"message","id":"response","parentId":"start","role":"assistant","content":"fictional current reply"}
+        \\
+    ;
+    const archive = "owned-default-escape.jsonl";
+    const profile = "agent/settings.json";
+    const project = ".pi/settings.json";
+    const tree = "Select branch tip";
+    const fork = "Fork before a user turn";
+    const pair = "\x1b\x1b";
+    const ordinary_prompt = "\r\x1b[2K> ";
+    const omitted = "{}";
+    const disabled = "{\"doubleEscapeAction\":\"none\"}";
+
+    try ctx.write(archive, fixture);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+    for ([_]struct {
+        owner_profile: []const u8,
+        project_profile: []const u8,
+        opens: bool,
+        unowned: bool = false,
+    }{
+        .{ .owner_profile = omitted, .project_profile = disabled, .opens = true },
+        .{ .owner_profile = disabled, .project_profile = "{\"doubleEscapeAction\":\"tree\"}", .opens = false },
+        .{ .owner_profile = omitted, .project_profile = "{}", .opens = false, .unowned = true },
+    }) |case| {
+        try ctx.write(profile, case.owner_profile);
+        try ctx.write(project, case.project_profile);
+        if (case.unowned) try ctx.env.put("SSH_CONNECTION", "fictional nonlocal terminal");
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .flags = &.{ "--approve", "--no-tools" },
+            .stages = if (case.opens) &.{
+                .{ .keys = pair },
+                .{ .wait_for = .{ .saw = tree }, .keys = "\x03" },
+                .{ .wait_for = .prompt, .keys = "/quit\r" },
+            } else &.{
+                .{ .keys = pair },
+                .{ .wait_for = .{ .saw = ordinary_prompt }, .keys = "/quit\r" },
+            },
+        }));
+        if (case.opens) {
+            try Case.contains(output, tree);
+        } else {
+            try Case.absent(output, tree);
+        }
+        try Case.absent(output, fork);
+        try Case.absent(output, "Branch selected.");
+        try Case.absent(output, "Forked.");
+        try std.testing.expectEqualStrings(fixture, try ctx.read(archive));
+        try std.testing.expectEqualStrings(case.owner_profile, try ctx.read(profile));
+        try std.testing.expectEqualStrings(case.project_profile, try ctx.read(project));
+        try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+    }
+}
+
 fn configuredEscapePair(ctx: *Case) !void {
     const fixture =
         \\{"type":"header","id":"escape-pair-fixture","cwd":".","tipId":"response","next_seq":3}
@@ -5907,6 +6046,85 @@ fn configuredEscapePair(ctx: *Case) !void {
         try Case.absent(output, "Branch selected.");
         try Case.absent(output, "Forked.");
         try std.testing.expectEqualStrings(fixture, try ctx.read(archive));
+    }
+}
+
+fn ownedDefaultWhitespaceChooser(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const Stage = @import("terminal_drive.zig").Stage;
+    const t = std.testing;
+    const archive = "owned-default-whitespace-chooser.jsonl";
+    const profile = "agent/settings.json";
+    const original = "fictional default chooser root";
+    const expected = "[ \u{a0}]";
+    const reply = "fictional restored default chooser reply";
+    const tree = "Select branch tip";
+    const fork = "Fork before a user turn";
+    const history =
+        \\{"type":"header","id":"owned-default-whitespace-chooser","cwd":".","tipId":"m2","next_seq":3}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"fictional default chooser root"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"fictional default chooser old reply"}
+        \\
+    ;
+    const omitted = "{\"editorPaddingX\":0,\"showHardwareCursor\":false}";
+    const disabled = "{\"doubleEscapeAction\":\"none\",\"editorPaddingX\":0,\"showHardwareCursor\":false}";
+    const setup = " \u{a0}κ\x1b[D\x0b\x1b[D";
+    const caret = "\x1b7\x1b[7m\u{a0}\x1b[27m\x1b8";
+    const interior = "\r\x1b[2K>  " ++ caret;
+    const yanked = "\r\x1b[2K>  κ" ++ caret;
+    const prefix = [_]Stage{
+        .{ .keys = setup },
+        .{ .wait_for = .{ .saw = interior }, .keys = "\x1b" },
+        .{ .wait_for = .{ .saw = interior }, .keys = "\x1b" },
+    };
+    const opens = prefix ++ [_]Stage{
+        // The old picker consumes Ctrl+C, not the next composer's Yank.
+        .{ .wait_for = .{ .saw = tree }, .keys = "\x03\x19" },
+        .{ .wait_for = .{ .saw = yanked }, .keys = "\x1f" },
+        .{ .wait_for = .{ .saw = interior }, .keys = "\x1b[H[\x1b[F]\r" },
+        .{ .wait_for = .{ .saw = reply }, .keys = "/quit\r" },
+    };
+    const stays = prefix ++ [_]Stage{
+        // The second resolved Escape must freshly repaint the original
+        // ordinary draft instead of opening any picker under explicit none.
+        .{ .wait_for = .{ .saw = interior }, .keys = "\x03\x04" },
+    };
+
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "0");
+    try ctx.env.put("PI_TUI_ESC_TIMEOUT", "35");
+    for ([_]bool{ true, false }) |default| {
+        const default_whitespace_profile_bytes = if (default) omitted else disabled;
+        try ctx.write(profile, default_whitespace_profile_bytes);
+        try ctx.write(archive, history);
+        try ctx.answers(if (default) &.{reply} else &.{});
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .report_timeout_state = true,
+            .stages = if (default) &opens else &stays,
+        }));
+        const saved = try ctx.read(archive);
+        try t.expectEqualStrings(default_whitespace_profile_bytes, try ctx.read(profile));
+        try t.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+        try Case.absent(output, fork);
+        try Case.absent(output, "Branch selected.");
+        try Case.absent(output, "Forked.");
+        if (default) {
+            try t.expectEqual(@as(usize, 1), std.mem.count(u8, output, tree));
+            try Case.contains(output, " default Filter:");
+            try ctx.expectUsers(archive, &.{ original, expected });
+            var result = try @import("pi_zig").agent.session.Session.parseJsonl(ctx.a, saved);
+            defer result.deinit();
+            const appended = result.entry("m3") orelse return error.MissingDefaultChooserFixtureMessage;
+            try t.expectEqualStrings("m2", appended.parent_id orelse return error.MissingDefaultChooserFixtureParent);
+            try t.expectEqualStrings(expected, appended.content);
+        } else {
+            try Case.absent(output, tree);
+            try Case.absent(output, yanked);
+            try t.expectEqualStrings(history, saved);
+        }
     }
 }
 
@@ -6014,6 +6232,51 @@ fn transcriptMotionAliases(ctx: *Case) !void {
     try std.testing.expectEqualStrings(synthetic.written(), try ctx.read(archive));
 }
 
+fn ownedEscapePairBoundaries(ctx: *Case) !void {
+    // Ctrl+D is the existing raw composer EOF action, not a PTY HUP.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const archive = "owned-escape-pair-boundaries.jsonl";
+    const history =
+        \\{"type":"header","id":"owned-escape-boundary","cwd":".","tipId":"m2","next_seq":3}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"known first prompt"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"known sealed reply"}
+        \\
+    ;
+    const profile = "agent/settings.json";
+    const readiness_profile_bytes = "{\"doubleEscapeAction\":\"tree\"}";
+    const title = "Select branch tip";
+    const status = "session id=owned-escape-boundary";
+
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+    try ctx.env.put("PI_TUI_ESC_TIMEOUT", "35");
+    try ctx.write(archive, history);
+    try ctx.write(profile, readiness_profile_bytes);
+    try ctx.answers(&.{});
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .stages = &.{
+            // The real old adjacent pair gains the picker only when its
+            // second Escape truly expires; no extra key releases this wait.
+            .{ .keys = "\x1b\x1b" },
+            .{ .wait_for = .{ .saw = title }, .keys = "\x03/session\r" },
+            .{ .wait_for = .{ .saw = status }, .keys = "\x1b\x1b\x03/session\r" },
+            .{ .wait_for = .{ .saw = status }, .keys = "\x1b\x1b[D/session\r" },
+            .{ .wait_for = .{ .saw = status }, .keys = "\x1b\x1b[200~literal draft not submitted\x1b[201~\x03/session\r" },
+            .{ .wait_for = .{ .saw = status }, .keys = "\x1b\x1b\x04" },
+        },
+    }));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, title));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, output, status));
+    try Case.absent(output, "Branch selected.");
+    try Case.absent(output, "Forked.");
+    try std.testing.expectEqualStrings(history, try ctx.read(archive));
+    try std.testing.expectEqualStrings(readiness_profile_bytes, try ctx.read(profile));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+}
+
 fn escapeTimeoutEditor(ctx: *Case) !void {
     // ConPTY can suppress an identical repaint; the raw POSIX fixture
     // observes the byte boundary without using an arbitrary delay.
@@ -6038,6 +6301,170 @@ fn escapeTimeoutEditor(ctx: *Case) !void {
     try Case.contains(out, "lone escape reply");
     try Case.contains(out, "deliberate alt reply");
     try ctx.expectUsers(archive, &.{ "abcb", "one Xtwo" });
+}
+
+fn ownedResolvedEscapeTiming(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const archive = "owned-escape-timing.jsonl";
+    const history =
+        \\{"type":"header","id":"owned-escape-timing","cwd":".","tipId":"m2","next_seq":3}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"synthetic timing prompt"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"synthetic timing reply"}
+        \\
+    ;
+    const profile = "agent/settings.json";
+    const resolved_pairs_profile_bytes = "{\"doubleEscapeAction\":\"tree\",\"editorPaddingX\":0,\"showHardwareCursor\":false}";
+    const empty_editor = "\r\x1b[2K> \x1b7\x1b[7m \x1b[27m\x1b8";
+    const tree = "Select branch tip";
+    const status = "session id=owned-escape-timing";
+    const Stage = @import("terminal_drive.zig").Stage;
+
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "0");
+    try ctx.write(archive, history);
+    try ctx.write(profile, resolved_pairs_profile_bytes);
+    try ctx.answers(&.{});
+    const next_key: Stage = .{ .wait_for = .{ .saw = empty_editor }, .keys = "\x1b" };
+    const fast = [_]Stage{
+        .{ .keys = "\x1b" },
+        next_key,
+        .{ .wait_for = .{ .saw = tree }, .keys = "\x03/session\r" },
+        .{ .wait_for = .{ .saw = status }, .keys = "\x04" },
+    };
+    const late = [_]Stage{
+        .{ .keys = "\x1b" },
+        next_key,
+        .{ .wait_for = .{ .saw = empty_editor }, .keys = "\x04" },
+    };
+    for ([_]bool{ true, false }) |short| {
+        // The second write follows the first fresh expiry repaint. In the
+        // negative run its own existing 500 ms poll must also expire before
+        // the next repaint. Neither run assumes arbitrary sleeps or raw HUP.
+        try ctx.env.put("PI_TUI_ESC_TIMEOUT", if (short) "35" else "500");
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .timeout_ms = 12000,
+            .stages = if (short) &fast else &late,
+        }));
+        if (short) {
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, tree));
+            try Case.contains(output, status);
+        } else {
+            try Case.absent(output, tree);
+            try std.testing.expect(std.mem.count(u8, output, empty_editor) >= 3);
+        }
+        try Case.absent(output, "Branch selected.");
+        try Case.absent(output, "Forked.");
+        try std.testing.expectEqualStrings(resolved_pairs_profile_bytes, try ctx.read(profile));
+        try std.testing.expectEqualStrings(history, try ctx.read(archive));
+        try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+    }
+}
+
+fn ownedWhitespaceChooser(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const Stage = @import("terminal_drive.zig").Stage;
+    const t = std.testing;
+    const profile = "agent/settings.json";
+    const tree = "Select branch tip";
+    const fork = "Fork before a user turn and edit its text";
+    const sibling = "whitespacebranchneedle";
+    const original = "fictional chooser root";
+    const history =
+        \\{"type":"header","id":"owned-whitespace-chooser","cwd":".","tipId":"m2","next_seq":4}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"fictional chooser root"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"fictional active reply"}
+        \\{"type":"message","id":"m3","parentId":"m1","role":"assistant","content":"whitespacebranchneedle"}
+        \\
+    ;
+    // First cut κ, then stand between the ASCII space and NBSP. At end
+    // of line the software caret inverts an ASCII space instead, so this
+    // exact interior NBSP cannot be an earlier EOL or startup repaint.
+    const setup = " \u{a0}κ\x1b[D\x0b\x1b[D";
+    const interior = "\r\x1b[2K>  \x1b7\x1b[7m\u{a0}\x1b[27m\x1b8";
+    const delimit_and_submit = "\x1b[H[\x1b[F]\r";
+
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "0");
+    try ctx.env.put("PI_TUI_ESC_TIMEOUT", "35");
+
+    for ([_]struct {
+        action: []const u8 = "tree",
+        title: []const u8 = tree,
+        edit: []const u8 = "",
+        expected: ?[]const u8 = null,
+        switch_branch: bool = false,
+    }{
+        .{ .edit = "Q", .expected = "[ Q\u{a0}]" },
+        .{ .edit = "\x19", .expected = "[ κ\u{a0}]" },
+        .{ .action = "fork", .title = fork, .edit = "\x1f", .expected = "[ \u{a0}κ]" },
+        .{ .expected = "fresh chooser branch", .switch_branch = true },
+        .{},
+    }, 0..) |probe, index| {
+        const archive = try std.fmt.allocPrint(ctx.a, "whitespace-chooser-{d}.jsonl", .{index});
+        const whitespace_case_profile_bytes = try std.fmt.allocPrint(ctx.a, "{{\"doubleEscapeAction\":\"{s}\",\"treeFilterMode\":\"all\",\"editorPaddingX\":0,\"showHardwareCursor\":false}}", .{probe.action});
+        const reply = try std.fmt.allocPrint(ctx.a, "fictional whitespace chooser result {d}", .{index});
+        try ctx.write(archive, history);
+        try ctx.write(profile, whitespace_case_profile_bytes);
+        try ctx.answers(if (probe.expected != null) &.{reply} else &.{});
+
+        var stages: std.ArrayList(Stage) = .empty;
+        defer stages.deinit(ctx.a);
+        try stages.appendSlice(ctx.a, &.{
+            .{ .keys = setup },
+            .{ .wait_for = .{ .saw = interior }, .keys = "\x1b" },
+            // The second Escape follows a fresh actual first expiry, not
+            // the first raw key write and not a guessed sleep.
+            .{ .wait_for = .{ .saw = interior }, .keys = "\x1b" },
+        });
+        if (probe.switch_branch) {
+            try stages.appendSlice(ctx.a, &.{
+                .{ .wait_for = .{ .saw = probe.title }, .keys = sibling },
+                .{ .wait_for = .{ .saw = "[1/1] all Filter: " ++ sibling }, .keys = "\r" },
+                .{ .wait_for = .{ .saw = "Branch selected." }, .keys = "\x19fresh chooser branch\r" },
+                .{ .wait_for = .{ .saw = reply }, .keys = "/quit\r" },
+            });
+        } else if (probe.expected != null) {
+            // The cancel and next editor's input are in one existing
+            // coherent write. The picker must leave the typeahead alone.
+            const tail_keys = try std.fmt.allocPrint(ctx.a, "\x03{s}{s}", .{ probe.edit, delimit_and_submit });
+            try stages.appendSlice(ctx.a, &.{
+                .{ .wait_for = .{ .saw = probe.title }, .keys = tail_keys },
+                .{ .wait_for = .{ .saw = reply }, .keys = "/quit\r" },
+            });
+        } else {
+            try stages.appendSlice(ctx.a, &.{
+                .{ .wait_for = .{ .saw = probe.title }, .keys = "\x03" },
+                .{ .wait_for = .{ .saw = interior }, .keys = "\x03\x04" },
+            });
+        }
+
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .report_timeout_state = true,
+            .stages = stages.items,
+        }));
+        try t.expectEqual(@as(usize, 1), std.mem.count(u8, output, probe.title));
+        try Case.absent(output, "Forked.");
+        if (!probe.switch_branch) try Case.absent(output, "Branch selected.");
+        const saved = try ctx.read(archive);
+        try t.expectEqualStrings(whitespace_case_profile_bytes, try ctx.read(profile));
+        try t.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+        if (probe.expected) |expected| {
+            try ctx.expectUsers(archive, &.{ original, expected });
+            var result = try @import("pi_zig").agent.session.Session.parseJsonl(ctx.a, saved);
+            defer result.deinit();
+            const appended = result.entry("m4") orelse return error.MissingChooserFixtureMessage;
+            try t.expectEqualStrings(if (probe.switch_branch) "m3" else "m2", appended.parent_id orelse return error.MissingChooserFixtureParent);
+            try t.expectEqualStrings(expected, appended.content);
+        } else {
+            try t.expectEqualStrings(history, saved);
+        }
+    }
 }
 
 fn resumeNamedPathAliases(ctx: *Case) !void {

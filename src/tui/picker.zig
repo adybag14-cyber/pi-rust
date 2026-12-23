@@ -203,6 +203,7 @@ const Menu = struct {
     editable_tree: ?TreeLabelEditor = null,
     model_scope_keys: keymap.ModelScopeBindings = .{},
     startup_save: ?StartupSaveGesture = null,
+    owned_cancelled: ?*bool = null,
     tree_copy: ?TreeCopyGesture = null,
     picker_moves: keymap.PickerMoveBindings = .{},
     transcript_moves: ?keymap.TranscriptBindings = null,
@@ -1315,6 +1316,11 @@ const Menu = struct {
         return true;
     }
 
+    fn reportCancellation(self: *const Menu) ?usize {
+        if (self.owned_cancelled) |receipt| receipt.* = true;
+        return null;
+    }
+
     fn choose(self: *Menu, a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, initial: usize) !?usize {
         if (self.initial_threaded) {
             if (!self.can_thread) return error.InvalidPickerSelection;
@@ -1448,7 +1454,8 @@ const Menu = struct {
                 }
             }
             switch (b) {
-                3, 4 => return null,
+                3 => return self.reportCancellation(),
+                4 => return null,
                 '\r', '\n' => if (self.count > 0) return self.matches[self.pos],
                 0x01, 0x18 => {
                     if (self.checked) |checked| @memset(checked, b == 0x01);
@@ -1496,7 +1503,7 @@ const Menu = struct {
                             },
                             .@"tui.select.cancel" => {
                                 if (self.clearTreeQueryForCancel()) continue;
-                                return null;
+                                return self.reportCancellation();
                             },
                             else => {},
                         };
@@ -1622,6 +1629,31 @@ pub const PickerKeys = struct {
 };
 
 pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys) !?usize {
+    return selectMenuImpl(a, io, reader, title, labels, initial, layout, bindings, null);
+}
+
+pub const OwnedPickerExit = union(enum) {
+    closed,
+    cancelled,
+    selected: usize,
+};
+
+/// This owned tree or fork caller distinguishes cancel from EOF and a
+/// refused or empty view. The result follows the usual raw lease restore.
+pub fn selectMenuWithOwnedCancel(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys) !OwnedPickerExit {
+    switch (layout) {
+        .flat, .tree, .tree_with_filter => {},
+        else => return error.InvalidPickerSelection,
+    }
+    if (bindings.transcript != null or bindings.startup_save != null or bindings.editable_saved != null)
+        return error.InvalidPickerSelection;
+    var cancelled = false;
+    if (try selectMenuImpl(a, io, reader, title, labels, initial, layout, bindings, &cancelled)) |choice|
+        return .{ .selected = choice };
+    return if (cancelled) .cancelled else .closed;
+}
+
+fn selectMenuImpl(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys, cancelled: ?*bool) !?usize {
     if (bindings.startup_save) |save| {
         const expected: keymap.StartupSave = switch (layout) {
             .model_select, .models => .@"app.models.save",
@@ -1742,6 +1774,7 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
         .transcript_wheel_accelerate = bindings.transcript_wheel_accelerate,
         .model_scope_keys = if (layout == .models) layout.models.keys else .{},
         .startup_save = bindings.startup_save,
+        .owned_cancelled = cancelled,
         .tree_copy = bindings.tree_copy,
         .can_thread = layout == .saved and layout.saved.can_thread,
         .initial_threaded = layout == .saved and layout.saved.can_thread,
@@ -1795,6 +1828,49 @@ pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []con
     restore = false;
     try render.writeAll(io, "\n");
     return choice;
+}
+
+test "owned picker receipt distinguishes cancel from copy selection and raw close" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const map = try keymap.Bindings.parse(a, "{\"tui.select.cancel\":\"f9\",\"app.message.copy\":\"f6\"}");
+    const cancel = "\x1b[20~";
+    const copy = "\x1b[17~";
+    for ([_]struct {
+        keys: []const u8,
+        row: ?usize = null,
+        tree: bool = true,
+        cancelled: bool = false,
+        copied: bool = false,
+    }{
+        .{ .keys = "root" ++ cancel ++ "\rZ", .row = 0 },
+        .{ .keys = "root" ++ cancel ++ cancel ++ "Z", .cancelled = true },
+        .{ .keys = copy ++ "Z", .row = 0, .copied = true },
+        .{ .keys = "\rZ", .row = 0 },
+        .{ .keys = "\x03Z", .cancelled = true },
+        .{ .keys = "\x04Z", .tree = false },
+    }) |case| {
+        var nodes = [_]Node{.{ .parent = null, .end = 1 }};
+        var matches: [1]usize = undefined;
+        var did_cancel = false;
+        var did_copy = false;
+        var menu: Menu = .{
+            .labels = &.{"root"},
+            .matches = &matches,
+            .tree = if (case.tree) &nodes else null,
+            .picker_moves = map.picker_moves,
+            .tree_copy = if (case.tree) .{ .bindings = &map, .selected = &did_copy } else null,
+            .direct_tree_filter_toggles = case.tree,
+            .owned_cancelled = &did_cancel,
+        };
+        var input = Io.Reader.fixed(case.keys);
+        try t.expectEqual(case.row, try menu.choose(a, &input, null, 80, 0));
+        try t.expectEqual(case.cancelled, did_cancel);
+        try t.expectEqual(case.copied, did_copy);
+        try t.expectEqual(@as(u8, 'Z'), try input.takeByte());
+    }
 }
 
 test "wrapped transcript uses only the selected original and clears every current body slot" {
