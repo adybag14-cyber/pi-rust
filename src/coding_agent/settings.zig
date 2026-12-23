@@ -231,7 +231,7 @@ pub const LocalPresentation = struct {
 
     double_escape: Escape = .none,
     // A malformed owner preference does not replace the last committed choice.
-    show_hardware_cursor: ?bool = true,
+    show_hardware_cursor: ?bool = false,
     clear_on_shrink: ?bool = null,
     mermaid: Mermaid = .off,
     // A staged malformed hint holds the previous committed padding.
@@ -573,7 +573,7 @@ pub const Settings = struct {
     editor_padding_x: usize = 0,
     project_editor_padding_x: ?usize = null,
     double_escape: @import("../tui/editor.zig").DoubleEscapeAction = .none,
-    show_hardware_cursor: bool = true,
+    show_hardware_cursor: bool = false,
     project_show_hardware_cursor: ?bool = null,
     tree_filter: ?@import("../tui/picker.zig").Filter = null,
     enable_skill_commands: bool = true,
@@ -2257,26 +2257,28 @@ test "owned composer hardware cursor reload keeps the last good value and startu
     var startup = try parse(t.allocator, "{}");
     defer startup.deinit(t.allocator);
     var committed = LocalPresentation.fromStartup(startup);
-    try t.expect(committed.composerHardwareCursor(&startup, true));
+    try t.expect(!committed.composerHardwareCursor(&startup, true));
+    try t.expect(!committed.composerHardwareCursor(&startup, false));
     try t.expect(startup.project_show_hardware_cursor == null);
     try t.expectError(error.InvalidHardwareCursorSetting, layer(t.allocator, &startup, "{\"showHardwareCursor\":\"false\"}"));
 
+    const on = try Fixture.staged("{\"showHardwareCursor\":true}");
     const off = try Fixture.staged("{\"showHardwareCursor\":false}");
+    try t.expectEqual(@as(?bool, true), on.show_hardware_cursor);
     try t.expectEqual(@as(?bool, false), off.show_hardware_cursor);
-    try t.expect(committed.composerHardwareCursor(&startup, true));
-    committed.commit(off);
     try t.expect(!committed.composerHardwareCursor(&startup, true));
-    try t.expect(committed.composerHardwareCursor(&startup, false));
+    committed.commit(on);
+    try t.expect(committed.composerHardwareCursor(&startup, true));
+    try t.expect(!committed.composerHardwareCursor(&startup, false));
     for ([_][]const u8{ "null", "0", "\"false\"" }) |invalid| {
         const raw = try std.fmt.allocPrint(t.allocator, "{{\"showHardwareCursor\":{s}}}", .{invalid});
         defer t.allocator.free(raw);
         const refused = try Fixture.staged(raw);
         try t.expect(refused.show_hardware_cursor == null);
         committed.commit(refused);
-        try t.expect(!committed.composerHardwareCursor(&startup, true));
+        try t.expect(committed.composerHardwareCursor(&startup, true));
     }
 
-    const on = try Fixture.staged("{\"showHardwareCursor\":true}");
     for ([_]LocalPresentation{ on, off }) |staged| {
         committed.commit(staged);
         const effective = committed.composerHardwareCursor(&startup, true);
@@ -2285,8 +2287,20 @@ test "owned composer hardware cursor reload keeps the last good value and startu
         try t.expect(!cursor_capabilities.hardwareCursor(effective, "0"));
         try t.expectEqual(effective, cursor_capabilities.hardwareCursor(effective, "auto"));
     }
-    committed.commit(try Fixture.staged("{}"));
+    const omitted = try Fixture.staged("{}");
+    try t.expectEqual(@as(?bool, false), omitted.show_hardware_cursor);
+    committed.commit(on);
     try t.expect(committed.composerHardwareCursor(&startup, true));
+    committed.commit(omitted);
+    try t.expect(!committed.composerHardwareCursor(&startup, true));
+
+    var explicit_startup = try parse(t.allocator, "{\"showHardwareCursor\":true}");
+    defer explicit_startup.deinit(t.allocator);
+    var explicit_committed = LocalPresentation.fromStartup(explicit_startup);
+    try t.expect(explicit_committed.composerHardwareCursor(&explicit_startup, true));
+    explicit_committed.commit(omitted);
+    try t.expect(!explicit_committed.composerHardwareCursor(&explicit_startup, true));
+    try t.expect(explicit_committed.composerHardwareCursor(&explicit_startup, false));
 
     try layerScoped(t.allocator, &startup, "{\"showHardwareCursor\":false}", false);
     try t.expectEqual(@as(?bool, false), startup.project_show_hardware_cursor);
