@@ -154,6 +154,7 @@ pub const cases = .{
     .{ "test_owned_tree_initial_focus_nearest_or_last", ownedTreeInitialFocus },
     .{ "test_owned_tree_effective_backward_query_delete", ownedTreeQueryDeletion },
     .{ "test_owned_tree_label_confirm_cancel_aliases", ownedTreeLabelAliases },
+    .{ "test_owned_tree_label_standalone_escape_retains_original", ownedTreeLabelEscape },
     .{ "test_posix_owned_tree_copy_retains_query_filter_folds", ownedTreeCopyFocus },
 };
 
@@ -984,6 +985,54 @@ fn ownedTreeLabelAliases(ctx: *Case) !void {
         try std.testing.expectEqualStrings(aliases, try ctx.read("tree-label-confirm-alias.json"));
         try std.testing.expectEqualStrings(disabled, try ctx.read("tree-label-confirm-disabled.json"));
         try std.testing.expectEqual(before_files, (try ctx.sessionFiles()).len);
+    }
+}
+
+fn ownedTreeLabelEscape(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    const drive = @import("terminal_drive.zig");
+    const archive = drive.owned_tree_label_escape_archive;
+    const source = "{\"type\":\"header\",\"id\":\"fictional-tree-label-escape\",\"cwd\":\".\",\"tipId\":\"m3\",\"next_seq\":4}\n" ++
+        "{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"role\":\"user\",\"content\":\"fictional root\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"m1\",\"role\":\"assistant\",\"content\":\"" ++ drive.owned_tree_label_escape_query ++ "\",\"piZigLabel\":\"stable-label\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m3\",\"parentId\":\"m2\",\"role\":\"assistant\",\"content\":\"fictional active ending\"}\n";
+    const profile = "{\"treeFilterMode\":\"all\"}";
+    try ctx.write(archive, source);
+    try ctx.write("agent/settings.json", profile);
+    try ctx.write("agent/keybindings.json", drive.owned_tree_label_escape_bindings);
+    try ctx.answers(&.{});
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "0");
+    const before_names = try ctx.sessionFiles();
+    try std.testing.expect(ctx.env.get("PI_TUI_ESC_TIMEOUT") == null);
+    for ([_]?[]const u8{ null, "35" }) |timeout| {
+        if (timeout) |ms| try ctx.env.put("PI_TUI_ESC_TIMEOUT", ms);
+        const result = try terminal.run(ctx, .{
+            .session = archive,
+            .flags = &.{ "--no-tools", "--no-mcp" },
+            .owned_tree_label_escape = true,
+            .stages = drive.ownedTreeLabelEscapeStages(),
+            .timeout_ms = 20_000,
+            .stage_timeout_ms = 5_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        try Case.contains(result.output, "LABEL-ESC-ONEx!");
+        try Case.contains(result.output, "LABEL-ESC-ONExy!");
+        try Case.contains(result.output, "LABEL-ESC-AFTER-PASTE");
+        try Case.contains(result.output, "tip=m3");
+        try Case.absent(result.output, "Label saved.");
+        try Case.absent(result.output, "Label cleared.");
+        try Case.absent(result.output, "Label not changed:");
+        try Case.absent(result.output, "Branch selected");
+        try Case.absent(result.output, "Summarize branch?");
+        try Case.absent(result.output, "Turn failed:");
+        try std.testing.expectEqualStrings(source, try ctx.read(archive));
+        try std.testing.expectEqualStrings(profile, try ctx.read("agent/settings.json"));
+        try std.testing.expectEqualStrings(drive.owned_tree_label_escape_bindings, try ctx.read("agent/keybindings.json"));
+        try Case.expectStringList(before_names, try ctx.sessionFiles());
     }
 }
 

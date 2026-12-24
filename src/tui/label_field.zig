@@ -293,6 +293,35 @@ test "owned tree label F-key aliases share the reserved submit and cancel valida
     }
 }
 
+test "owned tree label Escape readiness preserves decoding paste aliases and unavailable input" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const map = try keymap.Bindings.parse(arena.allocator(), "{\"tui.select.confirm\":\"f6\",\"tui.select.cancel\":\"f7\"}");
+    const f6 = "\x1b[17~";
+    const f7 = "\x1b[18~";
+    for ([_]?u16{ null, 10, 35 }) |timeout| {
+        var complete = Io.Reader.fixed("\x15LABEL-ESC-ONE!\x1b[Dx\x05\x1b[Dy\x05" ++ f6 ++ "Z");
+        const value = try readOwnedTree(t.allocator, &complete, null, 80, "old", &map.picker_moves, timeout);
+        try t.expect(value == .value);
+        defer t.allocator.free(value.value);
+        try t.expectEqualStrings("LABEL-ESC-ONExy!", value.value);
+        try t.expectEqualStrings("Z", complete.buffered());
+        var pasted = Io.Reader.fixed("\x1b[200~/quit\r\x1b" ++ f6 ++ "\x03\x1b[201~" ++ f6 ++ "Z");
+        try t.expect((try readOwnedTree(t.allocator, &pasted, null, 80, "old", &map.picker_moves, timeout)) == .rejected);
+        try t.expectEqualStrings("Z", pasted.buffered());
+        var cancelled = Io.Reader.fixed("\x15discard" ++ f7 ++ "Z");
+        try t.expect((try readOwnedTree(t.allocator, &cancelled, null, 80, "old", &map.picker_moves, timeout)) == .cancelled);
+        try t.expectEqualStrings("Z", cancelled.buffered());
+        // Without an owned terminal channel there is no timeout witness.
+        // EOF after a partial sequence must never become cancellation.
+        var unavailable = Io.Reader.fixed("\x1b");
+        try t.expectError(error.EndOfStream, readOwnedTree(t.allocator, &unavailable, null, 80, "old", &map.picker_moves, timeout));
+    }
+    var legacy = Io.Reader.fixed("\x1b");
+    try t.expectError(error.EndOfStream, read(t.allocator, &legacy, null, 80, "old"));
+}
+
 test "label field edits one UTF-8 grapheme without dispatching text" {
     const t = std.testing;
     var input = Io.Reader.fixed(" café\x1b[D\x7f\x1b[3~au lait\rZ");
