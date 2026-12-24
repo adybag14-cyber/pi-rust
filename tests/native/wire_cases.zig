@@ -6,6 +6,7 @@ const image = "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"" ++ pi
 pub const cases = .{
     .{ "test_pinned_pi_rpc_commands_round_trip", roundTrip },
     .{ "test_rpc_last_assistant_text_ignores_imported_display_only_image_markers", lastAssistantAuthoredText },
+    .{ "test_rpc_thinking_cycle_uses_held_catalogue_maps_and_notifies_only_effective_changes", heldThinkingCycle },
     .{ "test_rpc_queue_inventory_reports_only_lane_counts", queueInventory },
     .{ "test_rpc_pi_command_format_preserves_admitted_resource_provenance_and_order", piCommandFormat },
     .{ "test_rpc_prompt_catalogue_preserves_literal_hashes_in_body_fallback_descriptions", promptCatalogueLiteralHashes },
@@ -934,6 +935,112 @@ fn shape(ctx: *Case, value: Case.Json, schema: Case.Json, complete: bool) !void 
             return error.WrongWireFieldType;
         }
     }
+}
+
+fn heldThinkingCycle(ctx: *Case) !void {
+    const t = std.testing;
+    const Scenario = struct {
+        model: []const u8,
+        start: []const u8,
+        reasoning: ?bool,
+        supported: ?[]const []const u8,
+        next: []const ?[]const u8,
+    };
+    const Fixture = struct {
+        fn input(case_ctx: *Case, count: usize) ![]const u8 {
+            var commands: std.Io.Writer.Allocating = .init(case_ctx.a);
+            defer commands.deinit();
+            try commands.writer.writeAll("{\"type\":\"get_state\",\"id\":\"initial\"}\n{\"type\":\"get_available_thinking_levels\",\"id\":\"levels\"}\n");
+            for (0..count) |_| try commands.writer.writeAll("{\"type\":\"cycle_thinking_level\",\"id\":\"cycle\"}\n");
+            try commands.writer.writeAll("{\"type\":\"get_state\",\"id\":\"final\"}\n");
+            return try commands.toOwnedSlice();
+        }
+
+        fn response(row: Case.Json, id: []const u8, command: []const u8) !Case.Json {
+            try t.expectEqualStrings("response", try Case.text(row, "type"));
+            try t.expectEqualStrings(id, try Case.text(row, "id"));
+            try t.expectEqualStrings(command, try Case.text(row, "command"));
+            try t.expect(try Case.truth(row, "success"));
+            return Case.data(row);
+        }
+
+        fn check(case_ctx: *Case, rows: []const Case.Json, scenario: Scenario, canonical: bool) !void {
+            try t.expect(rows.len >= scenario.next.len + 3);
+            const initial = try response(rows[0], "initial", "get_state");
+            const model = try Case.field(initial, "model");
+            if (canonical) {
+                try t.expectEqualStrings("openai", try Case.text(model, "provider"));
+                try t.expectEqualStrings(scenario.model, try Case.text(model, "id"));
+                const recorded = model.object.get("reasoning") orelse .null;
+                if (scenario.reasoning) |known| {
+                    try t.expect(recorded == .bool and recorded.bool == known);
+                } else try t.expect(recorded == .null);
+            }
+            try t.expectEqualStrings(scenario.start, try Case.text(initial, "thinkingLevel"));
+            const levels = try response(rows[1], "levels", "get_available_thinking_levels");
+            try t.expectEqualStrings("prompt-guidance", try Case.text(levels, "mode"));
+            if (canonical) {
+                const model_levels = levels.object.get("modelLevels") orelse .null;
+                if (scenario.supported) |expected| {
+                    try case_ctx.expectJson(try std.json.Stringify.valueAlloc(case_ctx.a, expected, .{}), model_levels);
+                } else try t.expect(model_levels == .null);
+            }
+
+            var pos: usize = 2;
+            var current = scenario.start;
+            for (scenario.next) |expected| {
+                if (expected) |next| {
+                    if (!Case.eql(current, next)) {
+                        try t.expect(pos < rows.len);
+                        const event = rows[pos];
+                        try t.expectEqualStrings("thinking_level_changed", try Case.text(event, "type"));
+                        try t.expectEqualStrings(next, try Case.text(event, "level"));
+                        try t.expectEqual(@as(usize, 2), event.object.count());
+                        pos += 1;
+                    }
+                    current = next;
+                }
+                try t.expect(pos < rows.len);
+                const data = try response(rows[pos], "cycle", "cycle_thinking_level");
+                const level = try Case.field(data, "level");
+                if (expected) |next| {
+                    try t.expect(level == .string);
+                    try t.expectEqualStrings(next, level.string);
+                } else try t.expect(level == .null);
+                pos += 1;
+            }
+            try t.expect(pos < rows.len);
+            const final = try response(rows[pos], "final", "get_state");
+            try t.expectEqualStrings(current, try Case.text(final, "thinkingLevel"));
+            try t.expect(Case.jsonEqual(model, try Case.field(final, "model")));
+            try t.expectEqual(@as(i64, 0), try Case.number(final, "messageCount"));
+            try t.expectEqual(rows.len, pos + 1);
+        }
+    };
+    // The canonical built-in path has the actual pinned embedded descriptor.
+    // No base override (which intentionally strips metadata), no prompt,
+    // tools, MCP or provider request; the stock Case supplies only a dummy key.
+    const scenarios = [_]Scenario{
+        .{ .model = "gpt-5", .start = "off", .reasoning = true, .supported = &.{ "minimal", "low", "medium", "high" }, .next = &.{ "minimal", "low", "medium", "high", "minimal" } },
+        .{ .model = "gpt-4o", .start = "high", .reasoning = false, .supported = &.{"off"}, .next = &.{ null, null } },
+        .{ .model = "gpt-5-pro", .start = "off", .reasoning = true, .supported = &.{"high"}, .next = &.{ "high", "high", "high" } },
+        .{ .model = "chat-latest", .start = "high", .reasoning = true, .supported = &.{ "off", "minimal", "low", "medium", "high" }, .next = &.{ "xhigh", "max", "off" } },
+        .{ .model = "fictional-rpc-cycle-unknown", .start = "high", .reasoning = null, .supported = null, .next = &.{ "xhigh", "max", "off" } },
+    };
+    for (scenarios) |scenario| {
+        const result = try ctx.pi(&.{
+            "--provider", "openai", "--model", scenario.model, "--api-key", "dummy",
+            "--mode", "rpc", "--no-session", "--no-tools", "--no-mcp", "--rpc-state-events",
+            "--thinking", scenario.start,
+        }, .{ .mock = false, .input = try Fixture.input(ctx, scenario.next.len) });
+        try t.expectEqualStrings("", result.stderr);
+        try Fixture.check(ctx, try ctx.jsonLines(result.stdout), scenario, true);
+    }
+    try ctx.answers(&.{});
+    const mock: Scenario = .{ .model = "", .start = "high", .reasoning = null, .supported = null, .next = &.{ "xhigh", "max", "off" } };
+    const mock_rows = try ctx.rpc(try Fixture.input(ctx, mock.next.len), &.{ "--no-session", "--no-tools", "--no-mcp", "--rpc-state-events", "--thinking", mock.start });
+    try Fixture.check(ctx, mock_rows, mock, false);
+    try t.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn queueInventory(ctx: *Case) !void {

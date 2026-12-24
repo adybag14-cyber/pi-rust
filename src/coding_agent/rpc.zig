@@ -1288,9 +1288,20 @@ pub const Server = struct {
         }
         if (eq(cmd, "cycle_thinking_level")) {
             const before = self.live.thinking orelse "off";
-            const level = try live_state.cycleThinking(self.live);
+            const selected = self.model();
+            const provider = self.live.agent_cfg.provider;
+            const held: ?Model = if (provider != null and !eq(provider.?, "mock") and eq(selected.provider, provider.?)) selected else null;
+            const choice = try rpcThinkingChoice(arena, held, before);
+            const level: ?[]const u8 = switch (choice) {
+                .legacy => try live_state.cycleThinking(self.live),
+                .unavailable => null,
+                .level => |next| blk: {
+                    if (!eq(before, next)) try live_state.applyThinking(self.live, next);
+                    break :blk next;
+                },
+            };
             try self.thinkingChanged(before);
-            return req.ok(.{ .level = level });
+            return req.ok(.{ .level = nullable(level) });
         }
         if (eq(cmd, "get_last_assistant_text")) {
             if (obj.object.get("assistantTextScope")) |scope| {
@@ -1913,6 +1924,21 @@ pub const Server = struct {
         try send(self.live.io, .{ .type = "session_info_changed", .name = if (name.len > 0) name else null });
     }
 
+    const RpcThinkingChoice = union(enum) { legacy, unavailable, level: []const u8 };
+
+    fn rpcThinkingChoice(arena: Allocator, model: ?Model, current: []const u8) !RpcThinkingChoice {
+        const selected = model orelse return .legacy;
+        if (!(selected.reasoning orelse return .legacy)) return .unavailable;
+        const map = selected.thinkingLevelMap orelse return .legacy;
+        if (map != .object) return .legacy;
+        const levels = (try selected.supportedThinkingLevels(arena)) orelse return .legacy;
+        if (levels.len == 0) return .unavailable;
+        const next = for (levels, 0..) |level, index| {
+            if (eq(level, current)) break levels[(index + 1) % levels.len];
+        } else levels[0];
+        return .{ .level = next };
+    }
+
     /// Only command-side state is reported; no prompts, model details, provider
     /// responses, storage changes or reasoning text belong to this event.
     fn thinkingChanged(self: *Server, before: []const u8) !void {
@@ -2385,6 +2411,35 @@ const Events = struct {
         }
     }
 };
+
+test "RPC mapped thinking cycle leaves an explicitly empty supported list unchanged" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const empty_map = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"off":null,"minimal":null,"low":null,"medium":null,"high":null,"xhigh":null,"max":null}
+    , .{});
+    const zero: Model = .{
+        .provider = "fictional",
+        .id = "empty-thinking-fixture",
+        .name = "Empty map fixture",
+        .reasoning = true,
+        .thinkingLevelMap = empty_map,
+    };
+    try t.expect((try Server.rpcThinkingChoice(a, zero, "high")) == .unavailable);
+    try t.expect((try Server.rpcThinkingChoice(a, zero, "off")) == .unavailable);
+    const singleton_map = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"off":null,"minimal":null,"low":null,"medium":null,"high":"high","xhigh":null,"max":null}
+    , .{});
+    var single = zero;
+    single.thinkingLevelMap = singleton_map;
+    const first = try Server.rpcThinkingChoice(a, single, "off");
+    const same = try Server.rpcThinkingChoice(a, single, "high");
+    try t.expect(first == .level and same == .level);
+    try t.expectEqualStrings("high", first.level);
+    try t.expectEqualStrings("high", same.level);
+}
 
 test "RPC empty bounded entry pages use small scratch without changing their data cap" {
     const testing = std.testing;
