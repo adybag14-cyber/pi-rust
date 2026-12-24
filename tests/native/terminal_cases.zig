@@ -22,6 +22,7 @@ pub const cases = .{
     .{ "test_posix_owned_picker_restores_last_settled_program_status", pickerRestoresSettledProgramStatus },
     .{ "test_usage_notices_report_known_cache_drop_and_local_compaction_only_in_opted_in_terminal", terminalUsageNotices },
     .{ "test_terminal_clipboard_copies_selected_visible_text_without_switching_branch", terminalClipboardCopy },
+    .{ "test_posix_tree_copy_shortcut_selects_distinct_row_without_switching_active_answer", treeCopyDistinctShortcut },
     .{ "test_terminal_environment_cursor_and_link_flags_keep_profile_and_output_boundaries", terminalEnvironmentFlags },
     .{ "test_posix_fullscreen_owner_hyperlink_reload_never_creates_startup_permission", reloadOwnedAssistantLinks },
     .{ "test_terminal_markdown_indent_is_limited_to_fenced_bodies", markdownIndent },
@@ -4944,6 +4945,58 @@ fn terminalClipboardCopy(ctx: *Case) !void {
     try Case.contains(redirected.stdout, "active text π");
     try Case.absent(redirected.stdout, "\x1b]52;");
     try Case.absent(redirected.stdout, "inactive sibling text");
+}
+
+fn treeCopyDistinctShortcut(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const archive = "owned-distinct-copy-branches.jsonl";
+    const source =
+        \\{"type":"header","id":"fictional-distinct-copy","cwd":".","tipId":"m2","next_seq":4}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"fictional tree question"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"fictional active assistant π","stopReason":"stop"}
+        \\{"type":"message","id":"m3","parentId":"m1","role":"assistant","content":"fictional inactive branch λ","stopReason":"stop"}
+        \\
+    ;
+    const profile_settings = "{\"treeFilterMode\":\"all\"}";
+    const bindings = "{\"app.message.copy\":\"f6\"}";
+    try ctx.write(archive, source);
+    try ctx.write("agent/settings.json", profile_settings);
+    try ctx.write("agent/keybindings.json", bindings);
+    try ctx.answers(&.{});
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_CLIPBOARD_OSC52", "1");
+    const before = try ctx.sessionFiles();
+
+    // The actual cursor starts on the active assistant. Moving down to the
+    // next visible sibling is not a branch selection.
+    const output = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--no-tools", "--no-mcp" },
+        .report_timeout_state = true,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[2/3] all Filter:" }, .keys = "\x1b[B" },
+            .{ .wait_for = .{ .saw = "[3/3] all Filter:" }, .keys = "\x1b[17~" },
+            .{ .wait_for = .{ .saw = "Clipboard request sent to this terminal." }, .keys = "/copy\r" },
+            .{ .wait_for = .{ .saw = "Clipboard request sent to this terminal." }, .keys = "/quit\r" },
+        },
+    }));
+    const selected = "\x1b]52;c;ZmljdGlvbmFsIGluYWN0aXZlIGJyYW5jaCDOuw==\x1b\\";
+    const active = "\x1b]52;c;ZmljdGlvbmFsIGFjdGl2ZSBhc3Npc3RhbnQgz4A=\x1b\\";
+    const first = std.mem.indexOf(u8, output, selected) orelse return error.MissingSelectedCopy;
+    const second = std.mem.indexOf(u8, output, active) orelse return error.MissingActiveCopy;
+    try t.expect(first < second);
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, output, selected));
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, output, active));
+    try t.expectEqual(@as(usize, 2), std.mem.count(u8, output, "\x1b]52;"));
+    try Case.contains(output, "f6 copy selected message");
+    try Case.absent(output, "Branch selected.");
+    try t.expectEqualStrings(source, try ctx.read(archive));
+    try t.expectEqualStrings(profile_settings, try ctx.read("agent/settings.json"));
+    try t.expectEqualStrings(bindings, try ctx.read("agent/keybindings.json"));
+    try Case.expectStringList(before, try ctx.sessionFiles());
 }
 
 fn terminalEnvironmentFlags(ctx: *Case) !void {

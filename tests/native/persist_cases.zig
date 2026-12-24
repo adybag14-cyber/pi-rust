@@ -47,6 +47,7 @@ pub const cases = .{
     .{ "test_rpc_opt_in_session_info_reports_effective_titles_without_extra_frames", sessionStateEvents },
     .{ "test_rpc_no_save_switch_validates_exact_target_and_retains_stale_source", guardedExactSwitch },
     .{ "test_rpc_generated_setup_defers_title_and_parent_until_conversation", generatedRpcMetadata },
+    .{ "test_rpc_new_session_empty_parent_matches_omission_without_bypassing_dirty_source_safeguards", emptyRpcGeneratedParent },
     .{ "test_rpc_session_lifecycle_updates_title_only_after_successful_change", lifecycleTitles },
     .{ "test_typed_rpc_sessions_are_persistent_and_fork_before_selection", typed },
     .{ "test_rpc_clone_expected_source_refuses_changed_selection_and_stale_bytes", guardedClone },
@@ -2230,6 +2231,161 @@ fn generatedRpcMetadata(ctx: *Case) !void {
     try expect(!try truth(overlap[0], "success"));
     try eql("ExportWouldOverwriteSession", try text(overlap[0], "error"));
     try eql(target_bytes, try ctx.read("existing-typed-source.html"));
+}
+
+fn emptyRpcGeneratedParent(ctx: *Case) !void {
+    const Fixture = struct {
+        fn reply(live: *Live, case_ctx: *Case, row: anytype) !Json {
+            const encoded = try std.json.Stringify.valueAlloc(case_ctx.a, row, .{});
+            try live.send(try std.fmt.allocPrint(case_ctx.a, "{s}\n", .{encoded}));
+            for (0..128) |_| {
+                const result = (try live.row()) orelse return error.ExpectedEmptyParentResponse;
+                if (!Case.eql("response", try text(result, "type"))) continue;
+                try eql(row.id, try text(result, "id"));
+                try eql(row.type, try text(result, "command"));
+                return result;
+            }
+            return error.ExpectedEmptyParentResponse;
+        }
+
+        fn ok(live: *Live, case_ctx: *Case, row: anytype) !Json {
+            const result = try reply(live, case_ctx, row);
+            try expect(try truth(result, "success"));
+            return result;
+        }
+
+        fn refuse(live: *Live, case_ctx: *Case, row: anytype, expected: []const u8) !void {
+            const result = try reply(live, case_ctx, row);
+            try expect(!try truth(result, "success"));
+            try eql(expected, try text(result, "error"));
+        }
+
+        fn state(live: *Live, case_ctx: *Case) !Json {
+            return Case.data(try ok(live, case_ctx, .{ .id = "state", .type = "get_state" }));
+        }
+
+        fn planned(case_ctx: *Case, state_row: Json) ![]const u8 {
+            const full = try text(state_row, "sessionFile");
+            const relative = try std.fs.path.join(case_ctx.a, &.{ "sessions", std.fs.path.basename(full) });
+            try expect(std.mem.endsWith(u8, relative, ".jsonl"));
+            try eql(try case_ctx.path(relative), full);
+            return relative;
+        }
+
+        fn emptyGenerated(case_ctx: *Case, state_row: Json) ![]const u8 {
+            try expect((state_row.object.get("parentSession") orelse .null) == .null);
+            try expect((state_row.object.get("sessionName") orelse .null) == .null);
+            try expect(try num(state_row, "messageCount") == 0);
+            const relative = try planned(case_ctx, state_row);
+            try expect(!(try case_ctx.exists(relative)));
+            return relative;
+        }
+    };
+
+    const target = "sessions/empty-parent-existing-target.jsonl";
+    const target_bytes =
+        \\{"type":"header","id":"empty-parent-existing-target","cwd":".","name":"Existing target","tipId":"root"}
+        \\{"type":"message","id":"root","role":"user","content":"unchanged target fixture"}
+        \\
+    ;
+    const parent = "fictional-metadata-parent.jsonl";
+    const pending_name = "Unpersisted fictional title";
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.write(target, target_bytes);
+    try ctx.answersValue(.{.{
+        .content = "one preserved fixture reply",
+        .expect = .{ .last_contains = "explicit parent first conversation" },
+    }});
+    var live: Live = undefined;
+    try live.open(ctx, &.{ "--mode", "rpc", "--no-tools", "--no-mcp" }, true, 15_000);
+    defer live.release();
+
+    const initial = try Fixture.state(&live, ctx);
+    const initial_path = try Fixture.emptyGenerated(ctx, initial);
+    const omitted = try Fixture.ok(&live, ctx, .{ .id = "omitted-parent", .type = "new_session" });
+    const after_omitted = try Fixture.state(&live, ctx);
+    const omitted_path = try Fixture.emptyGenerated(ctx, after_omitted);
+    try expect(!Case.eql(try text(initial, "sessionId"), try text(after_omitted, "sessionId")));
+    try expect(!(try ctx.exists(initial_path)));
+    const empty = try Fixture.ok(&live, ctx, .{ .id = "empty-parent", .type = "new_session", .parentSession = "" });
+    try expect(Case.jsonEqual(try Case.data(omitted), try Case.data(empty)));
+    const after_empty = try Fixture.state(&live, ctx);
+    const empty_path = try Fixture.emptyGenerated(ctx, after_empty);
+    try expect(!Case.eql(try text(after_omitted, "sessionId"), try text(after_empty, "sessionId")));
+    try expect(!(try ctx.exists(omitted_path)));
+
+    _ = try Fixture.ok(&live, ctx, .{ .id = "explicit-parent", .type = "new_session", .parentSession = parent });
+    _ = try Fixture.ok(&live, ctx, .{ .id = "pending-title", .type = "set_session_name", .name = pending_name });
+    const pending = try Fixture.state(&live, ctx);
+    const pending_path = try Fixture.planned(ctx, pending);
+    try eql(parent, try text(pending, "parentSession"));
+    try eql(pending_name, try text(pending, "sessionName"));
+    try expect(try num(pending, "messageCount") == 0);
+    try expect(!(try ctx.exists(empty_path)));
+    try expect(!(try ctx.exists(pending_path)));
+
+    try Fixture.refuse(&live, ctx, .{ .id = "whitespace", .type = "new_session", .parentSession = " \t" }, "ExpectedNonEmptyString");
+    try Fixture.refuse(&live, ctx, .{ .id = "null", .type = "new_session", .parentSession = @as(Json, .null) }, "ExpectedNonEmptyString");
+    try Fixture.refuse(&live, ctx, .{ .id = "boolean", .type = "new_session", .parentSession = false }, "ExpectedNonEmptyString");
+    try Fixture.refuse(&live, ctx, .{ .id = "number", .type = "new_session", .parentSession = 17 }, "ExpectedNonEmptyString");
+    try Fixture.refuse(&live, ctx, .{ .id = "object", .type = "new_session", .parentSession = .{ .path = "fictional" } }, "ExpectedNonEmptyString");
+    try Fixture.refuse(&live, ctx, .{ .id = "guarded-new", .type = "new_session", .parentSession = "", .switchPolicy = "no-save" }, "ExpectedNonEmptyString");
+    try Fixture.refuse(&live, ctx, .{ .id = "null-policy", .type = "new_session", .parentSession = "", .switchPolicy = @as(Json, .null) }, "ExpectedNonEmptyString");
+    try Fixture.refuse(&live, ctx, .{ .id = "guarded-switch", .type = "switch_session", .sessionPath = target, .switchPolicy = "no-save" }, "GuardedSwitchDirtySource");
+    try expect(Case.jsonEqual(pending, try Fixture.state(&live, ctx)));
+    try expect(!(try ctx.exists(pending_path)));
+    try eql(target_bytes, try ctx.read(target));
+
+    const obstacle = "Fictional existing bytes in the pending save slot.\n";
+    try ctx.write(pending_path, obstacle);
+    try Fixture.refuse(&live, ctx, .{ .id = "empty-parent-collision", .type = "new_session", .parentSession = "" }, "SessionChanged");
+    try expect(Case.jsonEqual(pending, try Fixture.state(&live, ctx)));
+    try eql(obstacle, try ctx.read(pending_path));
+    try eql(target_bytes, try ctx.read(target));
+    try ctx.dir.deleteFile(ctx.io, pending_path);
+
+    // The same explicit ordinary action may abandon unsaved metadata only
+    // after the existing candidate transition succeeds.
+    _ = try Fixture.ok(&live, ctx, .{ .id = "empty-parent-dirty-success", .type = "new_session", .parentSession = "" });
+    const fresh = try Fixture.state(&live, ctx);
+    const fresh_path = try Fixture.emptyGenerated(ctx, fresh);
+    try expect(!Case.eql(try text(pending, "sessionId"), try text(fresh, "sessionId")));
+    try expect(!(try ctx.exists(pending_path)));
+    try eql(target_bytes, try ctx.read(target));
+
+    // An ordinary nonempty parent remains metadata and still follows the
+    // previously qualified first-conversation persistence route.
+    _ = try Fixture.ok(&live, ctx, .{ .id = "explicit-parent-again", .type = "new_session", .parentSession = parent });
+    _ = try Fixture.ok(&live, ctx, .{ .id = "explicit-title", .type = "set_session_name", .name = "Persisted fictional title" });
+    const linked = try Fixture.state(&live, ctx);
+    const linked_path = try Fixture.planned(ctx, linked);
+    try eql(parent, try text(linked, "parentSession"));
+    try expect(!(try ctx.exists(fresh_path)));
+    try expect(!(try ctx.exists(linked_path)));
+    try Fixture.refuse(&live, ctx, .{ .id = "explicit-guard", .type = "switch_session", .sessionPath = target, .switchPolicy = "no-save" }, "GuardedSwitchDirtySource");
+    try expect(Case.jsonEqual(linked, try Fixture.state(&live, ctx)));
+    _ = try Fixture.ok(&live, ctx, .{ .id = "first-linked-conversation", .type = "prompt", .message = "explicit parent first conversation" });
+    const committed = try Fixture.state(&live, ctx);
+    try eql(linked_path, try Fixture.planned(ctx, committed));
+    try expect(try num(committed, "messageCount") == 2);
+    const stored = try ctx.read(linked_path);
+    const records = try ctx.jsonLines(stored);
+    try expect(records.len == 3);
+    try eql(parent, try text(records[0], "parentSession"));
+    try eql("Persisted fictional title", try text(records[0], "name"));
+    try eql("explicit parent first conversation", try text(records[1], "content"));
+    try eql("one preserved fixture reply", try text(records[2], "content"));
+    _ = try Fixture.ok(&live, ctx, .{ .id = "explicit-clean-guard", .type = "switch_session", .sessionPath = target, .switchPolicy = "no-save" });
+    try eql(stored, try ctx.read(linked_path));
+    try eql(target_bytes, try ctx.read(target));
+    try expect(!(try ctx.exists(parent)));
+
+    live.closeInput();
+    try expect((try live.row()) == null);
+    const ended = try live.finish();
+    try expect(ended.term == .exited and ended.term.exited == 0);
+    try eql("", ended.stderr);
+    try expect((try ctx.sessionFiles()).len == 2);
 }
 
 fn lifecycleTitles(ctx: *Case) !void {
