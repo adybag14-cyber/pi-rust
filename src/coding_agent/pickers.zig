@@ -1503,10 +1503,9 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
         else
             null;
         var initial = view.selected;
-        var active_layout = layout;
         while (true) {
             copy_requested = false;
-            const chosen = try selectTracked(ctx, reader, "Select branch tip", labels, initial, active_layout, .{
+            const chosen = try selectTracked(ctx, reader, "Select branch tip", labels, initial, layout, .{
                 .tree = tree_keys,
                 .direct_tree_filter_toggles = true,
                 .owned_tree_all_toggle = cancelled == null and ctx.local_fullscreen and ctx.local_transcript_viewport and ctx.sess == &store.session,
@@ -1530,10 +1529,9 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             if (cancelled == null and ctx.local_fullscreen and ctx.local_transcript_viewport) {
                 const target = ownedTreeUserParent(store, ctx.sess, chosen_entry) orelse chosen_entry.id;
                 if (branchSummaryContext(ctx, store, target)) |configured_summary| {
-                    // A modal cancellation restores this exact original row in
-                    // an unfiltered view; no leaf or draft has yet been taken.
+                    // Reopen the configured filter and retain this original
+                    // row when visible. No leaf or draft has yet been taken.
                     initial = chosen;
-                    active_layout = .{ .tree = nodes };
                     switch (try chooseBranchSummary(BranchSummaryUI{ .ctx = ctx, .reader = reader, .a = a })) {
                         .closed => return .handled,
                         .back => continue,
