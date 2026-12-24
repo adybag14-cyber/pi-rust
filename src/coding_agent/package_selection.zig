@@ -670,6 +670,15 @@ fn projectRelativeSourceKey(a: Allocator, cwd: []const u8, relative: []const u8)
     return .{ .path = key, .requires_registration = true };
 }
 
+// Pi's project settings directory is only this exact held lexical identity.
+fn isExactHeldProjectSettingsBase(cwd: []const u8, base: []const u8) bool {
+    const suffix = std.fs.path.sep_str ++ ".pi";
+    return packages.isLiteralLocalRegistryIdentity(cwd) and
+        packages.isLiteralLocalRegistryIdentity(base) and
+        std.mem.startsWith(u8, base, cwd) and
+        std.mem.eql(u8, base[cwd.len..], suffix);
+}
+
 // A held settings base contributes only an exact key for rows already in the
 // trusted project registry. It is never another resource root or opening path.
 fn matchProjectMemberSource(
@@ -685,12 +694,7 @@ fn matchProjectMemberSource(
         // the base identity using bytes, then join the portable tail using
         // the existing CWD key builder. Never resolve a parent path.
         if (std.mem.startsWith(u8, source, "../")) {
-            const suffix = std.fs.path.sep_str ++ ".pi";
-            if (!packages.isLiteralLocalRegistryIdentity(cwd) or
-                !packages.isLiteralLocalRegistryIdentity(base) or
-                !std.mem.startsWith(u8, base, cwd) or
-                !std.mem.eql(u8, base[cwd.len..], suffix))
-                return error.UnsupportedProjectPackageMemberSource;
+            if (!isExactHeldProjectSettingsBase(cwd, base)) return error.UnsupportedProjectPackageMemberSource;
             const key = try projectRelativeSourceKey(a, cwd, source[3..]);
             return .{ .key = key, .registered_path = exactProjectRegistration(registered, key.path) };
         }
@@ -698,6 +702,14 @@ fn matchProjectMemberSource(
         // already held rows by its exact bytes and never opens that spelling.
         if (packages.isLiteralLocalRegistryIdentity(source)) {
             const key: ProjectSourceKey = .{ .path = source, .requires_registration = true };
+            return .{ .key = key, .registered_path = exactProjectRegistration(registered, key.path) };
+        }
+        // Pi can store a bare single component relative to .pi. This is
+        // not a registry display name or the legacy CWD compatibility lane:
+        // only the exact existing settings-base row can satisfy this key.
+        if (heldProjectSingleSource(source)) {
+            if (!isExactHeldProjectSettingsBase(cwd, base)) return error.UnsupportedProjectPackageMemberSource;
+            const key = try projectRelativeSourceKey(a, base, source);
             return .{ .key = key, .registered_path = exactProjectRegistration(registered, key.path) };
         }
         if (heldProjectRelativeSource(source)) |relative| {
@@ -744,9 +756,14 @@ fn heldProjectRelativeSource(source: []const u8) ?[]const u8 {
     return source;
 }
 
+fn heldProjectSingleSource(source: []const u8) bool {
+    return std.mem.indexOfScalar(u8, source, '/') == null and grammar.isPortableRelativePath(source);
+}
+
 fn isPlainProjectSource(entry: std.json.Value) bool {
     return entry == .string and (std.mem.startsWith(u8, entry.string, "../") or
-        heldProjectRelativeSource(entry.string) != null or packages.isLiteralLocalRegistryIdentity(entry.string));
+        heldProjectSingleSource(entry.string) or heldProjectRelativeSource(entry.string) != null or
+        packages.isLiteralLocalRegistryIdentity(entry.string));
 }
 
 fn validateHeldPlainProjectSources(
@@ -1493,6 +1510,113 @@ test "held project single parent migration matches only the exact registered CWD
     try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, typed, cwd, &.{cwd_row}, null, true, null));
     try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPaletteFilters(a, typed, cwd, null, &.{cwd_row}));
     try t.expectError(error.UnsupportedPackageSelectionSource, parse(a, "{\"packages\":[\"../vendor/bundle\"]}", base));
+}
+test "held project bare single component needs the exact settings row without CWD fallback" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = fixture_base;
+    const base = cwd ++ std.fs.path.sep_str ++ ".pi";
+    const source = "one-bundle";
+    const held: packages.Package = .{ .name = "held fixture", .path = base ++ std.fs.path.sep_str ++ source };
+    const legacy: packages.Package = .{ .name = "legacy fixture", .path = cwd ++ std.fs.path.sep_str ++ source };
+    const same_name: packages.Package = .{ .name = source, .path = base ++ std.fs.path.sep_str ++ "different" };
+    const Fixture = struct {
+        fn typed(alloc: Allocator, value: []const u8) ![]const u8 {
+            return std.json.Stringify.valueAlloc(alloc, .{
+                .source = value,
+                .prompts = [_][]const u8{"prompts/pick.md"},
+                .themes = [_][]const u8{"palettes/pick.json"},
+            }, .{});
+        }
+
+        fn plain(alloc: Allocator, value: []const u8) ![]const u8 {
+            return std.json.Stringify.valueAlloc(alloc, value, .{});
+        }
+
+        fn settings(alloc: Allocator, entries: []const []const u8) !std.json.Value {
+            const joined = try std.mem.join(alloc, ",", entries);
+            const raw = try std.fmt.allocPrint(alloc, "{{\"packages\":[{s}]}}", .{joined});
+            return std.json.parseFromSliceLeaky(std.json.Value, alloc, raw, .{});
+        }
+
+        fn check(alloc: Allocator, settings_value: std.json.Value, work: []const u8, scope: []const u8, rows: []const packages.Package, expected: []const u8) !void {
+            const policy = try compileProjectPackagePolicyProjection(alloc, settings_value, work, rows, null, true, scope);
+            try t.expectEqual(@as(usize, 1), policy.installed.len);
+            try t.expectEqualStrings(expected, policy.installed[0].path);
+            try t.expectEqualStrings("prompts/pick.md", policy.installed[0].filters.prompts.?[0]);
+            try t.expect(policy.hasPaletteMembers(expected));
+            const palettes = try compileProjectPaletteFilters(alloc, settings_value, work, scope, rows);
+            try t.expectEqual(@as(usize, 1), palettes.rows.len);
+            try t.expectEqualStrings(expected, palettes.rows[0].path);
+            try t.expectEqualStrings("palettes/pick.json", palettes.forPath(expected).?[0]);
+        }
+
+        fn assertPlain(alloc: Allocator, settings_value: std.json.Value, work: []const u8, scope: []const u8, rows: []const packages.Package) !void {
+            const policy = try compileProjectPackagePolicyProjection(alloc, settings_value, work, rows, null, true, scope);
+            try t.expectEqual(@as(usize, 0), policy.installed.len);
+            try t.expectEqual(@as(usize, 0), policy.personal.len);
+            const palettes = try compileProjectPaletteFilters(alloc, settings_value, work, scope, rows);
+            try t.expectEqual(@as(usize, 0), palettes.rows.len);
+            for (rows) |row| try t.expect(!policy.hasPaletteMembers(row.path));
+        }
+
+        fn refuse(alloc: Allocator, settings_value: std.json.Value, work: []const u8, scope: []const u8, rows: []const packages.Package, failure: anyerror) !void {
+            try t.expectError(failure, compileProjectPackagePolicyProjection(alloc, settings_value, work, rows, null, true, scope));
+            try t.expectError(failure, compileProjectPaletteFilters(alloc, settings_value, work, scope, rows));
+        }
+    };
+
+    const raw_typed = try Fixture.typed(a, source);
+    const raw_plain = try Fixture.plain(a, source);
+    const typed = try Fixture.settings(a, &.{raw_typed});
+    const plain = try Fixture.settings(a, &.{raw_plain});
+    try Fixture.check(a, typed, cwd, base, &.{held}, held.path);
+    try Fixture.assertPlain(a, plain, cwd, base, &.{held});
+    var disabled = held;
+    disabled.skills_enabled = false;
+    disabled.prompts_enabled = false;
+    try Fixture.assertPlain(a, plain, cwd, base, &.{disabled});
+
+    for ([_][]const packages.Package{ &.{legacy}, &.{same_name}, &.{ legacy, same_name } }) |rows| {
+        try Fixture.refuse(a, typed, cwd, base, rows, error.UnregisteredProjectPackageMemberSource);
+        try Fixture.refuse(a, plain, cwd, base, rows, error.UnregisteredProjectPackageMemberSource);
+    }
+    try Fixture.refuse(a, plain, cwd, base, &.{}, error.UnregisteredProjectPackageMemberSource);
+    for ([_][]const packages.Package{ &.{ legacy, held, same_name }, &.{ held, same_name, legacy } }) |rows| {
+        // The bare source is exact to .pi; the incumbent marked relative
+        // source alone still refuses two distinct eligible registry keys.
+        try Fixture.check(a, typed, cwd, base, rows, held.path);
+        try Fixture.assertPlain(a, plain, cwd, base, rows);
+        const marked = try Fixture.settings(a, &.{try Fixture.typed(a, "./" ++ source)});
+        try Fixture.refuse(a, marked, cwd, base, rows, error.AmbiguousProjectPackageMemberSource);
+    }
+    for ([_][]const u8{ cwd, cwd ++ std.fs.path.sep_str ++ ".pI", cwd ++ std.fs.path.sep_str ++ "other" ++ std.fs.path.sep_str ++ ".pi", base ++ std.fs.path.sep_str }) |invalid_base| {
+        try Fixture.refuse(a, typed, cwd, invalid_base, &.{held}, error.UnsupportedProjectPackageMemberSource);
+        try Fixture.refuse(a, plain, cwd, invalid_base, &.{held}, error.UnsupportedProjectPackageMemberSource);
+    }
+    for ([_][]const u8{ ".", "..", ".hidden", "NUL.md", "name.", "name\\other", "name:", "npm:other", "~", "*" }) |invalid| {
+        try Fixture.refuse(a, try Fixture.settings(a, &.{try Fixture.typed(a, invalid)}), cwd, base, &.{held}, error.UnsupportedProjectPackageMemberSource);
+    }
+    const exact = try std.fmt.allocPrint(a, "path:{s}", .{held.path});
+    for ([_][2][]const u8{
+        .{ raw_typed, try Fixture.typed(a, "./" ++ source) },
+        .{ raw_typed, try Fixture.typed(a, held.path) },
+        .{ try Fixture.typed(a, exact), raw_typed },
+        .{ raw_plain, try Fixture.typed(a, exact) },
+        .{ raw_typed, try Fixture.plain(a, held.path) },
+        .{ try Fixture.plain(a, "./" ++ source), raw_plain },
+    }) |pair| {
+        try Fixture.refuse(a, try Fixture.settings(a, &pair), cwd, base, &.{held}, error.DuplicateProjectPackageMemberSource);
+    }
+    const different_case = try Fixture.settings(a, &.{try Fixture.typed(a, "One-bundle")});
+    try Fixture.refuse(a, different_case, cwd, base, &.{held}, error.UnregisteredProjectPackageMemberSource);
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, typed, cwd, &.{held}, null, true, null));
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPaletteFilters(a, typed, cwd, null, &.{held}));
+    try t.expectError(error.UnsupportedPackageSelectionSource, parse(a, "{\"packages\":[\"one-bundle\"]}", base));
+    const delta = try std.json.Stringify.valueAlloc(a, .{ .source = source, .autoload = false, .prompts = [_][]const u8{"-prompts/pick.md"} }, .{});
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, try Fixture.settings(a, &.{delta}), cwd, &.{}, &.{held}, true, base));
 }
 test "held registered project literal exclusions subtract only from positive members" {
     const t = std.testing;
