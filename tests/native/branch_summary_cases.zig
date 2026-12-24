@@ -152,6 +152,7 @@ pub const cases = .{
     .{ "test_owned_tree_standalone_escape_clears_query_then_closes", ownedTreeEscape },
     .{ "test_owned_tree_live_filter_focus_and_fold_reset", ownedTreeLiveFocus },
     .{ "test_owned_tree_initial_focus_nearest_or_last", ownedTreeInitialFocus },
+    .{ "test_owned_tree_effective_backward_query_delete", ownedTreeQueryDeletion },
 };
 
 fn realTerminalDispatch(ctx: *Case) !void {
@@ -791,6 +792,89 @@ fn ownedTreeInitialFocus(ctx: *Case) !void {
         try std.testing.expectEqualStrings(arm.source, try ctx.read(archive));
         try std.testing.expectEqualStrings(arm.profile, try ctx.read("agent/settings.json"));
         try std.testing.expectEqual(before_files, (try ctx.sessionFiles()).len);
+    }
+}
+
+fn ownedTreeQueryDeletion(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    const archive = "owned-tree-query-delete.jsonl";
+    const source =
+        \\{"type":"header","id":"fictional-tree-query-delete","cwd":".","tipId":"m3","next_seq":4}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"needle-x original"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"user","content":"needle-y original"}
+        \\{"type":"message","id":"m3","parentId":"m2","role":"assistant","content":"needle-z active"}
+        \\
+    ;
+    try ctx.write(archive, source);
+    try ctx.answers(&.{});
+    try ctx.env.put("TERM", "xterm-256color");
+    const schema = "\"$schema\":\"https://pi.dev/schemas/keybindings.schema.json\",";
+    const replacement = "tree-delete-replacement.json";
+    const unbound = "tree-delete-unbound.json";
+    const replacement_bytes = "{" ++ schema ++ "\"tui.editor.deleteCharBackward\":[\"f6\",\"ctrl+r\",\"ctrl+b\"]}";
+    const unbound_bytes = "{" ++ schema ++ "\"tui.editor.deleteCharBackward\":[]}";
+    try ctx.write(replacement, replacement_bytes);
+    try ctx.write(unbound, unbound_bytes);
+    const before_files = (try ctx.sessionFiles()).len;
+    const cluster = "e\u{301}";
+    const shift = "\x1b[127;2u";
+    const f6 = "\x1b[17~";
+    const normal = [_]Stage{
+        .{ .keys = "/tree\r" },
+        // The next key after deleting the decomposed cluster is a distinct
+        // letter. The target only matches if the entire cluster was removed.
+        .{ .wait_for = .{ .saw = "[3/3] default Filter:" }, .keys = "needle-" ++ cluster ++ shift ++ "x" },
+        .{ .wait_for = .{ .saw = "[1/1] default Filter: needle-x" }, .keys = "\x7fy" },
+        .{ .wait_for = .{ .saw = "[1/1] default Filter: needle-y" }, .keys = "\x08z" },
+        .{ .wait_for = .{ .saw = "[1/1] default Filter: needle-z" }, .keys = "\x1b[127;2:3u!" },
+        .{ .wait_for = .{ .saw = "[0/0] default Filter: needle-z!" }, .keys = "\x1b[127;2:2u" },
+        .{ .wait_for = .{ .saw = "[1/1] default Filter: needle-z" }, .keys = "\x1b[200~/quit\nignored paste\x1b[201~\x7fx" },
+        .{ .wait_for = .{ .saw = "[1/1] default Filter: needle-x" }, .keys = "\x03" },
+        .{ .wait_for = .prompt, .keys = "/quit\r" },
+    };
+    const rebound = [_]Stage{
+        .{ .keys = "/tree\r" },
+        .{ .wait_for = .{ .saw = "[3/3] default Filter:" }, .keys = "needle-x" },
+        // All displaced defaults, including encoded Shift+Backspace, are
+        // inert. The appended punctuation proves the query stayed intact.
+        .{ .wait_for = .{ .saw = "[1/1] default Filter: needle-x" }, .keys = "\x08\x7f" ++ shift ++ "!" },
+        .{ .wait_for = .{ .saw = "[0/0] default Filter: needle-x!" }, .keys = f6 },
+        .{ .wait_for = .{ .saw = "[1/1] default Filter: needle-x" }, .keys = "\x12y" },
+        .{ .wait_for = .{ .saw = "[1/1] default Filter: needle-y" }, .keys = f6 ++ cluster ++ f6 ++ "z" },
+        // An explicitly rebound Ctrl+B now deletes rather than paging.
+        .{ .wait_for = .{ .saw = "[1/1] default Filter: needle-z" }, .keys = "\x02x" },
+        .{ .wait_for = .{ .saw = "[1/1] default Filter: needle-x" }, .keys = "\x03" },
+        .{ .wait_for = .prompt, .keys = "/quit\r" },
+    };
+    const disabled = [_]Stage{
+        .{ .keys = "/tree\r" },
+        .{ .wait_for = .{ .saw = "[3/3] default Filter:" }, .keys = "needle-x" },
+        .{ .wait_for = .{ .saw = "[1/1] default Filter: needle-x" }, .keys = "\x08\x7f" ++ shift ++ "!" },
+        .{ .wait_for = .{ .saw = "[0/0] default Filter: needle-x!" }, .keys = f6 ++ "\x12?" },
+        .{ .wait_for = .{ .saw = "[0/0] default Filter: needle-x!?" }, .keys = "\x03" },
+        .{ .wait_for = .prompt, .keys = "/quit\r" },
+    };
+    for ([_]struct { flags: []const []const u8, stages: []const Stage }{
+        .{ .flags = &.{}, .stages = &normal },
+        .{ .flags = &.{ "--keybindings", replacement }, .stages = &rebound },
+        .{ .flags = &.{ "--keybindings", unbound }, .stages = &disabled },
+    }) |arm| {
+        const result = try terminal.run(ctx, .{
+            .session = archive,
+            .stages = arm.stages,
+            .flags = arm.flags,
+            .timeout_ms = 15_000,
+            .stage_timeout_ms = 5_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        try Case.absent(result.output, "Branch selected");
+        try Case.absent(result.output, "Turn failed:");
+        try std.testing.expectEqualStrings(source, try ctx.read(archive));
+        try std.testing.expectEqual(before_files, (try ctx.sessionFiles()).len);
+        try std.testing.expectEqualStrings(replacement_bytes, try ctx.read(replacement));
+        try std.testing.expectEqualStrings(unbound_bytes, try ctx.read(unbound));
     }
 }
 

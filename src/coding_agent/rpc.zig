@@ -3962,6 +3962,417 @@ test "typed manual RPC strict factory retains distinct raw receipts through refu
     try t.expectEqual(@as(usize, 1), abort_replies);
 }
 
+test "typed RPC dedicated offline factory uses exact encoded bounds and explicit refusal cancellation retry for Chat and Responses" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const dedicated = @import("../agent/summary_dedicated.zig");
+    const wire = @import("../agent/summary_decode.zig");
+    const receipts = @import("../agent/summary_receipt.zig");
+    const Fixture = struct {
+        const historical = [_][]const u8{ "fictional older \"quoted\" user\\path\nline", "fictional older answer \u{03bb}", "fictional second question", "fictional second answer" };
+        const focus = "fictional focus \"quoted\" \\path\nline";
+        const model_id = "fictional-selected-model";
+        const response_cap: usize = 4096;
+        const Report = struct {
+            receipt: ?receipts.Receipt = null,
+            raw_invoked: bool = false,
+            selected_matches: bool = false,
+            joined: bool = false,
+        };
+        format: wire.Format,
+        mode: enum { refusal, cancel, good } = .refusal,
+        limit: usize = 64 * 1024,
+        raw_calls: std.atomic.Value(usize) = .init(0),
+        raw_exits: std.atomic.Value(usize) = .init(0),
+        ordinary_calls: std.atomic.Value(usize) = .init(0),
+        blocked: Io.Event = .unset,
+        cancel_seen: std.atomic.Value(bool) = .init(false),
+        body_size: usize = 0,
+        unencoded_size: usize = 0,
+        body_digest: [32]u8 = undefined,
+        reports: [4]Report = .{ .{}, .{}, .{}, .{} },
+        report_count: usize = 0,
+        extra_receipt: bool = false,
+
+        fn forbidden(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.ordinary_calls.fetchAdd(1, .release);
+            return error.UnexpectedOrdinaryOrFallbackCall;
+        }
+
+        fn rawBody(self: *const @This()) []const u8 {
+            const chat = self.format == .chat;
+            return switch (self.mode) {
+                .refusal => if (chat)
+                    "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"fictional dedicated withheld summary\",\"refusal\":\"fictional refusal\"}}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":3}}}"
+                else
+                    "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional dedicated withheld summary\"},{\"type\":\"refusal\",\"refusal\":\"fictional refusal\"}]}],\"usage\":{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16,\"input_tokens_details\":{\"cached_tokens\":3}}}",
+                .cancel => if (chat)
+                    "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"fictional dedicated canceled summary\"}}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}"
+                else
+                    "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional dedicated canceled summary\"}]}],\"usage\":{\"input_tokens\":7,\"output_tokens\":2}}",
+                .good => if (chat)
+                    "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"fictional dedicated successful summary\"}}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5,\"total_tokens\":25,\"prompt_tokens_details\":{\"cached_tokens\":2}}}"
+                else
+                    "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional dedicated successful summary\"}]}],\"usage\":{\"input_tokens\":20,\"output_tokens\":5,\"total_tokens\":25,\"input_tokens_details\":{\"cached_tokens\":2}}}",
+            };
+        }
+
+        fn respond(raw: ?*anyopaque, alloc: Allocator, worker_io: Io, req: dedicated.RawRequest) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const call = self.raw_calls.fetchAdd(1, .release);
+            defer _ = self.raw_exits.fetchAdd(1, .release);
+            try t.expectEqual(self.format, req.format);
+            try t.expectEqual(response_cap, req.max_response_bytes);
+            try t.expectEqual(@as(usize, 0), req.options.provider_retry.max_retries);
+            try t.expect(req.options.replay_admission == .deny and req.options.http_idle_timeout_ms == null);
+            try t.expect(!req.control.cancelled() and req.body.len <= self.limit);
+            const parsed = try std.json.parseFromSlice(Value, alloc, req.body, .{});
+            defer parsed.deinit();
+            const body = parsed.value;
+            try t.expectEqualStrings(model_id, try str(body, "model"));
+            try t.expectEqual(@as(i64, 32), (try field(body, if (self.format == .chat) "max_completion_tokens" else "max_output_tokens")).integer);
+            try t.expect(!body.object.contains("tools") and !body.object.contains("authorization") and !body.object.contains("api_key") and !body.object.contains("previous_response_id"));
+            var system_text: []const u8 = undefined;
+            var user_text: []const u8 = undefined;
+            if (self.format == .chat) {
+                try t.expect(!body.object.contains("stream"));
+                const messages = (try field(body, "messages")).array.items;
+                try t.expectEqual(@as(usize, 2), messages.len);
+                try t.expectEqualStrings("system", try str(messages[0], "role"));
+                try t.expectEqualStrings("user", try str(messages[1], "role"));
+                system_text = try str(messages[0], "content");
+                user_text = try str(messages[1], "content");
+            } else {
+                try t.expect(!(try field(body, "stream")).bool and !(try field(body, "store")).bool);
+                system_text = try str(body, "instructions");
+                const input = (try field(body, "input")).array.items;
+                try t.expectEqual(@as(usize, 1), input.len);
+                try t.expectEqualStrings("user", try str(input[0], "role"));
+                user_text = try str(input[0], "content");
+            }
+            try t.expect(std.mem.startsWith(u8, system_text, "Summarize historical conversation data"));
+            const inner = try std.json.parseFromSlice(Value, alloc, user_text, .{});
+            defer inner.deinit();
+            try t.expectEqualStrings("pi-zig-summary-v1", try str(inner.value, "schema"));
+            try t.expectEqualStrings("compaction", try str(inner.value, "purpose"));
+            try t.expectEqualStrings(focus, try str(inner.value, "customInstructions"));
+            const rows = (try field(inner.value, "rows")).array.items;
+            try t.expectEqual(historical.len, rows.len);
+            for (rows, historical, 0..) |row, expected, i| {
+                try t.expectEqual(@as(usize, 2), row.object.count());
+                try t.expectEqualStrings(if (i % 2 == 0) "user" else "assistant", try str(row, "role"));
+                try t.expectEqualStrings(expected, try str(row, "text"));
+            }
+            for ([_][]const u8{ "fictional inactive marker", "fictional hidden marker", "fictional retained marker", "fictional queued marker", "GIF89a", "image_url", "input_image", "fake-ordinary-model" }) |marker|
+                try t.expect(std.mem.indexOf(u8, req.body, marker) == null);
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(req.body, &digest, .{});
+            if (call == 0) {
+                self.body_size = req.body.len;
+                self.unencoded_size = system_text.len + user_text.len;
+                self.body_digest = digest;
+            } else {
+                try t.expectEqual(self.body_size, req.body.len);
+                try t.expectEqual(self.body_size, self.limit);
+                try t.expectEqual(self.body_digest, digest);
+            }
+            if (self.mode == .cancel) {
+                self.blocked.wait(worker_io) catch |err| {
+                    if (err != error.Canceled) return err;
+                    try t.expect(req.control.cancelled());
+                    self.cancel_seen.store(true, .release);
+                    // The dedicated decoder must still observe this raw
+                    // response when the owner cancellation wins delivery.
+                    return alloc.dupe(u8, self.rawBody());
+                };
+                return error.UnexpectedFictionalRawWake;
+            }
+            return alloc.dupe(u8, self.rawBody());
+        }
+
+        fn observed(raw: ?*anyopaque, value: dedicated.Receipt) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.report_count >= self.reports.len) {
+                self.extra_receipt = true;
+                return;
+            }
+            // The selected model ID is borrowed only during this close
+            // callback; retain only numeric evidence and identity verdict.
+            self.reports[self.report_count] = .{
+                .receipt = value.observation,
+                .raw_invoked = value.raw_invoked,
+                .selected_matches = value.format == self.format and eq(value.physical_model_id, model_id),
+                .joined = self.raw_calls.load(.acquire) == self.raw_exits.load(.acquire),
+            };
+            self.report_count += 1;
+        }
+    };
+
+    for ([_][]const u8{ "openai-completions", "openai-responses" }, [_]wire.Format{ .chat, .responses }) |api, format| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+        var store = try session.Store.open(a, io, dir, dir, .{});
+        defer store.deinit();
+        const first = try store.session.appendMessage(null, "user", Fixture.historical[0], null, null);
+        _ = try store.session.appendMessage(first, "assistant", "fictional inactive marker", null, null);
+        const answer = try store.session.append(.{ .id = "", .parent_id = first, .role = "assistant", .content = Fixture.historical[1], .usage = .{ .input = 3, .output = 1 } });
+        const hidden = try store.session.append(.{ .id = "", .parent_id = answer, .role = "custom", .content = "fictional hidden marker", .custom_type = "fictional-hidden", .display = false });
+        const next = try store.session.appendMessage(hidden, "user", Fixture.historical[2], null, null);
+        _ = try store.session.appendMessage(next, "assistant", Fixture.historical[3], null, null);
+        for (0..3) |_| {
+            const question = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional retained marker question", null, null);
+            _ = try store.session.append(.{ .id = "", .parent_id = question, .role = "assistant", .content = "fictional retained marker answer", .usage = .{ .input = 4, .output = 1 } });
+        }
+        try store.save(io);
+        const path = try a.dupe(u8, store.path.?);
+        defer a.free(path);
+        const memory_before = try store.session.toJsonl(a);
+        defer a.free(memory_before);
+        const bytes_before = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+        defer a.free(bytes_before);
+        const totals = store.session.usageTotals();
+        var cfg = loop.AgentConfig{ .system_prompt = "", .tool_filter = .{ .no_tools = true } };
+        var owned_system: ?[]u8 = null;
+        var owned_context: ?[]u8 = null;
+        var display_model: ?[]const u8 = "fake-ordinary-model";
+        var model_owned = false;
+        var live: live_state.LiveState = .{
+            .gpa = a,
+            .io = io,
+            .cwd = dir,
+            .agent_dir = null,
+            .agent_cfg = &cfg,
+            .owned_system = &owned_system,
+            .owned_context = &owned_context,
+            .model_display = &display_model,
+            .model_display_owned = &model_owned,
+        };
+        var fake: Fixture = .{ .format = format };
+        const selection: dedicated.SelectedModel = .{
+            .provider = "openai",
+            .api = api,
+            .physical_model_id = Fixture.model_id,
+            .canonical_collected = true,
+            .input_limits = .{ .maxRequestBytes = 64 * 1024 },
+            .model_output_limit = 32,
+            .context_window = 4096,
+        };
+        var limits: dedicated.Limits = .{ .request_bytes = 64 * 1024, .output_tokens = 64, .response_bytes = Fixture.response_cap, .timeout_ms = 5000 };
+        var broad = try dedicated.Snapshot.init(a, selection, limits);
+        defer broad.deinit(a);
+        var factory: dedicated.Factory = .{
+            .selected = &broad,
+            .raw = .{ .context = &fake, .response = Fixture.respond },
+            .receipt_sink = .{ .context = &fake, .observe = Fixture.observed },
+        };
+        var output: Io.Writer.Allocating = .init(a);
+        defer output.deinit();
+        const forbidden: ai.ModelClient = .{ .ptr = &fake, .completeFn = Fixture.forbidden };
+        var server: Server = .{
+            .live = &live,
+            .store = &store,
+            .client = forbidden,
+            .provider = "fictional-disabled",
+            .manual_summary_host = .{ .client = forbidden },
+            .manual_summary_factory = factory.factory(),
+            .test_request_output = &output.writer,
+            .concurrent = true,
+            .queue = .{ .gpa = a, .io = io },
+        };
+        defer server.deinit();
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        var picture: ai.images.Builder = .{};
+        try picture.add(sa, "GIF89a0000");
+        try server.queue.push(.steer, "fictional queued marker steering", false);
+        try server.queue.pushInput(.followUp, "fictional queued marker attachment", picture.items.items, false);
+        const inventory = server.queue.inspect(null).?;
+        const pending = try server.queue.snapshot(sa, false);
+        const pending_bytes = server.queue.bytes;
+        try t.expect(try server.line("{\"id\":\"dedicated-preview\",\"type\":\"get_compaction_preview\"}"));
+        try t.expect(try server.line("{\"id\":\"dedicated-provider-preview\",\"type\":\"get_compaction_preview\",\"summaryStrategy\":\"provider\"}"));
+        try t.expectEqual(@as(usize, 0), fake.report_count);
+        try t.expectEqual(@as(usize, 0), fake.raw_calls.load(.acquire));
+        const ids = [_][]const u8{ "dedicated-refusal", "dedicated-bound", "dedicated-cancel", "dedicated-success" };
+        const first_command = try std.json.Stringify.valueAlloc(sa, .{ .id = ids[0], .type = "compact", .summaryStrategy = "provider", .customInstructions = Fixture.focus }, .{});
+        try t.expect(try server.line(first_command));
+        try server.join();
+        try t.expectEqual(@as(usize, 1), fake.report_count);
+        try t.expect(fake.body_size > fake.unencoded_size + 1);
+        limits.request_bytes = fake.body_size - 1;
+        var below = try dedicated.Snapshot.init(a, selection, limits);
+        defer below.deinit(a);
+        limits.request_bytes = fake.body_size;
+        var exact = try dedicated.Snapshot.init(a, selection, limits);
+        defer exact.deinit(a);
+        for (ids, 0..) |id, i| {
+            if (i != 0) {
+                // Each request clones the explicitly selected immutable
+                // snapshot; the one-byte-below cap must exclude the actual
+                // encoded body, not merely unencoded message text.
+                factory.selected = if (i == 1) &below else &exact;
+                fake.limit = if (i == 1) fake.body_size - 1 else fake.body_size;
+                fake.mode = switch (i) {
+                    1 => .refusal,
+                    2 => .cancel,
+                    3 => .good,
+                    else => unreachable,
+                };
+                const command = try std.json.Stringify.valueAlloc(sa, .{ .id = id, .type = "compact", .summaryStrategy = "provider", .customInstructions = Fixture.focus }, .{});
+                try t.expect(try server.line(command));
+                if (i == 2) {
+                    for (0..1000) |_| {
+                        if (@atomicLoad(Io.Event, &fake.blocked, .acquire) == .waiting) break;
+                        if (!server.queue.busy()) return error.DedicatedRawDidNotBlock;
+                        try io.sleep(.fromMilliseconds(2), .awake);
+                    }
+                    try t.expectEqual(.waiting, @atomicLoad(Io.Event, &fake.blocked, .acquire));
+                    try t.expect(!server.current.?.manual.?.control.cancelled());
+                    try t.expectEqual(@as(usize, 2), fake.report_count);
+                    try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+                    try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+                    try t.expect(try server.line("{\"id\":\"dedicated-abort\",\"type\":\"abort\"}"));
+                }
+                try server.join();
+            }
+            try server.join();
+            try t.expectEqual(i + 1, fake.report_count);
+            try t.expect(!fake.extra_receipt and server.worker == null and server.current == null and !server.queue.aborted());
+            const report = fake.reports[i];
+            try t.expect(report.selected_matches and report.joined);
+            try t.expectEqual(i != 1, report.raw_invoked);
+            try t.expectEqual(@as(usize, if (i < 2) 1 else i), fake.raw_calls.load(.acquire));
+            try t.expectEqual(fake.raw_calls.load(.acquire), fake.raw_exits.load(.acquire));
+            try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+            try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+            try t.expectEqual(pending_bytes, server.queue.bytes);
+            try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+            if (i != ids.len - 1) {
+                const memory_after = try store.session.toJsonl(a);
+                defer a.free(memory_after);
+                try t.expectEqualStrings(memory_before, memory_after);
+                const bytes_after = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+                defer a.free(bytes_after);
+                try t.expectEqualStrings(bytes_before, bytes_after);
+            }
+        }
+        try t.expect(fake.cancel_seen.load(.acquire));
+        const refused = fake.reports[0].receipt.?;
+        try t.expectEqual(receipts.ClientState.invoked_response_unknown, refused.client);
+        try t.expect(refused.numeric == .reported);
+        try t.expectEqual(@as(u64, 12), refused.numeric.reported.input_total);
+        try t.expectEqual(@as(u64, 4), refused.numeric.reported.output_total);
+        try t.expectEqual(@as(?u64, 16), refused.numeric.reported.total_tokens);
+        try t.expectEqual(@as(?u64, 3), refused.numeric.reported.cached_tokens);
+        const bound = fake.reports[1].receipt.?;
+        try t.expectEqual(receipts.ClientState.invoked_response_unknown, bound.client);
+        try t.expect(bound.numeric == .unvalidated);
+        const canceled = fake.reports[2].receipt.?;
+        try t.expectEqual(receipts.ClientState.response_observed, canceled.client);
+        try t.expect(canceled.numeric == .reported);
+        try t.expectEqual(@as(u64, 7), canceled.numeric.reported.input_total);
+        try t.expectEqual(@as(u64, 2), canceled.numeric.reported.output_total);
+        try t.expect(canceled.numeric.reported.normalized == null);
+        const successful = fake.reports[3].receipt.?;
+        try t.expectEqual(receipts.ClientState.response_observed, successful.client);
+        try t.expect(successful.numeric == .reported);
+        try t.expectEqual(@as(u64, 20), successful.numeric.reported.input_total);
+        try t.expectEqual(@as(u64, 5), successful.numeric.reported.output_total);
+        try t.expectEqual(@as(?u64, 25), successful.numeric.reported.total_tokens);
+        try t.expectEqual(@as(?u64, 2), successful.numeric.reported.cached_tokens);
+        try t.expect(successful.numeric.reported.normalized.?.cost == null);
+        var persisted = try session.Session.load(a, io, path);
+        defer persisted.deinit();
+        try t.expectEqualStrings(store.session.lastEntryId().?, persisted.lastEntryId().?);
+        try t.expect(std.meta.eql(totals, persisted.usageTotals()));
+        const branch = try persisted.branchEntries(a);
+        defer a.free(branch);
+        try t.expectEqual(.summary, branch[0].kind);
+        try t.expect(std.mem.endsWith(u8, branch[0].content, "fictional dedicated successful summary"));
+        const persisted_bytes = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+        defer a.free(persisted_bytes);
+        for ([_][]const u8{ "fictional dedicated withheld summary", "fictional dedicated canceled summary", "\"prompt_tokens\"", "\"input_tokens\"" }) |marker|
+            try t.expect(std.mem.indexOf(u8, persisted_bytes, marker) == null);
+        // Even after an embedding has installed the dedicated factory, an
+        // omitted summaryStrategy remains extractive and does not acquire it.
+        const added = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional local question", null, null);
+        _ = try store.session.appendMessage(added, "assistant", "fictional local answer", null, null);
+        try store.save(io);
+        try t.expect(try server.line("{\"id\":\"dedicated-default-local\",\"type\":\"compact\"}"));
+        try t.expectEqual(@as(usize, 4), fake.report_count);
+        try t.expectEqual(@as(usize, 3), fake.raw_calls.load(.acquire));
+        try t.expectEqual(@as(usize, 0), fake.ordinary_calls.load(.acquire));
+        try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+        try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+        try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+        const steering = (try server.queue.pop(false)).?;
+        defer steering.deinit();
+        const follow = (try server.queue.pop(true)).?;
+        defer follow.deinit();
+        try t.expectEqual(@as(usize, 1), steering.items.len);
+        try t.expectEqual(@as(usize, 1), follow.items.len);
+        try t.expectEqual(@as(usize, 0), steering.items[0].images.len);
+        try t.expectEqualStrings("fictional queued marker steering", steering.items[0].text);
+        try t.expectEqualStrings("fictional queued marker attachment", follow.items[0].text);
+        try t.expectEqual(@as(usize, 1), follow.items[0].images.len);
+        try t.expectEqual(picture.items.items[0].format, follow.items[0].images[0].format);
+        try t.expectEqualStrings(picture.items.items[0].data, follow.items[0].images[0].data);
+        for ([_][]const u8{ "fictional dedicated withheld summary", "fictional dedicated canceled summary", "\"prompt_tokens\"", "\"input_tokens\"" }) |marker|
+            try t.expect(std.mem.indexOf(u8, output.written(), marker) == null);
+        var lines = std.mem.splitScalar(u8, output.written(), '\n');
+        var completed: usize = 0;
+        var starts: usize = 0;
+        var ends: usize = 0;
+        var abort_replies: usize = 0;
+        var previews: usize = 0;
+        while (lines.next()) |line_text| {
+            if (line_text.len == 0) continue;
+            const row = try std.json.parseFromSliceLeaky(Value, sa, line_text, .{});
+            const kind = try str(row, "type");
+            if (eq(kind, "compaction_start")) {
+                try t.expectEqual(starts, completed);
+                starts += 1;
+            } else if (eq(kind, "compaction_end")) {
+                ends += 1;
+                try t.expectEqual(starts, ends);
+                try t.expectEqual(ends == 3, (try field(row, "aborted")).bool);
+                try t.expect(!(try field(row, "willRetry")).bool);
+            } else {
+                try t.expectEqualStrings("response", kind);
+                const id = try str(row, "id");
+                if (eq(id, "dedicated-refusal") or eq(id, "dedicated-bound") or eq(id, "dedicated-cancel")) {
+                    const index: usize = if (eq(id, "dedicated-refusal")) 0 else if (eq(id, "dedicated-bound")) 1 else 2;
+                    try t.expectEqual(index, completed);
+                    completed += 1;
+                    try t.expect(!(try field(row, "success")).bool);
+                    try t.expectEqualStrings(([_][]const u8{ "SummaryProviderRefused", "PromptTooLarge", "Aborted" })[index], try str(row, "error"));
+                } else if (eq(id, "dedicated-success") or eq(id, "dedicated-default-local")) {
+                    try t.expectEqual(@as(usize, if (eq(id, "dedicated-success")) 3 else 4), completed);
+                    completed += 1;
+                    try t.expect((try field(row, "success")).bool);
+                    try t.expectEqualStrings(if (eq(id, "dedicated-success")) "injected-summary" else "local-extractive", try str(try field(row, "data"), "strategy"));
+                } else if (eq(id, "dedicated-abort")) {
+                    abort_replies += 1;
+                    try t.expect((try field(try field(row, "data"), "abortRequested")).bool);
+                } else if (eq(id, "dedicated-preview") or eq(id, "dedicated-provider-preview")) {
+                    previews += 1;
+                    try t.expectEqual(eq(id, "dedicated-preview"), (try field(row, "success")).bool);
+                } else return error.UnexpectedDedicatedFrame;
+            }
+        }
+        try t.expectEqual(@as(usize, 5), starts);
+        try t.expectEqual(@as(usize, 5), ends);
+        try t.expectEqual(@as(usize, 5), completed);
+        try t.expectEqual(@as(usize, 2), previews);
+        try t.expectEqual(@as(usize, 1), abort_replies);
+    }
+}
+
 test "typed RPC line executes an injected fictional summary with exact success and cancellation frames" {
     const t = std.testing;
     const a = t.allocator;
