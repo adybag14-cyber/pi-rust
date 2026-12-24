@@ -462,6 +462,18 @@ const Collector = struct {
         }
     };
 
+    // Only scan's already enumerated skill candidates get the same negative
+    // basename and immediate-marker-parent keys as automatic discovery.
+    fn allowsEnumeratedSkill(self: *const Collector, logical: []const u8, leaf: []const u8) bool {
+        if (self.rules.len == 0) return true;
+        const marker_suffix = "/SKILL.md";
+        const parent = if (std.mem.endsWith(u8, logical, marker_suffix))
+            logical[0 .. logical.len - marker_suffix.len]
+        else
+            null;
+        return allowedByRuleCandidates(self.rules, logical, null, leaf, parent);
+    }
+
     fn scan(self: *Collector, directory: Io.Dir, base: []const u8, logical_base: []const u8) !void {
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
@@ -481,7 +493,7 @@ const Collector = struct {
         for (candidates.items) |child| {
             if (child.directory) {
                 const logical = if (self.rules.len == 0) "" else try std.fmt.allocPrint(a, "{s}/{s}/SKILL.md", .{ logical_base, child.name });
-                if (!allowedByRules(self.rules, logical)) continue;
+                if (!self.allowsEnumeratedSkill(logical, "SKILL.md")) continue;
                 const next = try directory.openDir(self.io, child.name, .{ .follow_symlinks = false });
                 defer next.close(self.io);
                 const full = try std.fs.path.join(a, &.{ base, child.name });
@@ -490,6 +502,7 @@ const Collector = struct {
                 try self.append(next, full, "SKILL.md", logical, true);
             } else {
                 const logical = if (self.rules.len == 0) "" else try std.fmt.allocPrint(a, "{s}/{s}", .{ logical_base, child.name });
+                if (self.kind == .skill and !self.allowsEnumeratedSkill(logical, child.name)) continue;
                 try self.append(directory, base, child.name, logical, false);
             }
         }
@@ -812,6 +825,35 @@ test "conventional skill negative basenames preserve path and exact overrides" {
         const rules = plan.scope.rules[0..plan.scope.rule_count];
         try t.expect(allowedByRules(rules, "skills/flat-denied.md"));
         try t.expect(allowedByRules(rules, "skills/different/SKILL.md"));
+    }
+}
+
+test "declared directory skill candidates reuse bounded negative basename and marker parent matching" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const policies = [_][]const u8{
+        "{\"skills\":[\"training\",\"!review\",\"!flat-denied.md\",\"!SKILL.md\",\"+training/review-extra/SKILL.md\",\"!training/prefixed\"]}",
+        "{\"skills\":[\"training\",\"!training/prefixed\",\"+training/review-extra/SKILL.md\",\"!SKILL.md\",\"!flat-denied.md\",\"!review\"]}",
+        "{\"skills\":[\"training\",\"!review\",\"!flat-denied.md\",\"!training/prefixed\"]}",
+    };
+    for (policies, 0..) |raw, index| {
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        const plan = (try compileScopeFiles(.skill, parsed)) orelse return error.TestUnexpectedResult;
+        const collector: Collector = .{ .gpa = a, .io = t.io, .kind = .skill, .limit = max_configured, .rules = plan.rules[0..plan.rule_count] };
+        try t.expect(!collector.allowsEnumeratedSkill("training/review/SKILL.md", "SKILL.md"));
+        try t.expect(collector.allowsEnumeratedSkill("training/review-extra/SKILL.md", "SKILL.md"));
+        try t.expect(!collector.allowsEnumeratedSkill("training/prefixed/SKILL.md", "SKILL.md"));
+        try t.expectEqual(index == 2, collector.allowsEnumeratedSkill("training/ordinary-marker/SKILL.md", "SKILL.md"));
+        try t.expectEqual(index == 2, collector.allowsEnumeratedSkill("training/SKILL.md", "SKILL.md"));
+        try t.expect(!collector.allowsEnumeratedSkill("training/flat-denied.md", "flat-denied.md"));
+        try t.expect(collector.allowsEnumeratedSkill("training/review.md", "review.md"));
+        try t.expect(collector.allowsEnumeratedSkill("training/review/ordinary.md", "ordinary.md"));
+        // The existing directly declared file lane and other kinds continue
+        // to use their literal relative-key matcher, not these extra keys.
+        try t.expect(allowedByRules(collector.rules, "explicit/review/SKILL.md"));
+        try t.expect(allowedByRules(collector.rules, "training/flat-denied.md"));
     }
 }
 
