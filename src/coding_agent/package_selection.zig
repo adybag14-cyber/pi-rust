@@ -1490,8 +1490,8 @@ test "held project raw absolute and portable nested aliases narrow only exact re
     for ([_][]const u8{ "vendor/../bound", "vendor//bound", "vendor/*", "https://example.invalid/vendor/bound", base ++ std.fs.path.sep_str ++ ".." ++ suffix }) |spelling| {
         try Fixture.refuse(a, try Fixture.settings(a, &.{try Fixture.typed(a, spelling)}), cwd, base, &.{held}, error.UnsupportedProjectPackageMemberSource);
     }
-    // No previously unheld route, personal delta, or exact stored spelling
-    // gets widened by the aliases in this held project settings path.
+    // Previously unheld routes and exact stored spellings remain unchanged.
+    // The separately admitted held raw personal delta is subtract-only.
     for ([_][]const u8{ typed_abs, raw_nested }) |raw| {
         const value = try Fixture.settings(a, &.{raw});
         try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, value, cwd, &.{held}, null, true, null));
@@ -1499,7 +1499,35 @@ test "held project raw absolute and portable nested aliases narrow only exact re
     }
     const personal_delta = try std.json.Stringify.valueAlloc(a, .{ .source = held.path, .autoload = false, .prompts = [_][]const u8{"-prompts/keep.md"} }, .{});
     const delta_value = try Fixture.settings(a, &.{personal_delta});
-    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{held}, true, base));
+    const retained_delta = try compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{held}, true, base);
+    try t.expectEqual(@as(usize, 0), retained_delta.installed.len);
+    try t.expectEqual(@as(usize, 1), retained_delta.personal.len);
+    try t.expectEqualStrings(held.path, retained_delta.personal[0].path);
+    const denials = retained_delta.personalDenials(held.path);
+    try t.expectEqual(@as(usize, 0), denials.skills.len);
+    try t.expectEqual(@as(usize, 1), denials.prompts.len);
+    try t.expectEqualStrings("prompts/keep.md", denials.prompts[0]);
+    try t.expect(!retained_delta.hasPaletteMembers(held.path));
+
+    // Exercise the palette projection with a theme-bearing raw delta; an
+    // absent themes field would not exercise its source admission boundary.
+    const palette_members = [_][]const u8{ "themes/drop.json", "themes/keep.json" };
+    const personal_plan: RegisteredPlan = .{
+        .user = &.{held},
+        .personal_filters = &.{.{ .path = held.path, .members = &palette_members, .exact_registry_path = true }},
+    };
+    const palette_delta = try std.json.Stringify.valueAlloc(a, .{ .source = held.path, .autoload = false, .themes = [_][]const u8{"-themes/drop.json"} }, .{});
+    const palette_value = try Fixture.settings(a, &.{palette_delta});
+    const projected = try projectPaletteFilterProjection(a, palette_value, cwd, base, &.{}, personal_plan);
+    try t.expectEqual(@as(usize, 0), projected.rows.len);
+    try t.expectEqual(@as(usize, 1), projected.personal_rows.len);
+    try t.expectEqualStrings(held.path, projected.personal_rows[0].path);
+    try t.expectEqual(@as(usize, 1), projected.forPersonalPath(personal_plan, held.path).?.len);
+    try t.expectEqualStrings("themes/keep.json", projected.forPersonalPath(personal_plan, held.path).?[0]);
+    for ([_]?[]const u8{ null, cwd, base ++ "-other" }) |wrong_base| {
+        try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{held}, true, wrong_base));
+        try t.expectError(error.UnsupportedProjectPackageMemberSource, projectPaletteFilterProjection(a, palette_value, cwd, wrong_base, &.{}, personal_plan));
+    }
     if (comptime builtin.os.tag == .windows) {
         // Native nested child now has its own exact held row lane.
         const native_child = try Fixture.typed(a, "vendor\\bound");
