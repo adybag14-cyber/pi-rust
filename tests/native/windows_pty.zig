@@ -359,7 +359,7 @@ fn closeAndDrainWithEof(ctx: *Case, console: H, output_pipe: *?H, output: *std.A
 
 const Result = struct { output: []const u8, term: std.process.Child.Term };
 pub const IdleComposerProof = enum { transport_pilot, repaint };
-const ComposerObservation = enum { mode, wide, narrow, short, empty };
+const ComposerObservation = enum { mode, wide, narrow, short, empty, transcript_empty };
 const ComposerModeFailure = enum(u8) {
     process_list = 1,
     ownership,
@@ -404,6 +404,7 @@ fn composerShape(which: ComposerObservation) ComposerShape {
         .narrow => .{ .columns = 25, .rows = 30, .prior = ": abcdefghijklmnopqrst", .active_prefix = "| uvwx", .caret_unit = 0xe9 },
         .short => .{ .columns = 25, .rows = 7, .active_prefix = "| <efghijklmnopqrstuvwx", .caret_unit = '>' },
         .empty => .{ .columns = 25, .rows = 7, .active_prefix = "> ", .caret_unit = ' ' },
+        .transcript_empty => .{ .columns = 85, .rows = 12, .active_prefix = "> ", .caret_unit = ' ' },
     };
 }
 
@@ -733,6 +734,8 @@ pub fn run(ctx: *Case, options: Options) !Result {
 
 fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
     if (options.mapped_thinking_fixture != null and proof != null) return error.InvalidMappedThinkingFixture;
+    const transcript_motion = proof == null and driving.isTranscriptMotionFixture(options);
+    if (transcript_motion) try driving.checkTranscriptMotionReadinessControls(ctx.io, options);
     var drive = try driving.Drive.init(ctx.io, options);
     var input = try Pipe.create();
     defer input.close();
@@ -777,6 +780,19 @@ fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
             return err;
         };
         if (pending_keys) |keys| {
+            if (transcript_motion and drive.index == 11) {
+                if (!driving.transcriptMotionDetailReady(drive, capture.items))
+                    return error.FixtureMissingFreshTranscriptDetail;
+                // The detail is printed after the picker releases raw input.
+                // The same exclusive observer must see the new empty raw
+                // composer, not merely old prompt text in the output pipe.
+                const observer_deadline = if (drive.deadline.raw.nanoseconds < deadline.raw.nanoseconds) drive.deadline else deadline;
+                if (proc.expired(ctx.io, observer_deadline)) return error.PtyStepTimeout;
+                std.debug.print("ConPTY transcript fresh detail: cursor={d} captured={d}\n", .{ drive.cursor, capture.items.len });
+                _ = try waitComposerObserver(ctx, console, output.read.?, &capture, observer_deadline, .transcript_empty, child.pid);
+                if (proc.expired(ctx.io, drive.deadline) or proc.expired(ctx.io, deadline)) return error.PtyStepTimeout;
+                std.debug.print("ConPTY transcript returned composer: cursor={d} captured={d}\n", .{ drive.cursor, capture.items.len });
+            }
             if (proof) |type_of_proof| switch (drive.index) {
                 1 => {
                     if (idle_axes_observed or !std.mem.eql(u8, keys, idle_unicode_keys))
@@ -815,6 +831,8 @@ fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
                 if (drive.requiresWindowsResizeConfirmation()) probe = try beginViewportProbe(ctx, console, next);
             }
             if (try viewportAcknowledged(&probe)) {
+                if (transcript_motion and drive.index == 11 and
+                    (proc.expired(ctx.io, drive.deadline) or proc.expired(ctx.io, deadline))) return error.PtyStepTimeout;
                 const count = if (proof != null and drive.index == 1) split: {
                     // Two real host writes, not a claim about whether the
                     // console host returns two UTF-16 reads to the app.
