@@ -4956,3 +4956,231 @@ test "bare held package component refuses CWD fallback and preserves exact start
     try t.expectEqual(@as(usize, 2), control.commands.len);
     try t.expectEqualStrings(recovered, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
 }
+
+test "native Windows single parent package migration preserves held CWD startup and rollback" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const packages = @import("packages.zig");
+    const windows = @import("builtin").os.tag == .windows;
+    const package = "project-local-pkg";
+    const cwd_root = "work/" ++ package;
+    const held_root = "work/.pi/" ++ package;
+    const first = "prompts/native-parent-first.md";
+    const second = "prompts/native-parent-second.md";
+    const registry_path = "work/.pi/packages.json";
+    const settings_path = "work/.pi/settings.json";
+    const native_source = "..\\" ++ package;
+    const portable_source = "../" ++ package;
+    const active_source = if (windows) native_source else portable_source;
+    const Fixture = struct {
+        fn write(dir: Io.Dir, path: []const u8, bytes: []const u8) !void {
+            try dir.createDirPath(t.io, std.fs.path.dirname(path) orelse return error.TestUnexpectedResult);
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = bytes });
+        }
+
+        fn typed(alloc: std.mem.Allocator, selected: []const u8, member: []const u8) ![]const u8 {
+            return std.json.Stringify.valueAlloc(alloc, .{
+                .source = selected,
+                .skills = [_][]const u8{},
+                .prompts = [_][]const u8{member},
+            }, .{});
+        }
+
+        fn plainSource(alloc: std.mem.Allocator, selected: []const u8) ![]const u8 {
+            return std.json.Stringify.valueAlloc(alloc, selected, .{});
+        }
+
+        fn policy(alloc: std.mem.Allocator, dir: Io.Dir, entries: []const []const u8) ![]const u8 {
+            const contents = try std.mem.join(alloc, ",", entries);
+            const raw = try std.fmt.allocPrint(alloc, "{{\"packages\":[{s}]}}", .{contents});
+            try write(dir, settings_path, raw);
+            return raw;
+        }
+
+        fn check(alloc: std.mem.Allocator, snap: *const resources.Snapshot, name: []const u8, body: []const u8, parent: []const u8) !void {
+            try t.expectEqual(@as(usize, 1), snap.commands.len);
+            try t.expectEqualStrings(name, snap.commands[0].name);
+            try t.expectEqualStrings("native-parent-fixture", snap.commands[0].sourceInfo.source);
+            try t.expectEqualStrings("project", snap.commands[0].sourceInfo.scope);
+            try t.expectEqualStrings(parent, std.fs.path.dirname(snap.commands[0].sourceInfo.path) orelse return error.TestUnexpectedResult);
+            const slash = try std.fmt.allocPrint(alloc, "/{s}", .{name});
+            const selected = (try snap.expand(alloc, slash, "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expectEqualStrings(body, selected);
+        }
+    };
+    const Probe = struct {
+        threadlocal var block_packages = false;
+        threadlocal var denied: usize = 0;
+
+        fn reset(block_all: bool) void {
+            block_packages = block_all;
+            denied = 0;
+        }
+
+        fn refuses(path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            const reject = block_packages and (std.mem.eql(u8, leaf, package) or std.mem.eql(u8, leaf, "package.json") or
+                std.mem.eql(u8, leaf, "native-parent-first.md") or std.mem.eql(u8, leaf, "native-parent-second.md"));
+            if (reject) denied += 1;
+            return reject;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (refuses(path)) return error.AccessDenied;
+            return t.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (refuses(path)) return error.AccessDenied;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (refuses(path)) return error.AccessDenied;
+            var file = try t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+            const target = @import("builtin");
+            if (comptime target.os.tag == .windows and std.mem.eql(u8, target.zig_version_string, "0.16.0")) {
+                const native = Io.Threaded.global_single_threaded.io().vtable;
+                const leaf = std.fs.path.basename(path);
+                if ((std.mem.eql(u8, leaf, "package.json") or std.mem.eql(u8, leaf, "native-parent-first.md") or
+                    std.mem.eql(u8, leaf, "native-parent-second.md")) and
+                    opts.mode == .read_only and !opts.allow_directory and !opts.follow_symlinks and
+                    t.io.vtable.dirOpenFile == native.dirOpenFile and t.io.vtable.fileReadPositional == native.fileReadPositional)
+                    file.flags.nonblocking = true;
+            }
+            return file;
+        }
+    };
+
+    try Fixture.write(tmp.dir, cwd_root ++ "/package.json", "{\"name\":\"native-parent-fixture\",\"pi\":{\"prompts\":[\"" ++ first ++ "\",\"" ++ second ++ "\"]}}");
+    try Fixture.write(tmp.dir, cwd_root ++ "/" ++ first, "Native parent fictional first.");
+    try Fixture.write(tmp.dir, cwd_root ++ "/" ++ second, "Native parent fictional second.");
+    try Fixture.write(tmp.dir, held_root ++ "/package.json", "Nonmatching held root must not be probed.");
+    try tmp.dir.createDirPath(plain, "profile");
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const cwd_path = try tmp.dir.realPathFileAlloc(plain, cwd_root, a);
+    const held_path = try tmp.dir.realPathFileAlloc(plain, held_root, a);
+    const prompt_parent = try tmp.dir.realPathFileAlloc(plain, cwd_root ++ "/prompts", a);
+    const cwd_row: packages.Package = .{ .name = "native-parent-fixture", .path = cwd_path };
+    const held_row: packages.Package = .{ .name = "wrong-parent-fixture", .path = held_path };
+    const registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{cwd_row}, .{ .emit_null_optional_fields = false });
+    const wrong_registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{held_row}, .{ .emit_null_optional_fields = false });
+    try Fixture.write(tmp.dir, registry_path, registry);
+
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenDir = Probe.openDir;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    const opts: resources.Options = .{
+        .trusted = true,
+        .project_package_member_filters = true,
+        .no_context_files = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "fictional native parent migration",
+    };
+    Probe.reset(false);
+    defer Probe.reset(false);
+    if (comptime !windows) {
+        // Actual non-Windows startup, not a skipped positive test.
+        Probe.reset(true);
+        _ = try Fixture.policy(a, tmp.dir, &.{try Fixture.typed(a, native_source, first)});
+        try t.expectError(error.UnsupportedProjectPackageMemberSource, resources.Snapshot.load(gpa, io, cwd, profile, opts));
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+        _ = try Fixture.policy(a, tmp.dir, &.{try Fixture.plainSource(a, native_source)});
+        try t.expectError(error.UnsupportedProjectPackageMemberSource, resources.Snapshot.load(gpa, io, cwd, profile, opts));
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+        Probe.reset(false);
+    }
+    const plain_entry = try Fixture.plainSource(a, active_source);
+    const plain_bytes = try Fixture.policy(a, tmp.dir, &.{plain_entry});
+    {
+        var plain_snap = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+        defer plain_snap.deinit();
+        try t.expectEqual(@as(usize, 2), plain_snap.commands.len);
+        for (plain_snap.commands) |command| try t.expectEqualStrings(cwd_row.name, command.sourceInfo.source);
+        try t.expectEqualStrings(plain_bytes, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+    }
+    const typed_entry = try Fixture.typed(a, active_source, first);
+    const typed_bytes = try Fixture.policy(a, tmp.dir, &.{typed_entry});
+    var snap = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+    defer snap.deinit();
+    try Fixture.check(a, &snap, "native-parent-first", "Native parent fictional first.", prompt_parent);
+    try t.expectEqualStrings(typed_bytes, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+
+    var owned_system: ?[]u8 = try snap.systemPrompt(gpa, null);
+    defer if (owned_system) |bytes| gpa.free(bytes);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snap.context_prompt);
+    defer if (owned_context) |bytes| gpa.free(bytes);
+    var cfg = agent_loop.AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    var live = LiveState{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snap,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+    _ = try Fixture.policy(a, tmp.dir, &.{plain_entry});
+    gpa.free(try applyReload(&live));
+    try t.expectEqual(@as(usize, 2), snap.commands.len);
+    const selected = try Fixture.policy(a, tmp.dir, &.{try Fixture.typed(a, active_source, second)});
+    gpa.free(try applyReload(&live));
+    try Fixture.check(a, &snap, "native-parent-second", "Native parent fictional second.", prompt_parent);
+    try t.expectEqualStrings(selected, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+    const last = .{ .commands = snap.commands.ptr, .system = cfg.system_prompt.ptr, .context = cfg.context_prompt.ptr };
+    Probe.reset(true);
+    try Fixture.write(tmp.dir, registry_path, wrong_registry);
+    try t.expectError(error.UnregisteredProjectPackageMemberSource, applyReload(&live));
+    try t.expectEqual(@as(usize, 0), Probe.denied);
+    try t.expect(snap.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context);
+    try Fixture.write(tmp.dir, registry_path, registry);
+    const unknown = if (windows) "..\\unknown-local-pkg" else "../unknown-local-pkg";
+    const negatives = [_]struct { entries: []const []const u8, failure: anyerror }{
+        .{ .entries = &.{try Fixture.typed(a, unknown, first)}, .failure = error.UnregisteredProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.plainSource(a, unknown)}, .failure = error.UnregisteredProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.typed(a, "..\\vendor/pkg", first)}, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.typed(a, "..\\vendor\\pkg", first)}, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.typed(a, "..\\..\\project-local-pkg", first)}, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.typed(a, "../vendor\\pkg", first)}, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .entries = &.{ typed_entry, try Fixture.plainSource(a, cwd_path) }, .failure = error.DuplicateProjectPackageMemberSource },
+        .{ .entries = &.{ try Fixture.typed(a, native_source, first), try Fixture.typed(a, portable_source, first) }, .failure = if (windows) error.DuplicateProjectPackageMemberSource else error.UnsupportedProjectPackageMemberSource },
+    };
+    for (negatives) |negative| {
+        const bytes = try Fixture.policy(a, tmp.dir, negative.entries);
+        try t.expectError(negative.failure, applyReload(&live));
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+        try t.expect(snap.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context);
+        try Fixture.check(a, &snap, "native-parent-second", "Native parent fictional second.", prompt_parent);
+        try t.expectEqualStrings(bytes, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+    }
+    try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, registry_path, a, .limited(4096)));
+    Probe.reset(false);
+    try Fixture.write(tmp.dir, cwd_root ++ "/" ++ first, "Recovered native parent.");
+    const recovered = try Fixture.policy(a, tmp.dir, &.{typed_entry});
+    gpa.free(try applyReload(&live));
+    try Fixture.check(a, &snap, "native-parent-first", "Recovered native parent.", prompt_parent);
+    try t.expectEqualStrings(recovered, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+    try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, registry_path, a, .limited(4096)));
+    var untrusted_opts = opts;
+    untrusted_opts.trusted = false;
+    Probe.reset(true);
+    var untrusted = try resources.Snapshot.load(gpa, io, cwd, profile, untrusted_opts);
+    defer untrusted.deinit();
+    try t.expectEqual(@as(usize, 0), untrusted.commands.len);
+    try t.expectEqual(@as(usize, 0), Probe.denied);
+}
