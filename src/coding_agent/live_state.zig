@@ -4370,7 +4370,7 @@ test "held registered package identity aliases keep startup and reload within th
 
     var owned_system: ?[]u8 = try snap.systemPrompt(gpa, null);
     defer if (owned_system) |bytes| gpa.free(bytes);
-    var owned_context: ?[]const u8 = try gpa.dupe(u8, snap.context_prompt);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snap.context_prompt);
     defer if (owned_context) |bytes| gpa.free(bytes);
     var cfg = agent_loop.AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
     var display: ?[]const u8 = null;
