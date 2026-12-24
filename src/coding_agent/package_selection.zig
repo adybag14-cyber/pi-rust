@@ -303,7 +303,7 @@ fn profilePolicyForCaptured(a: Allocator, settings: std.json.Value, base: anytyp
     if (markdown_capture and allExactMarkdownSources(declared)) {
         // The profile has already been admitted and read. Exact registry
         // keys do not consume the relative base, even when outside it.
-        return parseWithMembers(a, declared, null) catch |invalid| {
+        return parseWithMembers(a, declared, null, false) catch |invalid| {
             // Keep the former resolution and its error priority for an
             // invalid list. A successful exact parse is the only bypass.
             const profile = try base.resolve(&buffer);
@@ -311,12 +311,16 @@ fn profilePolicyForCaptured(a: Allocator, settings: std.json.Value, base: anytyp
             return invalid;
         };
     }
-    return parseList(a, declared, try base.resolve(&buffer));
+    return parseListWithHeldSibling(a, declared, try base.resolve(&buffer), true);
 }
 
 fn parseList(a: Allocator, declared: []const std.json.Value, canonical_profile_path: []const u8) !Policy {
+    return parseListWithHeldSibling(a, declared, canonical_profile_path, false);
+}
+
+fn parseListWithHeldSibling(a: Allocator, declared: []const std.json.Value, canonical_profile_path: []const u8, held_sibling: bool) !Policy {
     if (declared.len != 0 and !std.fs.path.isAbsolute(canonical_profile_path)) return error.InvalidPackageSelectionBase;
-    for (declared) |source| if (source == .object) return parseWithMembers(a, declared, canonical_profile_path);
+    for (declared) |source| if (source == .object) return parseWithMembers(a, declared, canonical_profile_path, held_sibling);
     // Validate the complete profile list before it can represent a policy.
     for (declared) |source| {
         if (source != .string or !std.mem.startsWith(u8, source.string, "./") or
@@ -1278,7 +1282,34 @@ fn projectPaletteFilterProjection(a: Allocator, settings: std.json.Value, cwd: [
     return .{ .rows = try rows.toOwnedSlice(a), .personal_rows = try personal_rows.toOwnedSlice(a) };
 }
 
-fn parseWithMembers(a: Allocator, declared: []const std.json.Value, profile: ?[]const u8) !Policy {
+// Build only a comparison key for an already captured owner's registered
+// sibling. The held profile's canonical spelling is the sole basis for
+// one lexical parent; no path is resolved, enumerated, or opened here.
+fn heldPersonalSiblingKey(a: Allocator, profile: []const u8, source: []const u8) ![]const u8 {
+    if (!packages.isLiteralLocalRegistryIdentity(profile) or
+        (builtin.os.tag == .windows and std.mem.indexOfScalar(u8, profile, '/') != null))
+        return error.UnsupportedPackageSelectionSource;
+    const parent = std.fs.path.dirname(profile) orelse return error.UnsupportedPackageSelectionSource;
+    if (!packages.isLiteralLocalRegistryIdentity(parent)) return error.UnsupportedPackageSelectionSource;
+    var portable: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const relative = if (isWindowsProjectParentSource(source)) tail: {
+        const raw = source[3..];
+        if (raw.len > portable.len or std.mem.indexOfScalar(u8, raw, '/') != null) return error.UnsupportedPackageSelectionSource;
+        for (raw, portable[0..raw.len]) |byte, *out| out.* = if (byte == '\\') '/' else byte;
+        break :tail portable[0..raw.len];
+    } else if (std.mem.startsWith(u8, source, "../")) source[3..] else return error.UnsupportedPackageSelectionSource;
+    if (!grammar.isPortableRelativePath(relative)) return error.UnsupportedPackageSelectionSource;
+    const first = relative[0 .. std.mem.indexOfScalar(u8, relative, '/') orelse relative.len];
+    // A generated sibling key may not reenter the same profile directory.
+    if (std.mem.eql(u8, first, std.fs.path.basename(profile))) return error.UnsupportedPackageSelectionSource;
+    const key = projectRelativeSourceKey(a, parent, relative) catch |err| switch (err) {
+        error.UnsupportedProjectPackageMemberSource => return error.UnsupportedPackageSelectionSource,
+        else => return err,
+    };
+    return key.path;
+}
+
+fn parseWithMembers(a: Allocator, declared: []const std.json.Value, profile: ?[]const u8, held_sibling: bool) !Policy {
     var picks: std.ArrayList(FilteredSource) = .empty;
     errdefer {
         for (picks.items) |item| {
@@ -1297,13 +1328,19 @@ fn parseWithMembers(a: Allocator, declared: []const std.json.Value, profile: ?[]
             @as(usize, @intFromBool(raw_prompts != null)) + @as(usize, @intFromBool(raw_skills != null));
         if (obj and entry.object.count() != fields) return error.UnsupportedPackageSelectionField;
         if (source != .string) return error.UnsupportedPackageSelectionSource;
-        const exact = obj and fields > 1 and std.mem.startsWith(u8, source.string, exact_profile_prefix);
+        const explicit_exact = obj and fields > 1 and std.mem.startsWith(u8, source.string, exact_profile_prefix);
+        // A newly accepted sibling spelling must declare all three typed
+        // categories, including explicit empty lists when not wanted.
+        const sibling = held_sibling and obj and fields == 4 and
+            (std.mem.startsWith(u8, source.string, "../") or isWindowsProjectParentSource(source.string));
+        const exact = explicit_exact or sibling;
         const path = blk: {
-            if (exact) {
+            if (explicit_exact) {
                 const identity = source.string[exact_profile_prefix.len..];
                 if (!packages.isLiteralLocalRegistryIdentity(identity)) return error.UnsupportedPackageSelectionSource;
                 break :blk try a.dupe(u8, identity);
             }
+            if (sibling) break :blk try heldPersonalSiblingKey(a, profile orelse return error.InvalidPackageSelectionBase, source.string);
             if (!std.mem.startsWith(u8, source.string, "./") or !grammar.isPortableRelativePath(source.string[2..]))
                 return error.UnsupportedPackageSelectionSource;
             const relative_base = profile orelse return error.InvalidPackageSelectionBase;
