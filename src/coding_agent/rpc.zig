@@ -1375,14 +1375,14 @@ pub const Server = struct {
 
     /// Capture locally on the serialized input owner at affirmation.
     /// Never read a session while even an unjoined worker still owns it.
-    pub fn captureManualSummaryBinding(self: *const Server, a: Allocator, id: ?ManualSummaryRequestId, literal_focus: ?[]const u8, purpose: agent.compaction.summary_provider.Purpose) !ManualSummaryBinding {
+    pub fn captureManualSummaryBinding(self: *Server, a: Allocator, id: ?ManualSummaryRequestId, literal_focus: ?[]const u8, purpose: agent.compaction.summary_provider.Purpose) !ManualSummaryBinding {
         if (self.worker != null or self.current != null or self.queue.busy()) return error.AgentBusy;
         return ManualSummaryBinding.capture(a, self.store, self.entry_page_generation, id, literal_focus, purpose);
     }
 
     /// Transfer an already-affirmed one-shot into its exact input-owner
     /// scope. A failure to capture also abandons the shared approval.
-    pub fn bindConfirmed(self: *const Server, approval: summary_attempt.OneShot, id: ?ManualSummaryRequestId, literal_focus: ?[]const u8, purpose: agent.compaction.summary_provider.Purpose) !ScopedSubmission {
+    pub fn bindConfirmed(self: *Server, approval: summary_attempt.OneShot, id: ?ManualSummaryRequestId, literal_focus: ?[]const u8, purpose: agent.compaction.summary_provider.Purpose) !ScopedSubmission {
         errdefer approval.abandon();
         return .{ .approval = approval, .binding = try self.captureManualSummaryBinding(self.live.gpa, id, literal_focus, purpose) };
     }
@@ -5344,13 +5344,13 @@ test "typed RPC persistent selected summary binding reopens current physical mod
         pending: agent.inbox.Snapshot,
         bytes: usize,
 
-        fn seed(queue: *agent.inbox.Inbox, arena: Allocator, image: []const ai.images.Image) !Drafts {
+        fn seed(queue: *agent.inbox.Inbox, arena: Allocator, image: []const ai.images.Image) !@This() {
             try queue.push(.steer, "fictional binding steering", false);
             try queue.pushInput(.followUp, "fictional binding attachment", image, false);
             return .{ .inventory = queue.inspect(null).?, .pending = try queue.snapshot(arena, false), .bytes = queue.bytes };
         }
 
-        fn unchanged(self: Drafts, queue: *agent.inbox.Inbox, arena: Allocator) !void {
+        fn unchanged(self: @This(), queue: *agent.inbox.Inbox, arena: Allocator) !void {
             try t.expectEqualDeep(self.inventory, queue.inspect(null).?);
             try t.expectEqualDeep(self.pending, try queue.snapshot(arena, false));
             try t.expectEqual(self.bytes, queue.bytes);
@@ -5792,13 +5792,13 @@ test "typed RPC one-shot affirmative summary confirmation rejects stale consumed
         pending: agent.inbox.Snapshot,
         bytes: usize,
 
-        fn seed(queue: *agent.inbox.Inbox, arena: Allocator, pictures: []const ai.images.Image) !Drafts {
+        fn seed(queue: *agent.inbox.Inbox, arena: Allocator, pictures: []const ai.images.Image) !@This() {
             try queue.push(.steer, "fictional confirmed steering", false);
             try queue.pushInput(.followUp, "fictional confirmed attachment", pictures, false);
             return .{ .inventory = queue.inspect(null).?, .pending = try queue.snapshot(arena, false), .bytes = queue.bytes };
         }
 
-        fn unchanged(self: Drafts, queue: *agent.inbox.Inbox, arena: Allocator) !void {
+        fn unchanged(self: @This(), queue: *agent.inbox.Inbox, arena: Allocator) !void {
             try t.expectEqualDeep(self.inventory, queue.inspect(null).?);
             try t.expectEqualDeep(self.pending, try queue.snapshot(arena, false));
             try t.expectEqual(self.bytes, queue.bytes);
