@@ -7,11 +7,13 @@ const Case = @import("case.zig");
 const terminal = if (builtin.os.tag == .windows) @import("windows_pty.zig") else @import("posix_pty.zig");
 const Stage = @import("terminal_drive.zig").Stage;
 const tree_factory = @import("tree_summary_factory.zig");
+const tree_consent = @import("tree_summary_confirmation.zig");
 const Io = std.Io;
 const marker_name = "branch-summary-host-marker.txt";
 const marker_content = "private synthetic branch summary terminal fixture\n";
 const marker_arg = "--fixture-tree-summary-host";
 const target_text = "target-user-fixture-prompt";
+const consent_literal_draft = "/quit literal " ++ target_text;
 const callback_text = "offline fixture generated result";
 const custom_text = "focus on synthetic facts";
 const modal = "Summarize branch? (configured callback)";
@@ -149,11 +151,13 @@ pub const cases = .{
     .{ "test_offline_injected_tree_summary_rejected_truncated_next_key", rejectedTruncatedNextKey },
     .{ "test_offline_injected_tree_summary_restore_failure_fatal", restoreFailureFatal },
     .{ "test_offline_injected_tree_summary_factory_fresh_retries", factoryTerminal },
+    .{ "test_offline_injected_tree_summary_one_shot_confirmation", confirmationTerminal },
     .{ "test_owned_tree_standalone_escape_clears_query_then_closes", ownedTreeEscape },
     .{ "test_owned_tree_live_filter_focus_and_fold_reset", ownedTreeLiveFocus },
     .{ "test_owned_tree_initial_focus_nearest_or_last", ownedTreeInitialFocus },
     .{ "test_owned_tree_effective_backward_query_delete", ownedTreeQueryDeletion },
     .{ "test_owned_tree_label_confirm_cancel_aliases", ownedTreeLabelAliases },
+    .{ "test_owned_tree_label_standalone_escape_retains_original", ownedTreeLabelEscape },
     .{ "test_posix_owned_tree_copy_retains_query_filter_folds", ownedTreeCopyFocus },
 };
 
@@ -601,6 +605,89 @@ fn factoryTerminal(ctx: *Case) !void {
     }
 }
 
+fn confirmationTerminal(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    try ctx.write(marker_name, marker_content);
+    const binary = ctx.binary;
+    ctx.binary = ctx.runner;
+    defer ctx.binary = binary;
+    try ctx.env.put("TERM", "xterm-256color");
+    const select_target = [_]Stage{
+        .{ .wait_for = .{ .saw = "Select branch tip" }, .keys = target_text },
+        .{ .wait_for = .{ .saw = "[1/1] all Filter: " ++ target_text }, .keys = "\r" },
+    };
+    const custom = [_]Stage{
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\x1b[B\r" },
+        .{ .wait_for = .{ .saw = custom_title }, .keys = tree_consent.focus ++ "\r" },
+    };
+    const success = select_target ++ custom;
+    const rejected = select_target ++ [_]Stage{
+        // The next owner-side editor input is deliberately typed ahead in
+        // the same write as confirmation. No failed attempt may eat it.
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\r" ++ next_key_text ++ "\r" },
+    };
+    const cancelled = select_target ++ [_]Stage{
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\r" },
+        .{ .wait_for = .{ .saw = tree_consent.waiting }, .keys = "\x03" },
+        .{ .wait_for = .{ .saw = "[6/6] all Filter:" }, .keys = "\r" },
+    };
+    const fresh = cancelled ++ custom;
+    const consumed = cancelled ++ [_]Stage{
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\r" ++ next_key_text ++ "\r" },
+    };
+    const modal_cancel = select_target ++ [_]Stage{
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x03" },
+        .{ .wait_for = .{ .saw = "[6/6] all Filter:" }, .keys = "\x03" },
+    };
+    const tree_cancel = [_]Stage{.{ .wait_for = .{ .saw = "Select branch tip" }, .keys = "\x03" }};
+    const custom_cancel = select_target ++ [_]Stage{
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\x1b[B\r" },
+        .{ .wait_for = .{ .saw = custom_title }, .keys = "discarded confirmation instructions\x03" },
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x03" },
+        .{ .wait_for = .{ .saw = "[6/6] all Filter:" }, .keys = "\x03" },
+    };
+    const plain = select_target ++ [_]Stage{.{ .wait_for = .{ .saw = modal }, .keys = "\r" }};
+    const abandoned = select_target ++ [_]Stage{
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\r" },
+        .{ .wait_for = .{ .saw = "[6/6] all Filter:" }, .keys = "\x03" },
+    };
+    for (std.meta.tags(tree_consent.Arm)) |arm| {
+        const stages: []const Stage = switch (arm) {
+            .consent_success => &success,
+            .consent_stale_selection, .consent_revoked, .consent_wrong_purpose, .consent_prepare_allocation_failure, .consent_open_allocation_failure => &rejected,
+            .consent_consumed => &consumed,
+            .consent_cancel_retry => &fresh,
+            .consent_abandoned_before_open => &abandoned,
+            .consent_tree_cancel => &tree_cancel,
+            .consent_modal_cancel => &modal_cancel,
+            .consent_custom_cancel => &custom_cancel,
+            .consent_plain => &plain,
+            .consent_skip => &select_target,
+        };
+        const result = try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{ marker_arg, @tagName(arm) },
+            .stages = stages,
+            .timeout_ms = 16_000,
+            .stage_timeout_ms = 5_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        try Case.contains(result.output, try std.fmt.allocPrint(ctx.a, "tree-summary-host verified {s}", .{@tagName(arm)}));
+        try Case.absent(result.output, tree_consent.withheld);
+        if (arm.waits() or arm == .consent_abandoned_before_open) try Case.contains(result.output, "Branch summarization cancelled.");
+        if (arm.rejected()) try Case.contains(result.output, decoder_not_saved) else try Case.absent(result.output, decoder_not_saved);
+        if (arm.succeeds()) {
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, result.output, "Branch summary saved."));
+        } else {
+            try Case.absent(result.output, "Branch summary saved.");
+            if (!arm.plain()) try Case.absent(result.output, "Branch selected");
+        }
+        if (arm == .consent_skip or arm == .consent_tree_cancel) try Case.absent(result.output, modal);
+    }
+}
+
 fn ownedTreeEscape(ctx: *Case) !void {
     if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
         return error.SkipZigTest;
@@ -987,6 +1074,54 @@ fn ownedTreeLabelAliases(ctx: *Case) !void {
     }
 }
 
+fn ownedTreeLabelEscape(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    const drive = @import("terminal_drive.zig");
+    const archive = drive.owned_tree_label_escape_archive;
+    const source = "{\"type\":\"header\",\"id\":\"fictional-tree-label-escape\",\"cwd\":\".\",\"tipId\":\"m3\",\"next_seq\":4}\n" ++
+        "{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"role\":\"user\",\"content\":\"fictional root\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"m1\",\"role\":\"assistant\",\"content\":\"" ++ drive.owned_tree_label_escape_query ++ "\",\"piZigLabel\":\"stable-label\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m3\",\"parentId\":\"m2\",\"role\":\"assistant\",\"content\":\"fictional active ending\"}\n";
+    const profile = "{\"treeFilterMode\":\"all\"}";
+    try ctx.write(archive, source);
+    try ctx.write("agent/settings.json", profile);
+    try ctx.write("agent/keybindings.json", drive.owned_tree_label_escape_bindings);
+    try ctx.answers(&.{});
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "0");
+    const before_names = try ctx.sessionFiles();
+    try std.testing.expect(ctx.env.get("PI_TUI_ESC_TIMEOUT") == null);
+    for ([_]?[]const u8{ null, "35" }) |timeout| {
+        if (timeout) |ms| try ctx.env.put("PI_TUI_ESC_TIMEOUT", ms);
+        const result = try terminal.run(ctx, .{
+            .session = archive,
+            .flags = &.{ "--no-tools", "--no-mcp" },
+            .owned_tree_label_escape = true,
+            .stages = drive.ownedTreeLabelEscapeStages(),
+            .timeout_ms = 20_000,
+            .stage_timeout_ms = 5_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        try Case.contains(result.output, "LABEL-ESC-ONEx!");
+        try Case.contains(result.output, "LABEL-ESC-ONExy!");
+        try Case.contains(result.output, "LBL-ESC-POST");
+        try Case.contains(result.output, "tip=m3");
+        try Case.absent(result.output, "Label saved.");
+        try Case.absent(result.output, "Label cleared.");
+        try Case.absent(result.output, "Label not changed:");
+        try Case.absent(result.output, "Branch selected");
+        try Case.absent(result.output, "Summarize branch?");
+        try Case.absent(result.output, "Turn failed:");
+        try std.testing.expectEqualStrings(source, try ctx.read(archive));
+        try std.testing.expectEqualStrings(profile, try ctx.read("agent/settings.json"));
+        try std.testing.expectEqualStrings(drive.owned_tree_label_escape_bindings, try ctx.read("agent/keybindings.json"));
+        try Case.expectStringList(before_names, try ctx.sessionFiles());
+    }
+}
+
 fn capturedTreeCopy(a: std.mem.Allocator, text: []const u8) ![]const u8 {
     const encoder = std.base64.standard.Encoder;
     const encoded = try a.alloc(u8, encoder.calcSize(text.len));
@@ -1209,6 +1344,45 @@ const OfflineDecodedFixture = struct {
     }
 };
 
+const ConsentArchiveProbe = struct {
+    allocator: std.mem.Allocator,
+    io: Io,
+    store: *pi.agent.session.Store,
+    path: []const u8,
+    original: []const u8,
+    original_memory: []const u8,
+    tip: []const u8,
+    count: usize,
+
+    fn check(raw: *anyopaque) !void {
+        const self: *ConsentArchiveProbe = @ptrCast(@alignCast(raw));
+        const t = std.testing;
+        try t.expect(!self.store.session.dirty);
+        try t.expectEqualStrings(self.path, self.store.path.?);
+        try t.expectEqualStrings(self.tip, self.store.session.lastEntryId().?);
+        try t.expectEqual(self.count, self.store.session.entries.items.len);
+        try t.expectEqualStrings(self.original, try Io.Dir.cwd().readFileAlloc(self.io, self.path, self.allocator, .limited(64 * 1024)));
+        const in_memory = try self.store.session.toJsonl(self.allocator);
+        try t.expectEqualStrings(self.original_memory, in_memory);
+    }
+};
+
+fn expectConsentRows(before: []const u8, after: []const u8, count: usize, appended: bool) !void {
+    const t = std.testing;
+    var original = std.mem.splitScalar(u8, before, '\n');
+    var saved = std.mem.splitScalar(u8, after, '\n');
+    // The active tip/next sequence header changes after a successful summary;
+    // every previously written entry line must remain byte-identical.
+    _ = original.next() orelse return error.ExpectedFixtureArchive;
+    _ = saved.next() orelse return error.ExpectedFixtureArchive;
+    for (0..count) |_| try t.expectEqualStrings(original.next() orelse return error.ExpectedOriginalRow, saved.next() orelse return error.ExpectedOriginalRow);
+    try t.expectEqualStrings("", original.next() orelse "");
+    try t.expect(original.next() == null);
+    if (appended) try t.expect((saved.next() orelse return error.ExpectedSummaryRow).len != 0);
+    try t.expectEqualStrings("", saved.next() orelse "");
+    try t.expect(saved.next() == null);
+}
+
 /// A narrowly recognized private runner child entry, never part of Pi's CLI.
 /// It accepts no archive file or provider from its caller. All state is
 /// created in a new exclusive fixture directory below the case-owned cwd.
@@ -1220,6 +1394,7 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     const a = init.arena.allocator();
     const gpa = init.gpa;
     const factory_arm = std.meta.stringToEnum(tree_factory.Arm, raw[9]);
+    const consent_arm = std.meta.stringToEnum(tree_consent.Arm, raw[9]);
     const restore_arm = std.meta.stringToEnum(RestoreArm, raw[9]);
     const decoder_arm = std.meta.stringToEnum(DecoderArm, raw[9]);
     const hidden_arm = std.meta.stringToEnum(HiddenArm, raw[9]);
@@ -1230,7 +1405,7 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     else
         null;
     const arm: Arm = std.meta.stringToEnum(Arm, raw[9]) orelse
-        if (factory_arm) |factory_case| (if (factory_case == .factory_skip_prompt) .skip_prompt else .plain) else if (restore_arm != null) .default_after_back else if (decoder_arm != null) .plain else if (hidden_arm) |hidden_case| (if (hidden_case.aborts()) .abort else .plain) else if (configured) |filter|
+        if (factory_arm) |factory_case| (if (factory_case == .factory_skip_prompt) .skip_prompt else .plain) else if (consent_arm) |consent_case| (if (consent_case == .consent_skip) .skip_prompt else .plain) else if (restore_arm != null) .default_after_back else if (decoder_arm != null) .plain else if (hidden_arm) |hidden_case| (if (hidden_case.aborts()) .abort else .plain) else if (configured) |filter|
             (if (filter.abort) .abort else .default_after_back)
         else
             return error.InvalidTreeSummaryFixture;
@@ -1269,7 +1444,8 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     if (store.exists or store.session.entries.items.len != 0) return error.UnexpectedFixtureArchive;
     const root = try store.session.appendMessage(null, "user", "shared-fixture-root", null, null);
     const selected_parent = try store.session.appendMessage(root, "assistant", "inactive-parent-fixture", null, null);
-    const selected = try store.session.appendMessage(selected_parent, "user", target_text, null, null);
+    const selected_text: []const u8 = if (consent_arm != null) consent_literal_draft else target_text;
+    const selected = try store.session.appendMessage(selected_parent, "user", selected_text, null, null);
     const outgoing = try store.session.appendMessage(root, "user", "outgoing-visible-question", null, null);
     // Distinguish Default (six rows) from No Tools (five). The original
     // fixture remains six unfiltered rows, without this extra tool result.
@@ -1299,6 +1475,7 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     const path = try a.dupe(u8, store.path orelse return error.ExpectedFixtureArchive);
     const before = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
     const count = store.session.entries.items.len;
+    const original_usage = store.session.usageTotals();
 
     var settings: pi.coding_agent.settings.Settings = .{};
     defer settings.deinit(gpa);
@@ -1327,6 +1504,23 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
         .model_display_owned = &model_owned,
     };
     var factory: tree_factory.Fixture = .{ .arm = factory_arm orelse .factory_plain };
+    var consent_probe: ConsentArchiveProbe = .{
+        .allocator = a,
+        .io = io,
+        .store = &store,
+        .path = path,
+        .original = before,
+        .original_memory = if (consent_arm != null) try store.session.toJsonl(a) else "",
+        .tip = tip_copy,
+        .count = count,
+    };
+    var confirmation: tree_consent.Fixture = .{
+        .arm = consent_arm orelse .consent_modal_cancel,
+        .live = &live,
+        .retry = .{ .context = &consent_probe, .check = ConsentArchiveProbe.check },
+    };
+    defer if (consent_arm != null) confirmation.deinit(gpa);
+    if (consent_arm != null) try confirmation.initialize();
     var binding_map: pi.tui.keys.Bindings = if (factory_arm == .factory_mapped_cancel_retry)
         try pi.tui.keys.Bindings.parse(a, "{\"app.interrupt\":\"f7\"}")
     else
@@ -1351,7 +1545,7 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
         .local_fullscreen = true,
         .local_transcript_viewport = true,
         .bindings = if (factory_arm != null) &binding_map else null,
-        .branch_summary_factory = if (factory_arm != null) factory.factory() else null,
+        .branch_summary_factory = if (consent_arm != null) confirmation.factory() else if (factory_arm != null) factory.factory() else null,
         // Keep the legacy callback installed as a negative fallback witness.
         .branch_summary_provider = if (decoder_arm != null) adapter.provider() else .{
             .context = &fixture,
@@ -1402,6 +1596,20 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
                 }
             }
         }
+        if (consent_arm) |consent_case| if (consent_case.rejected()) {
+            const t = std.testing;
+            try t.expect(selection == .handled);
+            try ConsentArchiveProbe.check(&consent_probe);
+            editor_restarts += 1;
+            var history: pi.tui.editor.History = .{};
+            defer history.clear(gpa);
+            const next = try pi.tui.input.readInteractive(reader, gpa, io, true, &history, &.{}, .{});
+            defer gpa.free(next.text);
+            try t.expectEqualStrings(next_key_text, next.text);
+            try t.expect(!next.literal and next.intent == .submit and !next.unconfirmed_plain_submission);
+            try t.expectEqual(@as(usize, 1), history.len);
+            try t.expectEqualStrings(next_key_text, history.entries[0]);
+        };
         if (decoder_arm != null or restore_arm != null) {
             editor_restarts += 1;
             // A rejected generation must not supply a switched/literal
@@ -1423,7 +1631,40 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     // A fatal arm has no successful picker result. The ordinary branches
     // below only inspect the result after resolving their error union.
     const result: pi.coding_agent.pickers.Result = if (restore_arm == null) try outcome else .skip;
-    if (factory_arm) |factory_case| {
+    if (consent_arm) |consent_case| {
+        try confirmation.verify(gpa);
+        try t.expectEqual(@as(usize, 0), fixture.calls);
+        try t.expectEqual(@as(usize, 0), decoded_fixture.calls);
+        try t.expectEqual(@as(usize, @intFromBool(consent_case.rejected())), editor_restarts);
+        try t.expect(std.meta.eql(original_usage, store.session.usageTotals()));
+        if (consent_case.succeeds()) {
+            try t.expect(result == .switched);
+            const draft = result.switched orelse return error.ExpectedFixtureDraft;
+            defer gpa.free(draft);
+            try t.expectEqualStrings(consent_literal_draft, draft);
+            try t.expectEqual(count + 1, store.session.entries.items.len);
+            const summary = store.session.entry(store.session.lastEntryId().?).?;
+            try t.expectEqual(.summary, summary.kind);
+            try t.expectEqualStrings(parent_copy, summary.parent_id.?);
+            try t.expectEqualStrings("[Branch summary]\n" ++ tree_consent.accepted, summary.content);
+            try t.expect(summary.usage == null);
+            const archive = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+            try t.expect(std.mem.indexOf(u8, archive, tree_consent.withheld) == null);
+            try expectConsentRows(before, archive, count, true);
+        } else if (consent_case.plain()) {
+            try t.expect(result == .switched);
+            const draft = result.switched orelse return error.ExpectedFixtureDraft;
+            defer gpa.free(draft);
+            try t.expectEqualStrings(consent_literal_draft, draft);
+            try t.expectEqualStrings(parent_copy, store.session.lastEntryId().?);
+            try t.expectEqual(count, store.session.entries.items.len);
+            const archive = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+            try expectConsentRows(before, archive, count, false);
+        } else {
+            try t.expect(result == .handled);
+            try ConsentArchiveProbe.check(&consent_probe);
+        }
+    } else if (factory_arm) |factory_case| {
         try factory.verify();
         try t.expectEqual(@as(usize, 0), fixture.calls);
         try t.expectEqual(@as(usize, 0), decoded_fixture.calls);
@@ -1526,12 +1767,16 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     }
     try t.expect(!store.session.dirty);
     try t.expectEqualStrings(path, store.path.?);
-    try t.expectEqualStrings(target_text, store.session.entry(selected_copy).?.content);
+    try t.expectEqualStrings(selected_text, store.session.entry(selected_copy).?.content);
     try t.expectEqualStrings("outgoing-visible-answer", store.session.entry(tip_copy).?.content);
     var reopened = try pi.agent.session.Session.load(gpa, io, path);
     defer reopened.deinit();
     try t.expectEqualStrings(store.session.lastEntryId().?, reopened.lastEntryId().?);
     try t.expectEqual(store.session.entries.items.len, reopened.entries.items.len);
+    if (consent_arm) |consent_case| {
+        try t.expect(std.meta.eql(original_usage, reopened.usageTotals()));
+        if (consent_case.succeeds()) try t.expect(reopened.entry(reopened.lastEntryId().?).?.usage == null);
+    }
     for (store.session.entries.items, reopened.entries.items) |memory, saved| {
         try t.expectEqualStrings(memory.id, saved.id);
         try t.expectEqual(memory.kind, saved.kind);

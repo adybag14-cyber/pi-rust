@@ -31,6 +31,7 @@ pub const Options = struct {
     mapped_thinking_fixture: ?MappedThinkingFixture = null,
     windows_fork_escape: bool = false,
     owned_tree_escape: bool = false,
+    owned_tree_label_escape: bool = false,
     session: []const u8 = "windows.jsonl",
     no_session: bool = false,
     flags: []const []const u8 = &.{},
@@ -103,6 +104,56 @@ pub fn isOwnedTreeEscapeFixture(options: Options) bool {
         options.keys.len == 0 and !options.resume_mode and !options.force_stream and !options.no_session and
         options.fixture_url == null and options.mapped_thinking_fixture == null and !options.windows_fork_escape and
         std.mem.eql(u8, options.session, owned_tree_escape_archive) and
+        options.flags.len == 2 and std.mem.eql(u8, options.flags[0], "--no-tools") and std.mem.eql(u8, options.flags[1], "--no-mcp") and
+        options.timeout_ms == 20_000 and options.stage_timeout_ms == 5_000 and options.report_timeout_state;
+}
+
+pub const owned_tree_label_escape_archive = "owned-tree-label-escape.jsonl";
+pub const owned_tree_label_escape_query = "TREE-LABEL-ESC-421";
+pub const owned_tree_label_escape_focus = "[1/1] all Filter: " ++ owned_tree_label_escape_query;
+pub const owned_tree_label_escape_bindings = "{\"app.tree.editLabel\":\"f5\",\"tui.select.confirm\":\"f6\",\"tui.select.cancel\":\"f7\"}";
+pub const owned_tree_label_split_stage = 4;
+pub const owned_tree_label_return_stage = 15;
+pub const owned_tree_label_split_keys = "\x1b[Dy\x05";
+const label_edit = "\x1b[15~";
+const label_save = "\x1b[17~";
+const label_cancel = "\x1b[18~";
+const owned_tree_label_escape_tape = [_]Stage{
+    .{ .keys = "/tree\r" },
+    .{ .wait_for = .{ .saw = "[3/3] all Filter:" }, .keys = owned_tree_label_escape_query },
+    .{ .wait_for = .{ .saw = owned_tree_label_escape_focus }, .keys = label_edit },
+    // Complete CSI moves the caret before the final punctuation. The
+    // next stage's private held CSI must do the same before its literal y.
+    .{ .wait_for = .{ .saw = "Esc/Ctrl+C cancel" }, .keys = "\x15LABEL-ESC-ONE!\x1b[Dx\x05" },
+    .{ .wait_for = .{ .saw = "LABEL-ESC-ONEx!" }, .keys = owned_tree_label_split_keys },
+    .{ .wait_for = .{ .saw = "LABEL-ESC-ONExy!" }, .keys = "\x1b" },
+    .{ .wait_for = .{ .saw = owned_tree_label_escape_focus }, .keys = label_edit },
+    // Raw Escape, Enter, F6 and Ctrl+C inside a paste cannot cancel or save.
+    .{ .wait_for = .{ .saw = "Edit row label" }, .keys = "\x1b[200~/quit\r\x1b" ++ label_save ++ "\x03\x1b[201~\x15LBL-ESC-POST" },
+    .{ .wait_for = .{ .saw = "LBL-ESC-POST" }, .keys = "\x1b" },
+    .{ .wait_for = .{ .saw = owned_tree_label_escape_focus }, .keys = label_edit },
+    .{ .wait_for = .{ .saw = "Edit row label" }, .keys = "\x15discarded alias" ++ label_cancel },
+    .{ .wait_for = .{ .saw = owned_tree_label_escape_focus }, .keys = label_edit },
+    .{ .wait_for = .{ .saw = "Edit row label" }, .keys = label_save },
+    .{ .wait_for = .{ .saw = owned_tree_label_escape_focus }, .keys = "\x1b" },
+    .{ .wait_for = .{ .saw = "[2/3] all Filter:" }, .keys = "\x03" },
+    .{ .wait_for = .prompt, .keys = "/session\r" },
+    .{ .wait_for = .prompt, .keys = "/quit\r" },
+};
+
+pub fn ownedTreeLabelEscapeStages() []const Stage {
+    return &owned_tree_label_escape_tape;
+}
+
+// No general-purpose split-input capability: only this immutable fictional
+// label tape and exact ordinary terminal invocation may use the held prefix.
+pub fn isOwnedTreeLabelEscapeFixture(options: Options) bool {
+    const tape = ownedTreeLabelEscapeStages();
+    return options.owned_tree_label_escape and !options.owned_tree_escape and !options.windows_fork_escape and
+        options.stages.len == tape.len and options.stages.ptr == tape.ptr and
+        options.keys.len == 0 and !options.resume_mode and !options.force_stream and !options.no_session and
+        options.fixture_url == null and options.mapped_thinking_fixture == null and
+        std.mem.eql(u8, options.session, owned_tree_label_escape_archive) and
         options.flags.len == 2 and std.mem.eql(u8, options.flags[0], "--no-tools") and std.mem.eql(u8, options.flags[1], "--no-mcp") and
         options.timeout_ms == 20_000 and options.stage_timeout_ms == 5_000 and options.report_timeout_state;
 }

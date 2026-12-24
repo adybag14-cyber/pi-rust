@@ -56,3 +56,23 @@ pub const Factory = struct {
     context: ?*anyopaque = null,
     open: *const fn (?*anyopaque, Allocator, Io, *summary.AttemptControl) anyerror!Attempt,
 };
+
+/// A one-shot affirmative capability for one explicitly scoped submission,
+/// not assignable to the reusable Factory slot. Copies borrow the SAME
+/// admission state; open consumes it and abandon invalidates every copy.
+/// Submission owners abandon on terminal pre-open returns. Abandon is
+/// idempotent and never cancels or frees an already-open Attempt. Keep the
+/// shared context alive until no copy can open or abandon.
+pub const OneShot = struct {
+    context: ?*anyopaque = null,
+    open_once: *const fn (?*anyopaque, Allocator, Io, *summary.AttemptControl) anyerror!Attempt,
+    abandon_once: *const fn (?*anyopaque) void,
+
+    pub fn open(self: OneShot, a: Allocator, io: Io, control: *summary.AttemptControl) !Attempt {
+        return self.open_once(self.context, a, io, control);
+    }
+
+    pub fn abandon(self: OneShot) void {
+        self.abandon_once(self.context);
+    }
+};

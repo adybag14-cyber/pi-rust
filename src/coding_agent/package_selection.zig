@@ -303,7 +303,7 @@ fn profilePolicyForCaptured(a: Allocator, settings: std.json.Value, base: anytyp
     if (markdown_capture and allExactMarkdownSources(declared)) {
         // The profile has already been admitted and read. Exact registry
         // keys do not consume the relative base, even when outside it.
-        return parseWithMembers(a, declared, null) catch |invalid| {
+        return parseWithMembers(a, declared, null, false) catch |invalid| {
             // Keep the former resolution and its error priority for an
             // invalid list. A successful exact parse is the only bypass.
             const profile = try base.resolve(&buffer);
@@ -311,12 +311,16 @@ fn profilePolicyForCaptured(a: Allocator, settings: std.json.Value, base: anytyp
             return invalid;
         };
     }
-    return parseList(a, declared, try base.resolve(&buffer));
+    return parseListWithHeldSibling(a, declared, try base.resolve(&buffer), true);
 }
 
 fn parseList(a: Allocator, declared: []const std.json.Value, canonical_profile_path: []const u8) !Policy {
+    return parseListWithHeldSibling(a, declared, canonical_profile_path, false);
+}
+
+fn parseListWithHeldSibling(a: Allocator, declared: []const std.json.Value, canonical_profile_path: []const u8, held_sibling: bool) !Policy {
     if (declared.len != 0 and !std.fs.path.isAbsolute(canonical_profile_path)) return error.InvalidPackageSelectionBase;
-    for (declared) |source| if (source == .object) return parseWithMembers(a, declared, canonical_profile_path);
+    for (declared) |source| if (source == .object) return parseWithMembers(a, declared, canonical_profile_path, held_sibling);
     // Validate the complete profile list before it can represent a policy.
     for (declared) |source| {
         if (source != .string or !std.mem.startsWith(u8, source.string, "./") or
@@ -709,7 +713,21 @@ fn parseMarkdownDenialsWithBang(a: Allocator, value: std.json.Value, comptime sk
             if (!matched) return invalid;
             continue;
         }
-        const literal = if (skill) try packages.literalSkillMember(path) else try packages.literalPromptMember(path);
+        const literal = if (skill) packages.literalSkillMember(path) catch |err| {
+            // Prefer the existing literal-file lane, even for a .md-named
+            // directory spelling. Only its old invalid-path case may map
+            // a held minus parent to one explicitly retained SKILL.md.
+            if (item.string[0] != '-' or bang == null) return err;
+            const parent = literalInstalledSkillExclusion(path) catch return err;
+            if (!std.mem.eql(u8, spelling, parent) or std.mem.indexOfScalar(u8, parent, '/') == null) return err;
+            const inherited = try bang.?.inherited();
+            if (inherited.len > max) return invalid;
+            const marker = (try installedSkillMarkerParent(inherited, parent)) orelse return err;
+            // The loader receives only the exact marker file, never a
+            // directory, and detects overlapping denials on that identity.
+            try appendMarkdownDenial(&normalized, &count, inherited[marker], skill);
+            continue;
+        } else try packages.literalPromptMember(path);
         if (!std.mem.eql(u8, spelling, literal)) return invalid;
         if (item.string[0] == '!') {
             // The bounded bang lane requires a slash after normalization.
@@ -826,15 +844,17 @@ fn isHeldPersonalDeltaBase(cwd: []const u8, settings_base: ?[]const u8) bool {
 }
 
 // A project delta retains the original path: grammar. Only the exact held
-// project settings base can additionally spell the same retained personal
-// registry key as a bare absolute path; relative aliases remain forbidden.
+// project settings base may also spell a retained personal key as a raw
+// absolute identity or the existing single-parent CWD-relative spelling.
+// All other relative spellings remain forbidden.
 fn isPersonalDeltaSource(cwd: []const u8, settings_base: ?[]const u8, source: []const u8) bool {
     if (std.mem.startsWith(u8, source, "path:")) return true;
-    return isHeldPersonalDeltaBase(cwd, settings_base) and packages.isLiteralLocalRegistryIdentity(source);
+    return isHeldPersonalDeltaBase(cwd, settings_base) and
+        (packages.isLiteralLocalRegistryIdentity(source) or std.mem.startsWith(u8, source, "../") or isWindowsProjectParentSource(source));
 }
 
-// A held settings base contributes only an exact key for rows already in the
-// trusted project registry. It is never another resource root or opening path.
+// A held settings base contributes only a lexical key for exact existing
+// registered identities. It is never another resource root or opening path.
 fn matchProjectMemberSource(
     a: Allocator,
     cwd: []const u8,
@@ -1262,7 +1282,38 @@ fn projectPaletteFilterProjection(a: Allocator, settings: std.json.Value, cwd: [
     return .{ .rows = try rows.toOwnedSlice(a), .personal_rows = try personal_rows.toOwnedSlice(a) };
 }
 
-fn parseWithMembers(a: Allocator, declared: []const std.json.Value, profile: ?[]const u8) !Policy {
+// Build only a comparison key for an already captured owner's registered
+// sibling. The held profile's canonical spelling is the sole basis for
+// one lexical parent; no path is resolved, enumerated, or opened here.
+fn heldPersonalSiblingKey(a: Allocator, profile: []const u8, source: []const u8) ![]const u8 {
+    if (!packages.isLiteralLocalRegistryIdentity(profile) or
+        (builtin.os.tag == .windows and std.mem.indexOfScalar(u8, profile, '/') != null))
+        return error.UnsupportedPackageSelectionSource;
+    const parent = std.fs.path.dirname(profile) orelse return error.UnsupportedPackageSelectionSource;
+    if (!packages.isLiteralLocalRegistryIdentity(parent)) return error.UnsupportedPackageSelectionSource;
+    var portable: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const relative = if (isWindowsProjectParentSource(source)) tail: {
+        const raw = source[3..];
+        if (raw.len > portable.len or std.mem.indexOfScalar(u8, raw, '/') != null) return error.UnsupportedPackageSelectionSource;
+        for (raw, portable[0..raw.len]) |byte, *out| out.* = if (byte == '\\') '/' else byte;
+        break :tail portable[0..raw.len];
+    } else if (std.mem.startsWith(u8, source, "../")) source[3..] else return error.UnsupportedPackageSelectionSource;
+    if (!grammar.isPortableRelativePath(relative)) return error.UnsupportedPackageSelectionSource;
+    const first = relative[0 .. std.mem.indexOfScalar(u8, relative, '/') orelse relative.len];
+    // A generated sibling key may not reenter the same profile directory.
+    // On Windows conservatively refuse a folded basename too; this is
+    // only a refusal guard, never a case-folded registry comparison.
+    const profile_name = std.fs.path.basename(profile);
+    const reentry = if (builtin.os.tag == .windows) std.ascii.eqlIgnoreCase(first, profile_name) else std.mem.eql(u8, first, profile_name);
+    if (reentry) return error.UnsupportedPackageSelectionSource;
+    const key = projectRelativeSourceKey(a, parent, relative) catch |err| switch (err) {
+        error.UnsupportedProjectPackageMemberSource => return error.UnsupportedPackageSelectionSource,
+        else => return err,
+    };
+    return key.path;
+}
+
+fn parseWithMembers(a: Allocator, declared: []const std.json.Value, profile: ?[]const u8, held_sibling: bool) !Policy {
     var picks: std.ArrayList(FilteredSource) = .empty;
     errdefer {
         for (picks.items) |item| {
@@ -1281,13 +1332,19 @@ fn parseWithMembers(a: Allocator, declared: []const std.json.Value, profile: ?[]
             @as(usize, @intFromBool(raw_prompts != null)) + @as(usize, @intFromBool(raw_skills != null));
         if (obj and entry.object.count() != fields) return error.UnsupportedPackageSelectionField;
         if (source != .string) return error.UnsupportedPackageSelectionSource;
-        const exact = obj and fields > 1 and std.mem.startsWith(u8, source.string, exact_profile_prefix);
+        const explicit_exact = obj and fields > 1 and std.mem.startsWith(u8, source.string, exact_profile_prefix);
+        // A newly accepted sibling spelling must declare all three typed
+        // categories, including explicit empty lists when not wanted.
+        const sibling = held_sibling and obj and fields == 4 and
+            (std.mem.startsWith(u8, source.string, "../") or isWindowsProjectParentSource(source.string));
+        const exact = explicit_exact or sibling;
         const path = blk: {
-            if (exact) {
+            if (explicit_exact) {
                 const identity = source.string[exact_profile_prefix.len..];
                 if (!packages.isLiteralLocalRegistryIdentity(identity)) return error.UnsupportedPackageSelectionSource;
                 break :blk try a.dupe(u8, identity);
             }
+            if (sibling) break :blk try heldPersonalSiblingKey(a, profile orelse return error.InvalidPackageSelectionBase, source.string);
             if (!std.mem.startsWith(u8, source.string, "./") or !grammar.isPortableRelativePath(source.string[2..]))
                 return error.UnsupportedPackageSelectionSource;
             const relative_base = profile orelse return error.InvalidPackageSelectionBase;
@@ -1736,7 +1793,14 @@ test "held project single parent migration matches only the exact registered CWD
     try Fixture.refuse(a, unmatched, cwd, base, &.{cwd_row}, error.UnregisteredProjectPackageMemberSource);
     const delta = try std.json.Stringify.valueAlloc(a, .{ .source = migration, .autoload = false, .prompts = [_][]const u8{"-prompts/pick.md"} }, .{});
     const delta_value = try Fixture.settings(a, &.{delta});
-    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, base));
+    const personal_delta = try compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, base);
+    try t.expectEqual(@as(usize, 0), personal_delta.installed.len);
+    try t.expectEqual(@as(usize, 1), personal_delta.personal.len);
+    try t.expectEqualStrings(cwd_row.path, personal_delta.personal[0].path);
+    try t.expectEqual(@as(usize, 1), personal_delta.personalDenials(cwd_row.path).prompts.len);
+    try t.expectEqualStrings("prompts/pick.md", personal_delta.personalDenials(cwd_row.path).prompts[0]);
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, null));
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, cwd));
     // No unheld or personal settings parser receives the new spelling.
     try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, typed, cwd, &.{cwd_row}, null, true, null));
     try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPaletteFilters(a, typed, cwd, null, &.{cwd_row}));
@@ -1967,7 +2031,19 @@ test "held native Windows parent migration admits only a single exact registered
     try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPaletteFilters(a, typed, cwd, null, &.{cwd_row}));
     try t.expectError(error.UnsupportedPackageSelectionSource, parse(a, "{\"packages\":[\"..\\\\project-local-pkg\"]}", base));
     const delta = try std.json.Stringify.valueAlloc(a, .{ .source = native, .autoload = false, .prompts = [_][]const u8{"-prompts/pick.md"} }, .{});
-    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, try Fixture.settings(a, &.{delta}), cwd, &.{}, &.{cwd_row}, true, base));
+    const delta_value = try Fixture.settings(a, &.{delta});
+    if (builtin.os.tag == .windows) {
+        const personal_delta = try compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, base);
+        try t.expectEqual(@as(usize, 0), personal_delta.installed.len);
+        try t.expectEqual(@as(usize, 1), personal_delta.personal.len);
+        try t.expectEqualStrings(cwd_row.path, personal_delta.personal[0].path);
+        try t.expectEqual(@as(usize, 1), personal_delta.personalDenials(cwd_row.path).prompts.len);
+        try t.expectEqualStrings("prompts/pick.md", personal_delta.personalDenials(cwd_row.path).prompts[0]);
+    } else {
+        try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, base));
+    }
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, null));
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, cwd));
 }
 test "held native Windows nested parent keys use only portable CWD registration identities" {
     const t = std.testing;
@@ -2078,7 +2154,19 @@ test "held native Windows nested parent keys use only portable CWD registration 
     try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPaletteFilters(a, typed, cwd, null, &.{cwd_row}));
     try t.expectError(error.UnsupportedPackageSelectionSource, parse(a, "{\"packages\":[\"..\\\\vendor\\\\pkg\"]}", base));
     const delta = try std.json.Stringify.valueAlloc(a, .{ .source = native, .autoload = false, .prompts = [_][]const u8{"-prompts/keep.md"} }, .{});
-    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, try Fixture.settings(a, &.{delta}), cwd, &.{}, &.{cwd_row}, true, base));
+    const delta_value = try Fixture.settings(a, &.{delta});
+    if (builtin.os.tag == .windows) {
+        const personal_delta = try compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, base);
+        try t.expectEqual(@as(usize, 0), personal_delta.installed.len);
+        try t.expectEqual(@as(usize, 1), personal_delta.personal.len);
+        try t.expectEqualStrings(cwd_row.path, personal_delta.personal[0].path);
+        try t.expectEqual(@as(usize, 1), personal_delta.personalDenials(cwd_row.path).prompts.len);
+        try t.expectEqualStrings("prompts/keep.md", personal_delta.personalDenials(cwd_row.path).prompts[0]);
+    } else {
+        try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, base));
+    }
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, null));
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, cwd));
 }
 test "held native Windows unmarked nested child selects only the exact settings registry row" {
     const t = std.testing;
@@ -3004,9 +3092,13 @@ test "held raw absolute personal package delta keeps both projections subtract-o
     _ = try projectPoliciesFromSettingsWithPalettes(a, old, cwd, plan);
     _ = try projectPaletteFiltersFromPlan(a, old, cwd, plan);
 
-    for ([_][]const u8{ "../personal", "./personal", "personal", "vendor/pkg", "..\\personal", cwd ++ sep ++ ".." ++ sep ++ "personal" }) |invalid| {
+    for ([_][]const u8{ "../../personal", "./personal", "personal", "vendor/pkg", cwd ++ sep ++ ".." ++ sep ++ "personal" }) |invalid| {
         try Fixture.reject(a, try Fixture.settings(a, &.{.{ .source = invalid }}), cwd, base, plan, error.UnsupportedProjectPackageMemberSource);
     }
+    // These one-parent spellings name CWD children, not the existing
+    // sibling personal row. No fallback or additional traversal is allowed.
+    try Fixture.reject(a, try Fixture.settings(a, &.{.{ .source = "../personal" }}), cwd, base, plan, error.UnboundPersonalPackageDelta);
+    try Fixture.reject(a, try Fixture.settings(a, &.{.{ .source = "..\\personal" }}), cwd, base, plan, if (builtin.os.tag == .windows) error.UnboundPersonalPackageDelta else error.UnsupportedProjectPackageMemberSource);
     for ([_][]const u8{ fixture_base ++ sep ++ "unknown", fixture_base ++ sep ++ "Personal" }) |unbound| {
         try Fixture.reject(a, try Fixture.settings(a, &.{.{ .source = unbound }}), cwd, base, plan, error.UnboundPersonalPackageDelta);
     }
@@ -3485,6 +3577,524 @@ test "held personal final filename wildcards expand only inherited typed members
         try t.expectEqual(full_prompts.len, remaining_prompts.len);
         try t.expectEqualStrings("prompts/unlisted.md", remaining_prompts[if (reverse) 0 else remaining_prompts.len - 1]);
     }
+}
+
+test "held personal skill parent minus maps only its retained immediate marker" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sep = std.fs.path.sep_str;
+    const cwd = fixture_base ++ sep ++ "work";
+    const base = cwd ++ sep ++ ".pi";
+    const personal: packages.Package = .{ .name = "marker-owner", .path = fixture_base ++ sep ++ "marker" };
+    const source = try std.fmt.allocPrint(a, "path:{s}", .{personal.path});
+    const marker = "skills/review/SKILL.md";
+    const positives = [_][]const u8{ marker, "skills/review-extra/SKILL.md", "skills/review/examples/SKILL.md", "skills/review/ordinary.md" };
+    const plan: RegisteredPlan = .{
+        .user = &.{personal},
+        .personal_filters = &.{.{ .path = personal.path, .skill_members = &positives, .prompt_members = &.{"prompts/keep.md"}, .members = &.{"themes/keep.json"}, .exact_registry_path = true }},
+    };
+    const Fixture = struct {
+        const Entry = struct {
+            source: []const u8,
+            autoload: bool = false,
+            skills: ?[]const []const u8 = null,
+            prompts: ?[]const []const u8 = null,
+            themes: ?[]const []const u8 = null,
+        };
+
+        fn settings(alloc: Allocator, entry: Entry) !std.json.Value {
+            const raw = try std.json.Stringify.valueAlloc(alloc, .{ .packages = [_]Entry{entry} }, .{ .emit_null_optional_fields = false });
+            return std.json.parseFromSliceLeaky(std.json.Value, alloc, raw, .{});
+        }
+
+        fn combined(alloc: Allocator, value: std.json.Value, work: []const u8, scope: ?[]const u8, selected: RegisteredPlan, palettes: bool) !ProjectPackagePolicies {
+            return compileProjectPackagePolicyWithPlan(alloc, value, work, selected.project, selected.user, palettes, scope, selected);
+        }
+    };
+
+    for ([_][]const u8{ source, personal.path }) |identity| {
+        for ([_][]const u8{ "-skills/review", "-./skills/review" }) |parent| {
+            const value = try Fixture.settings(a, .{ .source = identity, .skills = &.{parent} });
+            const policy = try Fixture.combined(a, value, cwd, base, plan, false);
+            try t.expectEqual(@as(usize, 0), policy.installed.len);
+            try t.expectEqual(@as(usize, 1), policy.personal.len);
+            try t.expectEqualStrings(personal.path, policy.personal[0].path);
+            const denied = policy.personalDenials(personal.path);
+            try t.expectEqual(@as(usize, 1), denied.skills.len);
+            try t.expectEqualStrings(marker, denied.skills[0]);
+            try t.expectEqual(@as(usize, 0), denied.prompts.len);
+            try t.expectEqual(positives.len, plan.personalSkillMembers(personal.path).?.len);
+            for (&positives, plan.personalSkillMembers(personal.path).?) |want, got| try t.expectEqualStrings(want, got);
+        }
+    }
+
+    // Exact file denials retain precedence, even with a synthetic lexical
+    // .md directory/file collision or a .md parent with no exact file row.
+    for ([_][]const []const u8{ &.{ "skills/review.md", "skills/review.md/SKILL.md" }, &.{"skills/review.md/SKILL.md"} }) |members| {
+        var collision = plan;
+        collision.personal_filters = &.{.{ .path = personal.path, .skill_members = members, .members = null, .exact_registry_path = true }};
+        const value = try Fixture.settings(a, .{ .source = source, .skills = &.{ "-./skills/review.md", "-skills/absent.md" } });
+        const denied = (try Fixture.combined(a, value, cwd, base, collision, false)).personalDenials(personal.path).skills;
+        try t.expectEqual(@as(usize, 2), denied.len);
+        try t.expectEqualStrings("skills/review.md", denied[0]);
+        try t.expectEqualStrings("skills/absent.md", denied[1]);
+    }
+
+    // Mapping a parent never bypasses the same normalized duplicate check.
+    for ([_][]const u8{ "-./skills/review", "-" ++ marker, "!./" ++ marker, "!skills/review/*.md" }) |overlap| {
+        for ([_]bool{ false, true }) |reverse| {
+            const pair: [2][]const u8 = if (reverse) .{ overlap, "-skills/review" } else .{ "-skills/review", overlap };
+            const value = try Fixture.settings(a, .{ .source = source, .skills = &pair });
+            try t.expectError(error.DuplicatePackageSkillPath, Fixture.combined(a, value, cwd, base, plan, false));
+        }
+    }
+    for ([_][]const u8{ "-skills/missing", "-skills/REVIEW", "-skills", "-review", "-../skills/review", "-././skills/review", "-skills/review/", "-skills/*/review", "-skills/review/**", "-skills\\review", "!skills/review" }) |parent| {
+        const value = try Fixture.settings(a, .{ .source = source, .skills = &.{parent} });
+        try t.expectError(error.InvalidPackageSkillPath, Fixture.combined(a, value, cwd, base, plan, false));
+    }
+    const positive = try Fixture.settings(a, .{ .source = source, .skills = &.{"+skills/review"} });
+    try t.expectError(error.InvalidPackageSkillFilter, Fixture.combined(a, positive, cwd, base, plan, false));
+    const parent_value = try Fixture.settings(a, .{ .source = source, .skills = &.{"-skills/review"} });
+    for ([_]?[]const u8{ null, cwd, base ++ "-other" }) |scope| {
+        try t.expectError(error.InvalidPackageSkillPath, Fixture.combined(a, parent_value, cwd, scope, plan, false));
+    }
+    const raw_parent = try Fixture.settings(a, .{ .source = personal.path, .skills = &.{"-skills/review"} });
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, Fixture.combined(a, raw_parent, cwd, null, plan, false));
+    const relative = try Fixture.settings(a, .{ .source = "../marker", .skills = &.{"-skills/review"} });
+    try t.expectError(error.UnboundPersonalPackageDelta, Fixture.combined(a, relative, cwd, base, plan, false));
+    for ([_][]const u8{ "./marker", "../../marker" }) |invalid| {
+        const value = try Fixture.settings(a, .{ .source = invalid, .skills = &.{"-skills/review"} });
+        try t.expectError(error.UnsupportedProjectPackageMemberSource, Fixture.combined(a, value, cwd, base, plan, false));
+    }
+
+    // Descendants and ordinary files provide no immediate marker proof.
+    var no_marker = plan;
+    no_marker.personal_filters = &.{.{ .path = personal.path, .skill_members = positives[1..], .members = null, .exact_registry_path = true }};
+    try t.expectError(error.InvalidPackageSkillPath, Fixture.combined(a, parent_value, cwd, base, no_marker, false));
+    var bare = plan;
+    bare.personal_filters = &.{.{ .path = personal.path, .skill_members = &.{"review/SKILL.md"}, .members = null, .exact_registry_path = true }};
+    const bare_parent = try Fixture.settings(a, .{ .source = source, .skills = &.{"-review"} });
+    try t.expectError(error.InvalidPackageSkillPath, Fixture.combined(a, bare_parent, cwd, base, bare, false));
+    var ambiguous = plan;
+    ambiguous.personal_filters = &.{.{ .path = personal.path, .skill_members = &.{ marker, marker }, .members = null, .exact_registry_path = true }};
+    try t.expectError(error.InvalidPackageSkillFilter, Fixture.combined(a, parent_value, cwd, base, ambiguous, false));
+
+    var untyped = plan;
+    untyped.personal_filters = &.{};
+    var withheld = plan;
+    withheld.user = &.{};
+    var disabled = personal;
+    disabled.skills_enabled = false;
+    disabled.prompts_enabled = false;
+    var shadowed = withheld;
+    shadowed.project = &.{disabled};
+    var empty = plan;
+    empty.personal_filters = &.{.{ .path = personal.path, .skill_members = &.{}, .members = null, .exact_registry_path = true }};
+    for ([_]struct { selected: RegisteredPlan, failure: anyerror }{
+        .{ .selected = untyped, .failure = error.ProjectPackageDeltaRequiresTypedMembers },
+        .{ .selected = withheld, .failure = error.UnboundPersonalPackageDelta },
+        .{ .selected = shadowed, .failure = error.UnsupportedProjectPackageMemberField },
+        .{ .selected = empty, .failure = error.InvalidPackageSkillPath },
+    }) |attempt| {
+        try t.expectError(attempt.failure, Fixture.combined(a, parent_value, cwd, base, attempt.selected, false));
+    }
+
+    // No parent mapping for another category.
+    const prompt_parent = try Fixture.settings(a, .{ .source = source, .prompts = &.{"-skills/review"} });
+    try t.expectError(error.InvalidPackagePromptPath, Fixture.combined(a, prompt_parent, cwd, base, plan, false));
+    const palette_parent = try Fixture.settings(a, .{ .source = source, .themes = &.{"-skills/review"} });
+    try t.expectError(error.InvalidPackagePalettePath, Fixture.combined(a, palette_parent, cwd, base, plan, true));
+    try t.expectError(error.InvalidPackagePalettePath, projectPaletteFilterProjection(a, palette_parent, cwd, base, plan.project, plan));
+}
+
+test "held personal parent delta selects only retained CWD identity in both projections" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sep = std.fs.path.sep_str;
+    const cwd = fixture_base ++ sep ++ "work";
+    const base = cwd ++ sep ++ ".pi";
+    const target: packages.Package = .{ .name = "cwd-retained", .path = cwd ++ sep ++ "vendor" ++ sep ++ "pkg" };
+    const counterpart: packages.Package = .{ .name = "settings-retained", .path = base ++ sep ++ "vendor" ++ sep ++ "pkg" };
+    const single: packages.Package = .{ .name = "single-retained", .path = cwd ++ sep ++ "pkg" };
+    const prefixed = try std.fmt.allocPrint(a, "path:{s}", .{target.path});
+    const single_prefixed = try std.fmt.allocPrint(a, "path:{s}", .{single.path});
+    const portable = "../vendor/pkg";
+    const native = "..\\vendor\\pkg";
+    const single_portable = "../pkg";
+    const single_native = "..\\pkg";
+    const skills = [_][]const u8{ "skills/keep.md", "skills/drop.md" };
+    const prompts = [_][]const u8{ "prompts/keep.md", "prompts/drop.md" };
+    const themes = [_][]const u8{ "themes/keep.json", "themes/drop.json" };
+    const plan: RegisteredPlan = .{
+        .user = &.{ target, counterpart, single },
+        .personal_filters = &.{
+            .{ .path = target.path, .skill_members = &skills, .prompt_members = &prompts, .members = &themes, .exact_registry_path = true },
+            .{ .path = counterpart.path, .skill_members = &skills, .prompt_members = &prompts, .members = &themes, .exact_registry_path = true },
+            .{ .path = single.path, .skill_members = &skills, .prompt_members = &prompts, .members = &themes, .exact_registry_path = true },
+        },
+    };
+    const Fixture = struct {
+        const Entry = struct {
+            source: []const u8,
+            autoload: bool = false,
+            skills: []const []const u8 = &.{"-skills/drop.md"},
+            prompts: []const []const u8 = &.{"-./prompts/drop.md"},
+            themes: []const []const u8 = &.{"-themes/drop.json"},
+        };
+
+        fn settings(alloc: Allocator, entries: []const Entry) !std.json.Value {
+            const raw = try std.json.Stringify.valueAlloc(alloc, .{ .packages = entries }, .{});
+            return std.json.parseFromSliceLeaky(std.json.Value, alloc, raw, .{});
+        }
+
+        fn check(alloc: Allocator, value: std.json.Value, work: []const u8, scope: []const u8, selected: RegisteredPlan, expected: []const u8) !void {
+            const policy = try compileProjectPackagePolicyWithPlan(alloc, value, work, selected.project, selected.user, true, scope, selected);
+            try t.expectEqual(@as(usize, 0), policy.installed.len);
+            try t.expectEqual(@as(usize, 1), policy.personal.len);
+            try t.expectEqualStrings(expected, policy.personal[0].path);
+            const denied = policy.personalDenials(expected);
+            try t.expectEqual(@as(usize, 1), denied.skills.len);
+            try t.expectEqual(@as(usize, 1), denied.prompts.len);
+            try t.expectEqualStrings("skills/drop.md", denied.skills[0]);
+            try t.expectEqualStrings("prompts/drop.md", denied.prompts[0]);
+            const palette = try projectPaletteFilterProjection(alloc, value, work, scope, selected.project, selected);
+            try t.expect(palette.forPath(expected) == null);
+            try t.expectEqual(@as(usize, 1), palette.forPersonalPath(selected, expected).?.len);
+            try t.expectEqualStrings("themes/keep.json", palette.forPersonalPath(selected, expected).?[0]);
+            for (selected.user) |row| {
+                if (std.mem.eql(u8, row.path, expected)) continue;
+                try t.expectEqual(@as(usize, 0), policy.personalDenials(row.path).skills.len);
+                try t.expectEqual(@as(usize, 0), policy.personalDenials(row.path).prompts.len);
+                try t.expectEqual(@as(usize, 2), palette.forPersonalPath(selected, row.path).?.len);
+            }
+        }
+
+        fn refuse(alloc: Allocator, value: std.json.Value, work: []const u8, scope: ?[]const u8, selected: RegisteredPlan, failure: anyerror) !void {
+            try t.expectError(failure, compileProjectPackagePolicyWithPlan(alloc, value, work, selected.project, selected.user, true, scope, selected));
+            try t.expectError(failure, projectPaletteFilterProjection(alloc, value, work, scope, selected.project, selected));
+        }
+    };
+
+    const aliases: []const []const u8 = if (builtin.os.tag == .windows)
+        &.{ portable, native, prefixed, target.path }
+    else
+        &.{ portable, prefixed, target.path };
+    const single_aliases: []const []const u8 = if (builtin.os.tag == .windows)
+        &.{ single_portable, single_native, single_prefixed, single.path }
+    else
+        &.{ single_portable, single_prefixed, single.path };
+    for (aliases) |identity| {
+        const value = try Fixture.settings(a, &.{.{ .source = identity }});
+        try Fixture.check(a, value, cwd, base, plan, target.path);
+        // A distinct project .pi registration is not the CWD identity.
+        var project_counterpart = plan;
+        project_counterpart.project = &.{counterpart};
+        project_counterpart.user = &.{ target, single };
+        try Fixture.check(a, value, cwd, base, project_counterpart, target.path);
+    }
+    for (single_aliases) |identity| {
+        try Fixture.check(a, try Fixture.settings(a, &.{.{ .source = identity }}), cwd, base, plan, single.path);
+    }
+    if (builtin.os.tag != .windows) {
+        for ([_][]const u8{ native, single_native }) |identity| {
+            try Fixture.refuse(a, try Fixture.settings(a, &.{.{ .source = identity }}), cwd, base, plan, error.UnsupportedProjectPackageMemberSource);
+        }
+    }
+
+    // All equivalent byte-exact CWD keys collide, in both declaration orders.
+    for ([_][]const []const u8{ aliases, single_aliases }) |group| {
+        for (group) |left| {
+            for (group) |right| {
+                const duplicate = try Fixture.settings(a, &.{ .{ .source = left }, .{ .source = right } });
+                try Fixture.refuse(a, duplicate, cwd, base, plan, error.DuplicateProjectPackageMemberSource);
+            }
+        }
+    }
+
+    const parent = try Fixture.settings(a, &.{.{ .source = portable }});
+    for ([_]?[]const u8{ null, cwd, base ++ "-other" }) |wrong| {
+        try Fixture.refuse(a, parent, cwd, wrong, plan, error.UnsupportedProjectPackageMemberSource);
+        const native_parent = try Fixture.settings(a, &.{.{ .source = native }});
+        try Fixture.refuse(a, native_parent, cwd, wrong, plan, error.UnsupportedProjectPackageMemberSource);
+    }
+    // Unknown or withheld CWD identity cannot fall back to its explicit
+    // .pi counterpart even if the latter is retained and fully typed.
+    var withheld = plan;
+    withheld.user = &.{counterpart};
+    try Fixture.refuse(a, parent, cwd, base, withheld, error.UnboundPersonalPackageDelta);
+    if (builtin.os.tag == .windows) {
+        try Fixture.refuse(a, try Fixture.settings(a, &.{.{ .source = native }}), cwd, base, withheld, error.UnboundPersonalPackageDelta);
+    }
+    var untyped = plan;
+    untyped.personal_filters = &.{};
+    try Fixture.refuse(a, parent, cwd, base, untyped, error.ProjectPackageDeltaRequiresTypedMembers);
+    var disabled = target;
+    disabled.skills_enabled = false;
+    disabled.prompts_enabled = false;
+    var shadowed = plan;
+    shadowed.project = &.{disabled};
+    shadowed.user = &.{ counterpart, single };
+    for (aliases) |identity| {
+        try Fixture.refuse(a, try Fixture.settings(a, &.{.{ .source = identity }}), cwd, base, shadowed, error.UnsupportedProjectPackageMemberField);
+    }
+    var no_personal = plan;
+    no_personal.user = &.{};
+    try Fixture.refuse(a, parent, cwd, base, no_personal, error.UnboundPersonalPackageDelta);
+
+    for ([_][]const u8{
+        "../vendor/missing", "../vendor/Pkg", "../unknown",
+    }) |unknown| {
+        try Fixture.refuse(a, try Fixture.settings(a, &.{.{ .source = unknown }}), cwd, base, plan, error.UnboundPersonalPackageDelta);
+    }
+    if (builtin.os.tag == .windows) {
+        for ([_][]const u8{ "..\\vendor\\missing", "..\\Vendor\\pkg" }) |unknown| {
+            try Fixture.refuse(a, try Fixture.settings(a, &.{.{ .source = unknown }}), cwd, base, plan, error.UnboundPersonalPackageDelta);
+        }
+    }
+    const part = "b" ** 96;
+    for ([_][]const u8{
+        "./vendor/pkg",        "vendor/pkg",                    "pkg",                         "vendor\\pkg",                                                  ".\\vendor\\pkg",
+        "path:../vendor/pkg",  "../",                           "../../vendor/pkg",            ".././vendor/pkg",                                              "../vendor/../pkg",
+        "../vendor//pkg",      "../vendor/pkg/",                "../vendor\\pkg",              "../vendor/NUL.md",                                             "../.hidden",
+        "../vendor/*",         "../a/b/c/d/e/f/g/h/i",          "../vendor/" ++ ("a" ** 97),   "../" ++ part ++ "/" ++ part ++ "/" ++ part ++ "/" ++ part,     "..\\",
+        "..\\..\\vendor\\pkg", "..\\vendor/pkg",                "..\\vendor\\..\\pkg",         "..\\vendor\\pkg\\",                                            "..\\vendor\\NUL.md",
+        "..\\vendor\\*",       "..\\a\\b\\c\\d\\e\\f\\g\\h\\i", "..\\vendor\\" ++ ("a" ** 97), "..\\" ++ part ++ "\\" ++ part ++ "\\" ++ part ++ "\\" ++ part,
+    }) |invalid| {
+        try Fixture.refuse(a, try Fixture.settings(a, &.{.{ .source = invalid }}), cwd, base, plan, error.UnsupportedProjectPackageMemberSource);
+    }
+
+    // Positive/force additions remain outside the personal delta grammar.
+    const additions = try Fixture.settings(a, &.{.{ .source = portable, .themes = &.{"+themes/drop.json"} }});
+    try Fixture.refuse(a, additions, cwd, base, plan, error.InvalidPackagePaletteFilter);
+    const wrong_mode = try Fixture.settings(a, &.{.{ .source = portable, .autoload = true }});
+    try Fixture.refuse(a, wrong_mode, cwd, base, plan, error.UnsupportedProjectPackageAutoload);
+}
+
+test "held owner typed sibling identity requires all explicit categories and exact registered row" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sep = std.fs.path.sep_str;
+    const parent = comptime std.fs.path.dirname(fixture_base).?;
+    const target: packages.Package = .{ .name = "registered-sibling", .path = parent ++ sep ++ "packages" ++ sep ++ "local-global-pkg" };
+    const single: packages.Package = .{ .name = "registered-single", .path = parent ++ sep ++ "single" };
+    const withheld: packages.Package = .{ .name = "withheld-sibling", .path = parent ++ sep ++ "packages" ++ sep ++ "other" };
+    const inside: packages.Package = .{ .name = "inside", .path = fixture_base ++ sep ++ "inside" };
+    const target_prefixed = try std.fmt.allocPrint(a, "path:{s}", .{target.path});
+    const portable = "../packages/local-global-pkg";
+    const native = "..\\packages\\local-global-pkg";
+    const rows = [_]packages.Package{ target, single, withheld, inside };
+    const Fixture = struct {
+        const Base = struct {
+            path: ?[]const u8,
+            calls: *usize,
+
+            fn resolve(self: @This(), _: []u8) ![]const u8 {
+                self.calls.* += 1;
+                return self.path orelse error.FixtureHeldBaseDenied;
+            }
+        };
+        const Entry = struct {
+            source: []const u8,
+            skills: ?[]const []const u8 = &.{"skills/keep.md"},
+            prompts: ?[]const []const u8 = &.{"prompts/keep.md"},
+            themes: ?[]const []const u8 = &.{"themes/keep.json"},
+        };
+
+        fn raw(alloc: Allocator, entries: []const Entry) ![]const u8 {
+            return std.json.Stringify.valueAlloc(alloc, .{ .packages = entries }, .{ .emit_null_optional_fields = false });
+        }
+
+        fn held(alloc: Allocator, bytes: []const u8, base: Base, comptime markdown: bool) !Policy {
+            const decoded = try decode(alloc, bytes);
+            defer decoded.deinit();
+            return profilePolicyForCaptured(alloc, decoded.value, base, markdown);
+        }
+
+        fn selected(alloc: Allocator, policy: Policy, registered: []const packages.Package, expected: []const u8) !void {
+            try t.expect(policy == .only_with_members);
+            try t.expectEqual(@as(usize, 1), policy.only_with_members.len);
+            try t.expect(policy.only_with_members[0].exact_registry_path);
+            const plan = try selectRegistered(alloc, &.{}, registered, policy);
+            try t.expectEqual(@as(usize, 1), plan.user.len);
+            try t.expectEqualStrings(expected, plan.user[0].path);
+            try t.expectEqual(@as(usize, 1), plan.personalSkillMembers(expected).?.len);
+            try t.expectEqual(@as(usize, 1), plan.personalPromptMembers(expected).?.len);
+            try t.expectEqual(@as(usize, 1), plan.personalPaletteMembers(expected).?.len);
+            try t.expectEqualStrings("skills/keep.md", plan.personalSkillMembers(expected).?[0]);
+            try t.expectEqualStrings("prompts/keep.md", plan.personalPromptMembers(expected).?[0]);
+            try t.expectEqualStrings("themes/keep.json", plan.personalPaletteMembers(expected).?[0]);
+        }
+    };
+    var calls: usize = 0;
+    const held: Fixture.Base = .{ .path = fixture_base, .calls = &calls };
+    const aliases: []const []const u8 = if (builtin.os.tag == .windows) &.{ portable, native } else &.{portable};
+    inline for (.{ false, true }) |markdown| {
+        for (aliases) |identity| {
+            const raw = try Fixture.raw(a, &.{.{ .source = identity }});
+            const before = calls;
+            const policy = try Fixture.held(a, raw, held, markdown);
+            defer policy.deinit(a);
+            try t.expectEqual(before + 1, calls);
+            try Fixture.selected(a, policy, &rows, target.path);
+            // The unheld pure parser never receives this new spelling.
+            try t.expectError(error.UnsupportedPackageSelectionSource, parse(a, raw, fixture_base));
+        }
+        const one = try Fixture.raw(a, &.{.{ .source = "../single" }});
+        const one_policy = try Fixture.held(a, one, held, markdown);
+        defer one_policy.deinit(a);
+        try Fixture.selected(a, one_policy, &rows, single.path);
+        if (builtin.os.tag == .windows) {
+            const native_one = try Fixture.raw(a, &.{.{ .source = "..\\single" }});
+            const native_policy = try Fixture.held(a, native_one, held, markdown);
+            defer native_policy.deinit(a);
+            try Fixture.selected(a, native_policy, &rows, single.path);
+        } else {
+            try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, try Fixture.raw(a, &.{.{ .source = native }}), held, markdown));
+        }
+    }
+
+    // Empty arrays still type the owner policy and cannot trigger any
+    // omitted-category default. Unknown sibling keys select no registration.
+    const empty_raw = try Fixture.raw(a, &.{.{ .source = portable, .skills = &.{}, .prompts = &.{}, .themes = &.{} }});
+    const empty = try Fixture.held(a, empty_raw, held, true);
+    defer empty.deinit(a);
+    const empty_plan = try selectRegistered(a, &.{}, &rows, empty);
+    try t.expectEqual(@as(usize, 1), empty_plan.user.len);
+    try t.expectEqualStrings(target.path, empty_plan.user[0].path);
+    try t.expect(empty_plan.personalHasTypedMembers(target.path));
+    try t.expectEqual(@as(usize, 0), empty_plan.personalSkillMembers(target.path).?.len);
+    try t.expectEqual(@as(usize, 0), empty_plan.personalPromptMembers(target.path).?.len);
+    try t.expectEqual(@as(usize, 0), empty_plan.personalPaletteMembers(target.path).?.len);
+    for ([_][]const u8{ "../packages/unregistered", "../Packages/local-global-pkg", "../packages/LOCAL-GLOBAL-PKG" }) |identity| {
+        const unknown = try Fixture.held(a, try Fixture.raw(a, &.{.{ .source = identity }}), held, false);
+        defer unknown.deinit(a);
+        const absent = try selectRegistered(a, &.{}, &rows, unknown);
+        try t.expectEqual(@as(usize, 0), absent.user.len);
+    }
+    // An exact disabled project row still shadows the whole personal row.
+    var disabled = target;
+    disabled.skills_enabled = false;
+    disabled.prompts_enabled = false;
+    const normal_raw = try Fixture.raw(a, &.{.{ .source = portable }});
+    const normal = try Fixture.held(a, normal_raw, held, true);
+    defer normal.deinit(a);
+    const shadowed = try selectRegistered(a, &.{disabled}, &rows, normal);
+    try t.expectEqual(@as(usize, 1), shadowed.project.len);
+    try t.expectEqual(@as(usize, 0), shadowed.user.len);
+    const unregistered = try selectRegistered(a, &.{}, &.{ withheld, inside }, normal);
+    try t.expectEqual(@as(usize, 0), unregistered.user.len);
+    if (builtin.os.tag == .windows) {
+        const alternate: packages.Package = .{ .name = "alternate", .path = parent ++ "/packages/local-global-pkg" };
+        const exact = try selectRegistered(a, &.{}, &.{ target, alternate }, normal);
+        try t.expectEqual(@as(usize, 1), exact.user.len);
+        try t.expectEqualStrings(target.path, exact.user[0].path);
+        const alternate_only = try selectRegistered(a, &.{}, &.{alternate}, normal);
+        try t.expectEqual(@as(usize, 0), alternate_only.user.len);
+    }
+
+    const equivalent: []const []const u8 = if (builtin.os.tag == .windows) &.{ portable, native, target_prefixed } else &.{ portable, target_prefixed };
+    for (equivalent) |left| {
+        for (equivalent) |right| {
+            const duplicate = try Fixture.raw(a, &.{ .{ .source = left }, .{ .source = right } });
+            try t.expectError(error.DuplicateFilteredPackageSelection, Fixture.held(a, duplicate, held, true));
+        }
+    }
+    // Existing exact path: and ./ typed policies do not need all three
+    // lists. Their compatibility and unheld entry points remain unchanged.
+    const previous_exact = try Fixture.raw(a, &.{.{ .source = target_prefixed, .skills = null, .themes = null }});
+    const old_exact = try parse(a, previous_exact, fixture_base);
+    defer old_exact.deinit(a);
+    const old_plan = try selectRegistered(a, &.{}, &rows, old_exact);
+    try t.expectEqual(@as(usize, 1), old_plan.user.len);
+    try t.expectEqualStrings(target.path, old_plan.user[0].path);
+    try t.expect(old_plan.personalSkillMembers(target.path) == null);
+    const previous_relative = try Fixture.raw(a, &.{.{ .source = "./inside", .prompts = null, .themes = null }});
+    const old_relative = try parse(a, previous_relative, fixture_base);
+    defer old_relative.deinit(a);
+    const old_relative_plan = try selectRegistered(a, &.{}, &rows, old_relative);
+    try t.expectEqual(@as(usize, 1), old_relative_plan.user.len);
+    try t.expectEqualStrings(inside.path, old_relative_plan.user[0].path);
+
+    for ([_]Fixture.Entry{
+        .{ .source = portable, .skills = null },
+        .{ .source = portable, .prompts = null },
+        .{ .source = portable, .themes = null },
+        .{ .source = portable, .skills = null, .prompts = null, .themes = null },
+    }) |incomplete| {
+        try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, try Fixture.raw(a, &.{incomplete}), held, true));
+    }
+    for ([_][]const u8{
+        "{\"packages\":[\"../packages/local-global-pkg\"]}",
+        "{\"packages\":[{\"source\":\"./inside\",\"skills\":[]},\"../packages/local-global-pkg\"]}",
+    }) |raw| try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, raw, held, true));
+    try t.expectError(error.InvalidPackagePaletteFilter, Fixture.held(a, "{\"packages\":[{\"source\":\"../packages/local-global-pkg\",\"skills\":[],\"prompts\":[],\"themes\":null}]}", held, false));
+    try t.expectError(error.InvalidPackagePromptFilter, Fixture.held(a, "{\"packages\":[{\"source\":\"../packages/local-global-pkg\",\"skills\":[],\"prompts\":false,\"themes\":[]}]}", held, true));
+    try t.expectError(error.InvalidPackageSkillFilter, Fixture.held(a, "{\"packages\":[{\"source\":\"../packages/local-global-pkg\",\"skills\":null,\"prompts\":[],\"themes\":[]}]}", held, true));
+
+    const part = "b" ** 96;
+    for ([_][]const u8{
+        "packages/local-global-pkg",         "local-global-pkg",              "packages\\local-global-pkg",      target.path,
+        "path:../packages/local-global-pkg", "../",                           "../../packages/local-global-pkg", ".././packages/local-global-pkg",
+        "../packages/../local-global-pkg",   "../packages//local-global-pkg", "../packages/local-global-pkg/",   "../packages\\local-global-pkg",
+        "../agent/inside",                   "../agent",                      "../packages/NUL.md",              "../.hidden",
+        "../packages/*",                     "../a/b/c/d/e/f/g/h/i",          "../packages/" ++ ("a" ** 97),     "../" ++ part ++ "/" ++ part ++ "/" ++ part ++ "/" ++ part,
+        "..\\",                              "..\\..\\pkg",                   "..\\packages/local-global-pkg",   "..\\packages\\..\\pkg",
+        "..\\packages\\pkg\\",               "..\\agent\\inside",             "..\\agent",                       "..\\packages\\NUL.md",
+        "..\\packages\\*",                   "..\\a\\b\\c\\d\\e\\f\\g\\h\\i",
+    }) |invalid| {
+        try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, try Fixture.raw(a, &.{.{ .source = invalid }}), held, true));
+    }
+    // Refuse potential profile reentry via either parent syntax on
+    // Windows, without denying an existing exact path: registration or
+    // changing byte-exact Linux matching for a truly distinct sibling.
+    const distinct: packages.Package = .{ .name = "case-distinct", .path = parent ++ sep ++ "AGENT" ++ sep ++ "inside" };
+    const distinct_exact = try std.fmt.allocPrint(a, "path:{s}", .{distinct.path});
+    const distinct_raw = try Fixture.raw(a, &.{.{ .source = "../AGENT/inside" }});
+    const native_distinct = try Fixture.raw(a, &.{.{ .source = "..\\AGENT\\inside" }});
+    if (builtin.os.tag == .windows) {
+        try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, distinct_raw, held, true));
+        try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, native_distinct, held, false));
+        try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, distinct_raw, held, false));
+        try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, native_distinct, held, true));
+    } else {
+        const distinct_policy = try Fixture.held(a, distinct_raw, held, true);
+        defer distinct_policy.deinit(a);
+        try Fixture.selected(a, distinct_policy, &.{ distinct, inside }, distinct.path);
+        try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, native_distinct, held, true));
+    }
+    // A genuinely case-sensitive Windows sibling with this folded name
+    // has the pre-existing exact owner-key lane, not a folded identity.
+    const explicit_distinct = try parse(a, try Fixture.raw(a, &.{.{ .source = distinct_exact }}), fixture_base);
+    defer explicit_distinct.deinit(a);
+    try Fixture.selected(a, explicit_distinct, &.{ distinct, inside }, distinct.path);
+    const captured_distinct = try Fixture.held(a, try Fixture.raw(a, &.{.{ .source = distinct_exact }}), held, false);
+    defer captured_distinct.deinit(a);
+    try Fixture.selected(a, captured_distinct, &.{ distinct, inside }, distinct.path);
+
+    const unrelated: packages.Package = .{ .name = "unrelated-profile-prefix", .path = parent ++ sep ++ "AGENT-peer" ++ sep ++ "package" };
+    const unrelated_raw = try Fixture.raw(a, &.{.{ .source = "../AGENT-peer/package" }});
+    const unrelated_policy = try Fixture.held(a, unrelated_raw, held, true);
+    defer unrelated_policy.deinit(a);
+    try Fixture.selected(a, unrelated_policy, &.{ unrelated, distinct, inside }, unrelated.path);
+    if (builtin.os.tag == .windows) {
+        const unrelated_native = try Fixture.held(a, try Fixture.raw(a, &.{.{ .source = "..\\AGENT-peer\\package" }}), held, false);
+        defer unrelated_native.deinit(a);
+        try Fixture.selected(a, unrelated_native, &.{ unrelated, distinct, inside }, unrelated.path);
+    }
+
+    const root_profile = if (builtin.os.tag == .windows) "C:\\agent" else "/agent";
+    const root_held: Fixture.Base = .{ .path = root_profile, .calls = &calls };
+    try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, normal_raw, root_held, true));
+    const refused_base: Fixture.Base = .{ .path = null, .calls = &calls };
+    const before = calls;
+    try t.expectError(error.FixtureHeldBaseDenied, Fixture.held(a, normal_raw, refused_base, true));
+    try t.expectEqual(before + 1, calls);
 }
 
 test "registered local package plan keeps whole project winners and distinct same-name paths" {

@@ -1085,8 +1085,15 @@ const Menu = struct {
         if (self.count == 0) return;
         const row = self.matches[self.pos];
         const existing = edit.current(edit.context, row) orelse "";
-        if (io) |channel| try hintLine(channel, width, "Edit row label | Enter save | Ctrl+U clear | Ctrl+C cancel");
-        switch (try label_field.readWithPickerKeys(a, reader, io, width, existing, if (self.owned_tree_all_toggle) &self.picker_moves else null)) {
+        if (io) |channel| try hintLine(channel, width, if (self.owned_tree_all_toggle and self.tree_escape_timeout_ms != null)
+            "Edit row label | Enter save | Ctrl+U clear | Esc/Ctrl+C cancel"
+        else
+            "Edit row label | Enter save | Ctrl+U clear | Ctrl+C cancel");
+        const answer = if (self.owned_tree_all_toggle)
+            try label_field.readOwnedTree(a, reader, io, width, existing, &self.picker_moves, self.tree_escape_timeout_ms)
+        else
+            try label_field.read(a, reader, io, width, existing);
+        switch (answer) {
             .cancelled, .unchanged => {},
             .rejected => if (io) |channel| try hintLine(channel, width, "Label not changed: invalid or unsupported input."),
             .value => |value| {

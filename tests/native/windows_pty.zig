@@ -741,6 +741,9 @@ fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
     const tree_escape = options.owned_tree_escape;
     if (tree_escape and (proof != null or !driving.isOwnedTreeEscapeFixture(options)))
         return error.InvalidOwnedTreeEscapeFixture;
+    const label_escape = options.owned_tree_label_escape;
+    if (label_escape and (proof != null or !driving.isOwnedTreeLabelEscapeFixture(options)))
+        return error.InvalidOwnedTreeEscapeFixture;
     const transcript_motion = proof == null and driving.isTranscriptMotionFixture(options);
     if (transcript_motion) try driving.checkTranscriptMotionReadinessControls(ctx.io, options);
     const mapped_thinking_runtime = options.mapped_thinking_fixture == .runtime;
@@ -802,8 +805,8 @@ fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
                 if (proc.expired(ctx.io, drive.deadline) or proc.expired(ctx.io, deadline)) return error.PtyStepTimeout;
                 std.debug.print("ConPTY transcript returned composer: cursor={d} captured={d}\n", .{ drive.cursor, capture.items.len });
             }
-            if (tree_escape and (drive.index == 8 or drive.index == 11)) {
-                const expected = if (drive.index == 8) "/tree\r" else "/quit\r";
+            if ((tree_escape and (drive.index == 8 or drive.index == 11)) or (label_escape and drive.index == driving.owned_tree_label_return_stage)) {
+                const expected: []const u8 = if (label_escape) "/session\r" else if (drive.index == 8) "/tree\r" else "/quit\r";
                 if (!std.mem.eql(u8, keys, expected) or drive.cursor > capture.items.len)
                     return error.InvalidOwnedTreeEscapeFixture;
                 const observer_deadline = if (drive.deadline.raw.nanoseconds < deadline.raw.nanoseconds) drive.deadline else deadline;
@@ -906,8 +909,10 @@ fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
                     if (second != 1) return error.InvalidWindowsForkEscapeFixture;
                     std.debug.print("ConPTY fork split CSI prefix held {d}ms before remainder\n", .{elapsed});
                     break :split_fork first + second;
-                } else if (tree_escape and drive.index == 1) split_tree: {
-                    if (!std.mem.eql(u8, keys, "\x1b[A") or drive.offset != 0)
+                } else if ((tree_escape and drive.index == 1) or (label_escape and drive.index == driving.owned_tree_label_split_stage)) split_tree: {
+                    const expected_keys: []const u8 = if (label_escape) driving.owned_tree_label_split_keys else "\x1b[A";
+                    const forbidden_frame: []const u8 = if (label_escape) driving.owned_tree_label_escape_focus else "[3/4] default Filter:";
+                    if (!std.mem.eql(u8, keys, expected_keys) or drive.offset != 0)
                         return error.InvalidOwnedTreeEscapeFixture;
                     const cursor = capture.items.len;
                     if (try writeComposerKeys(input.write.?, keys[0..2]) != 2)
@@ -917,7 +922,8 @@ fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
                     while (!proc.expired(ctx.io, held)) {
                         _ = try drain(ctx, output.read.?, &capture, false);
                         if (std.mem.indexOf(u8, capture.items[cursor..], "session entries") != null or
-                            std.mem.indexOf(u8, capture.items[cursor..], "[3/4] default Filter:") != null or
+                            std.mem.indexOf(u8, capture.items[cursor..], forbidden_frame) != null or
+                            (label_escape and std.mem.indexOf(u8, capture.items[cursor..], "Label saved.") != null) or
                             std.mem.indexOf(u8, capture.items[cursor..], "Branch selected") != null)
                             return error.FixtureIncompleteTreeSequenceChangedView;
                         try Io.sleep(ctx.io, .fromMilliseconds(2), .awake);
@@ -927,10 +933,10 @@ fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
                         return error.PtyStepTimeout;
                     const elapsed = Io.Timestamp.now(ctx.io, .awake).toMilliseconds() - started;
                     if (elapsed < 75) return error.FixtureIncompleteTreeSequenceChangedView;
-                    if (try writeComposerKeys(input.write.?, keys[2..]) != 1)
-                        return error.InvalidOwnedTreeEscapeFixture;
-                    std.debug.print("ConPTY tree split CSI prefix held {d}ms before remainder\n", .{elapsed});
-                    break :split_tree 3;
+                    const suffix = try writeComposerKeys(input.write.?, keys[2..]);
+                    if (suffix != keys.len - 2) return error.InvalidOwnedTreeEscapeFixture;
+                    if (label_escape) std.debug.print("ConPTY owned tree label split CSI prefix held {d}ms before remainder\n", .{elapsed}) else std.debug.print("ConPTY tree split CSI prefix held {d}ms before remainder\n", .{elapsed});
+                    break :split_tree 2 + suffix;
                 } else if (proof != null and drive.index == 1) split: {
                     // Two real host writes, not a claim about whether the
                     // console host returns two UTF-16 reads to the app.

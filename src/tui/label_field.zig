@@ -133,10 +133,19 @@ pub fn read(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, original: [
     return readWithPickerKeys(a, reader, io, width, original, null);
 }
 
-/// The ordinary owned tree may supply its existing explicit selection F-key
-/// aliases. This does not replace raw Enter/Ctrl+C/EOF, admit Escape timeout,
-/// change literal editing, or grant a general editor/application action.
+/// Existing selector aliases do not replace raw Enter/Ctrl+C/EOF, change
+/// literal editing, or grant a general editor/application action.
 pub fn readWithPickerKeys(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, original: []const u8, aliases: ?*const keymap.PickerMoveBindings) !Result {
+    return readField(a, reader, io, width, original, aliases, null);
+}
+
+/// Only an ordinary owned tree can pass its already admitted bounded Escape
+/// timeout. Shared rename and summary fields continue using read above.
+pub fn readOwnedTree(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, original: []const u8, aliases: *const keymap.PickerMoveBindings, escape_timeout_ms: ?u16) !Result {
+    return readField(a, reader, io, width, original, aliases, escape_timeout_ms);
+}
+
+fn readField(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, original: []const u8, aliases: ?*const keymap.PickerMoveBindings, escape_timeout_ms: ?u16) !Result {
     var field: Field = .{};
     if (original.len > 0 and (!validLabel(original) or containsLogin(original))) {
         // Never show or mutate an imported label this field cannot safely edit.
@@ -179,6 +188,15 @@ pub fn readWithPickerKeys(a: Allocator, reader: *Io.Reader, io: ?Io, width: usiz
             },
             0x08, 0x7f => if (field.at != 0) field.remove(grapheme.previous(field.buf[0..field.len], field.at), field.at),
             0x1b => {
+                if (escape_timeout_ms) |timeout| {
+                    if (io) |channel| switch (try @import("terminal.zig").waitOwnedForkEscapeByte(reader, channel, timeout)) {
+                        .expired => return cancelField(io),
+                        // A buffered or readable sequence (including a split
+                        // CSI or paste prefix) still belongs to the decoder.
+                        // Unavailable input must keep its old EOF/read result.
+                        .readable, .closed_or_unavailable => {},
+                    };
+                }
                 var shortcut: ?keymap.Key = null;
                 const action = editor.escape(reader, &shortcut) catch |err| switch (err) {
                     error.InvalidInput, error.InvalidPaste => {
@@ -273,6 +291,35 @@ test "owned tree label F-key aliases share the reserved submit and cancel valida
         if (result == .value) try t.expectEqualStrings(scenario.value, result.value);
         try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
     }
+}
+
+test "owned tree label Escape readiness preserves decoding paste aliases and unavailable input" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const map = try keymap.Bindings.parse(arena.allocator(), "{\"tui.select.confirm\":\"f6\",\"tui.select.cancel\":\"f7\"}");
+    const f6 = "\x1b[17~";
+    const f7 = "\x1b[18~";
+    for ([_]?u16{ null, 10, 35 }) |timeout| {
+        var complete = Io.Reader.fixed("\x15LABEL-ESC-ONE!\x1b[Dx\x05\x1b[Dy\x05" ++ f6 ++ "Z");
+        const value = try readOwnedTree(t.allocator, &complete, null, 80, "old", &map.picker_moves, timeout);
+        try t.expect(value == .value);
+        defer t.allocator.free(value.value);
+        try t.expectEqualStrings("LABEL-ESC-ONExy!", value.value);
+        try t.expectEqualStrings("Z", complete.buffered());
+        var pasted = Io.Reader.fixed("\x1b[200~/quit\r\x1b" ++ f6 ++ "\x03\x1b[201~" ++ f6 ++ "Z");
+        try t.expect((try readOwnedTree(t.allocator, &pasted, null, 80, "old", &map.picker_moves, timeout)) == .rejected);
+        try t.expectEqualStrings("Z", pasted.buffered());
+        var cancelled = Io.Reader.fixed("\x15discard" ++ f7 ++ "Z");
+        try t.expect((try readOwnedTree(t.allocator, &cancelled, null, 80, "old", &map.picker_moves, timeout)) == .cancelled);
+        try t.expectEqualStrings("Z", cancelled.buffered());
+        // Without an owned terminal channel there is no timeout witness.
+        // EOF after a partial sequence must never become cancellation.
+        var unavailable = Io.Reader.fixed("\x1b");
+        try t.expectError(error.EndOfStream, readOwnedTree(t.allocator, &unavailable, null, 80, "old", &map.picker_moves, timeout));
+    }
+    var legacy = Io.Reader.fixed("\x1b");
+    try t.expectError(error.EndOfStream, read(t.allocator, &legacy, null, 80, "old"));
 }
 
 test "label field edits one UTF-8 grapheme without dispatching text" {
