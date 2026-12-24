@@ -3785,9 +3785,15 @@ test "trusted autoload-false package delta only subtracts retained typed persona
         threadlocal var deny_packages = false;
         threadlocal var package_attempts: usize = 0;
         threadlocal var unselected_attempts: usize = 0;
+        threadlocal var kept_attempts: usize = 0;
+        threadlocal var deny_keep = false;
 
         fn blocked(path: []const u8) bool {
             const leaf = std.fs.path.basename(path);
+            if (eq(leaf, "delta-keep.md") or eq(leaf, "delta-keep-skill.md")) {
+                kept_attempts += 1;
+                if (deny_keep) return true;
+            }
             if (eq(leaf, "delta-unselected.md")) {
                 unselected_attempts += 1;
                 return true;
@@ -3805,8 +3811,8 @@ test "trusted autoload-false package delta only subtracts retained typed persona
 
         fn member(path: []const u8) ?Mark {
             const leaf = std.fs.path.basename(path);
-            if (eq(leaf, "delta-drop-skill.md")) return .drop_skill;
-            if (eq(leaf, "delta-drop.md")) return .drop_prompt;
+            if (eq(leaf, "delta-drop-skill.md") or eq(leaf, "delta-drop-extra-skill.md")) return .drop_skill;
+            if (eq(leaf, "delta-drop.md") or eq(leaf, "delta-drop-extra.md")) return .drop_prompt;
             if (eq(leaf, "delta-registry-denied.md")) return .stored_deny;
             return null;
         }
@@ -3816,6 +3822,8 @@ test "trusted autoload-false package delta only subtracts retained typed persona
             deny_packages = false;
             package_attempts = 0;
             unselected_attempts = 0;
+            kept_attempts = 0;
+            deny_keep = false;
             stats = .{ 0, 0, 0 };
             opens = .{ 0, 0, 0 };
         }
@@ -3855,13 +3863,15 @@ test "trusted autoload-false package delta only subtracts retained typed persona
     try tmp.dir.createDirPath(plain, "unregistered");
     try Fixture.write(tmp.dir, "shared/skills/delta-keep-skill.md", "---\ndescription: kept skill\n---\nfictional");
     try Fixture.write(tmp.dir, "shared/skills/delta-drop-skill.md", "---\ndescription: dropped skill\n---\nfictional");
+    try Fixture.write(tmp.dir, "shared/skills/delta-drop-extra-skill.md", "---\ndescription: extra dropped skill\n---\nfictional");
     try Fixture.write(tmp.dir, "shared/prompts/delta-keep.md", "kept fictional prompt");
     try Fixture.write(tmp.dir, "shared/prompts/delta-drop.md", "otherwise admitted prompt");
+    try Fixture.write(tmp.dir, "shared/prompts/delta-drop-extra.md", "otherwise admitted extra prompt");
     try Fixture.write(tmp.dir, "shared/prompts/delta-registry-denied.md", "Owner-disabled fictional prompt.");
     try Fixture.write(tmp.dir, "shared/prompts/delta-unselected.md", "Never selected by the fictional personal profile.");
     const manifest =
-        "{\"name\":\"delta-fixture\",\"pi\":{\"skills\":[\"skills/delta-keep-skill.md\",\"./skills/delta-drop-skill.md\"]," ++
-        "\"prompts\":[\"prompts/delta-keep.md\",\"prompts/delta-drop.md\",\"prompts/delta-registry-denied.md\",\"prompts/delta-unselected.md\"]}}";
+        "{\"name\":\"delta-fixture\",\"pi\":{\"skills\":[\"skills/delta-keep-skill.md\",\"./skills/delta-drop-skill.md\",\"skills/delta-drop-extra-skill.md\"]," ++
+        "\"prompts\":[\"prompts/delta-keep.md\",\"prompts/delta-drop.md\",\"prompts/delta-registry-denied.md\",\"prompts/delta-unselected.md\",\"prompts/delta-drop-extra.md\"]}}";
     try Fixture.write(tmp.dir, "shared/package.json", manifest);
     const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
     const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
@@ -3986,7 +3996,7 @@ test "trusted autoload-false package delta only subtracts retained typed persona
     const invalid = try Fixture.settings(a, identity, null, &.{"+prompts/delta-drop.md"});
     const raw_invalid = try Fixture.settings(a, shared, null, &.{"+prompts/delta-drop.md"});
     const raw_bang = try Fixture.settings(a, shared, null, &.{"!prompts/delta-unselected.md"});
-    const malformed_bang = try Fixture.settings(a, shared, null, &.{"!prompts/*.md"});
+    const malformed_bang = try Fixture.settings(a, shared, null, &.{"!prompts/**.md"});
     const bang_duplicate = try Fixture.settings(a, shared, null, &.{ "!prompts/delta-drop.md", "-./prompts/delta-drop.md" });
     const bang_duplicate_reverse = try Fixture.settings(a, shared, &.{ "-skills/delta-drop-skill.md", "!./skills/delta-drop-skill.md" }, null);
     const bang_unknown = try Fixture.settings(a, unregistered, null, &.{"!prompts/delta-drop.md"});
@@ -4085,6 +4095,92 @@ test "trusted autoload-false package delta only subtracts retained typed persona
     try t.expectEqualStrings(profile_policy, try tmp.dir.readFileAlloc(plain, "profile/settings.json", a, .limited(16 * 1024)));
     try t.expectEqualStrings("[]", try tmp.dir.readFileAlloc(plain, "work/.pi/packages.json", a, .limited(16 * 1024)));
     try t.expectEqualStrings(bang_delta, try tmp.dir.readFileAlloc(plain, project_settings, a, .limited(16 * 1024)));
+
+    // A multi-hit wildcard is only a subtraction from the already explicit
+    // owner list. The additional synthetic files are declared and retained
+    // here, while the existing manifest-only unselected file stays denied.
+    const wildcard_owner = try std.json.Stringify.valueAlloc(a, .{ .packages = [_]Typed{.{
+        .source = identity,
+        .skills = &.{ "skills/delta-keep-skill.md", "skills/delta-drop-skill.md", "skills/delta-drop-extra-skill.md" },
+        .prompts = &.{ "prompts/delta-keep.md", "prompts/delta-drop.md", "prompts/delta-drop-extra.md", "prompts/delta-registry-denied.md" },
+    }} }, .{});
+    try Fixture.write(tmp.dir, "profile/settings.json", wildcard_owner);
+    const wildcard = try Fixture.settings(a, shared, &.{"!skills/delta-drop*.md"}, &.{ "!./prompts/delta-drop*.md", "-prompts/delta-registry-denied.md" });
+    try Fixture.write(tmp.dir, project_settings, wildcard);
+    for ([_]bool{ false, true }) |trusted| {
+        Probe.begin(false);
+        opts.trusted = trusted;
+        opts.project_package_member_filters = !trusted;
+        var inert = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+        defer inert.deinit();
+        try t.expectEqual(@as(usize, 3), inert.found.len);
+        try t.expectEqual(@as(usize, 6), inert.commands.len);
+        try t.expectEqualStrings("otherwise admitted extra prompt", (try inert.expand(a, "/delta-drop-extra", "offline", "fixture")).?);
+        try t.expectEqual([3]usize{ 2, 2, 0 }, Probe.opens);
+        try t.expectEqual(@as(usize, 0), Probe.unselected_attempts);
+    }
+    opts.project_package_member_filters = true;
+    const prefixed_wildcard = try Fixture.settings(a, identity, &.{"!./skills/delta-drop*.md"}, &.{ "-prompts/delta-registry-denied.md", "!prompts/delta-drop*.md" });
+    for ([_][]const u8{ wildcard, prefixed_wildcard }) |policy| {
+        try Fixture.write(tmp.dir, project_settings, policy);
+        Probe.begin(true);
+        var narrowed = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+        defer narrowed.deinit();
+        try Fixture.check(a, &narrowed, true);
+        try t.expect((try narrowed.expand(a, "/delta-drop-extra", "offline", "fixture")) == null);
+        try Probe.expectNone();
+        try t.expect(Probe.kept_attempts > 0 and Probe.package_attempts > 0);
+    }
+    for ([_]struct { skill_list: ?[]const []const u8 = null, prompt_list: ?[]const []const u8 = null, failure: anyerror }{
+        .{ .prompt_list = &.{"!prompts/delta-unselected*.md"}, .failure = error.InvalidPackagePromptFilter },
+        .{ .prompt_list = &.{"!PROMPTS/delta-drop*.md"}, .failure = error.InvalidPackagePromptFilter },
+        .{ .prompt_list = &.{"!prompts/delta-**.md"}, .failure = error.InvalidPackagePromptPath },
+        .{ .prompt_list = &.{ "!prompts/delta-drop*.md", "-./prompts/delta-drop.md" }, .failure = error.DuplicatePackagePromptPath },
+        .{ .prompt_list = &.{ "-prompts/delta-drop.md", "!./prompts/delta-drop*.md" }, .failure = error.DuplicatePackagePromptPath },
+        .{ .skill_list = &.{ "!skills/delta-drop*.md", "!skills/*extra-skill.md" }, .failure = error.DuplicatePackageSkillPath },
+        .{ .skill_list = &.{ "!./skills/delta-drop-extra-skill.md", "!skills/delta-drop*.md" }, .failure = error.DuplicatePackageSkillPath },
+    }) |attempt| {
+        try Fixture.write(tmp.dir, project_settings, try Fixture.settings(a, shared, attempt.skill_list, attempt.prompt_list));
+        Probe.begin(true);
+        Probe.deny_packages = true;
+        try t.expectError(attempt.failure, Snapshot.load(t.allocator, io, cwd, profile, opts));
+        try Probe.expectNone();
+        try t.expectEqual(@as(usize, 0), Probe.package_attempts + Probe.kept_attempts);
+        try Fixture.check(a, &recovered, true);
+    }
+    // Full Markdown subtraction still validates the original package
+    // manifest identity, but must never probe any selected/denied leaf.
+    const all_removed = try Fixture.settings(a, shared, &.{"!skills/*.md"}, &.{"!prompts/*.md"});
+    try Fixture.write(tmp.dir, project_settings, all_removed);
+    Probe.begin(true);
+    Probe.deny_keep = true;
+    {
+        var exhausted = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+        defer exhausted.deinit();
+        try t.expectEqual(@as(usize, 0), exhausted.found.len);
+        try t.expectEqual(@as(usize, 0), exhausted.commands.len);
+    }
+    try Probe.expectNone();
+    try t.expectEqual(@as(usize, 0), Probe.kept_attempts);
+    try t.expect(Probe.package_attempts > 0);
+    try Fixture.write(tmp.dir, "shared/package.json", "{\"name\":\"changed-fixture\",\"pi\":{}}");
+    Probe.begin(true);
+    Probe.deny_keep = true;
+    try t.expectError(error.PackageNameChanged, Snapshot.load(t.allocator, io, cwd, profile, opts));
+    try Probe.expectNone();
+    try t.expectEqual(@as(usize, 0), Probe.kept_attempts);
+    try Fixture.write(tmp.dir, "shared/package.json", manifest);
+    try Fixture.write(tmp.dir, project_settings, wildcard);
+    Probe.begin(true);
+    var wildcard_recovered = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+    defer wildcard_recovered.deinit();
+    try Fixture.check(a, &wildcard_recovered, true);
+    try t.expect((try wildcard_recovered.expand(a, "/delta-drop-extra", "offline", "fixture")) == null);
+    try Probe.expectNone();
+    try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, "profile/packages.json", a, .limited(16 * 1024)));
+    try t.expectEqualStrings(wildcard_owner, try tmp.dir.readFileAlloc(plain, "profile/settings.json", a, .limited(16 * 1024)));
+    try t.expectEqualStrings("[]", try tmp.dir.readFileAlloc(plain, "work/.pi/packages.json", a, .limited(16 * 1024)));
+    try t.expectEqualStrings(wildcard, try tmp.dir.readFileAlloc(plain, project_settings, a, .limited(16 * 1024)));
 }
 
 test "held explicit prompt leaf uses its exact byte cap without widening the shared ordinary reader" {

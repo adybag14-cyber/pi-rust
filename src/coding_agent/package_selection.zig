@@ -3157,15 +3157,15 @@ test "held personal bang subtractions require exact retained typed members in ev
         try t.expectError(error.InvalidPackagePaletteFilter, Fixture.combined(a, value, cwd, base, plan, true));
         try t.expectError(error.InvalidPackagePaletteFilter, Fixture.colors(a, value, cwd, base, plan));
     }
-    for ([_][]const u8{ "!skills/*.md", "!././skills/drop.md", "!../skills/drop.md" }) |member| {
+    for ([_][]const u8{ "!skills/**.md", "!././skills/drop.md", "!../skills/drop.md" }) |member| {
         const value = try Fixture.settings(a, .{ .source = source, .skills = &.{member} });
         try t.expectError(error.InvalidPackageSkillPath, Fixture.combined(a, value, cwd, base, plan, false));
     }
-    for ([_][]const u8{ "!prompts/*.md", "!././prompts/drop.md", "!../prompts/drop.md" }) |member| {
+    for ([_][]const u8{ "!prompts/**.md", "!././prompts/drop.md", "!../prompts/drop.md" }) |member| {
         const value = try Fixture.settings(a, .{ .source = source, .prompts = &.{member} });
         try t.expectError(error.InvalidPackagePromptPath, Fixture.combined(a, value, cwd, base, plan, false));
     }
-    for ([_][]const u8{ "!themes/*.json", "!././themes/drop.json", "!../themes/drop.json" }) |member| {
+    for ([_][]const u8{ "!themes/**.json", "!././themes/drop.json", "!../themes/drop.json" }) |member| {
         const value = try Fixture.settings(a, .{ .source = source, .themes = &.{member} });
         try t.expectError(error.InvalidPackagePalettePath, Fixture.combined(a, value, cwd, base, plan, true));
         try t.expectError(error.InvalidPackagePalettePath, Fixture.colors(a, value, cwd, base, plan));
@@ -3243,6 +3243,248 @@ test "held personal bang subtractions require exact retained typed members in ev
     try t.expectError(error.InvalidPackagePromptFilter, Fixture.combined(a, prompt_delta, cwd, base, empty, false));
     try t.expectError(error.InvalidPackagePaletteFilter, Fixture.combined(a, palette_delta, cwd, base, empty, true));
     try t.expectError(error.InvalidPackagePaletteFilter, Fixture.colors(a, palette_delta, cwd, base, empty));
+}
+
+test "held personal final filename wildcards expand only inherited typed members" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sep = std.fs.path.sep_str;
+    const cwd = fixture_base ++ sep ++ "work";
+    const base = cwd ++ sep ++ ".pi";
+    const personal: packages.Package = .{ .name = "personal", .path = fixture_base ++ sep ++ "personal" };
+    const source = try std.fmt.allocPrint(a, "path:{s}", .{personal.path});
+    // Interleave two matching names with a case-distinct leaf, a nested
+    // sibling, and a same basename under a different literal parent.
+    const skills = [_][]const u8{ "skills/keep.md", "skills/pick.md", "skills/Pick-case.md", "skills/pick-two.md", "skills/nested/pick.md", "other/pick.md" };
+    const prompts = [_][]const u8{ "prompts/keep.md", "prompts/pick.md", "prompts/Pick-case.md", "prompts/pick-two.md", "prompts/nested/pick.md", "other/pick.md" };
+    const themes = [_][]const u8{ "themes/keep.json", "themes/pick.json", "themes/Pick-case.json", "themes/pick-two.json", "themes/nested/pick.json", "other/pick.json" };
+    const plan: RegisteredPlan = .{
+        .user = &.{personal},
+        .personal_filters = &.{.{ .path = personal.path, .skill_members = &skills, .prompt_members = &prompts, .members = &themes, .exact_registry_path = true }},
+    };
+    const Fixture = struct {
+        const Entry = struct {
+            source: []const u8,
+            autoload: bool = false,
+            skills: ?[]const []const u8 = null,
+            prompts: ?[]const []const u8 = null,
+            themes: ?[]const []const u8 = null,
+        };
+
+        fn settings(alloc: Allocator, entry: Entry) !std.json.Value {
+            const raw = try std.json.Stringify.valueAlloc(alloc, .{ .packages = [_]Entry{entry} }, .{ .emit_null_optional_fields = false });
+            return std.json.parseFromSliceLeaky(std.json.Value, alloc, raw, .{});
+        }
+
+        fn combined(alloc: Allocator, value: std.json.Value, work: []const u8, scope: ?[]const u8, selected: RegisteredPlan, palettes: bool) !ProjectPackagePolicies {
+            return compileProjectPackagePolicyWithPlan(alloc, value, work, selected.project, selected.user, palettes, scope, selected);
+        }
+
+        fn colors(alloc: Allocator, value: std.json.Value, work: []const u8, scope: ?[]const u8, selected: RegisteredPlan) !ProjectPaletteFilters {
+            return projectPaletteFilterProjection(alloc, value, work, scope, selected.project, selected);
+        }
+
+        fn equalNames(expected: []const []const u8, actual: []const []const u8) !void {
+            try t.expectEqual(expected.len, actual.len);
+            for (expected, actual) |want, got| try t.expectEqualStrings(want, got);
+        }
+    };
+
+    for ([_][]const u8{ source, personal.path }) |identity| {
+        for ([_][]const u8{ "!", "!./" }) |marker| {
+            const skill_pattern = try std.fmt.allocPrint(a, "{s}skills/pick*.md", .{marker});
+            const prompt_pattern = try std.fmt.allocPrint(a, "{s}prompts/pick*.md", .{marker});
+            const theme_pattern = try std.fmt.allocPrint(a, "{s}themes/pick*.json", .{marker});
+            const value = try Fixture.settings(a, .{ .source = identity, .skills = &.{skill_pattern}, .prompts = &.{prompt_pattern}, .themes = &.{theme_pattern} });
+            const policy = try Fixture.combined(a, value, cwd, base, plan, true);
+            try t.expectEqual(@as(usize, 0), policy.installed.len);
+            try t.expectEqual(@as(usize, 1), policy.personal.len);
+            try t.expectEqualStrings(personal.path, policy.personal[0].path);
+            try Fixture.equalNames(&.{ skills[1], skills[3] }, policy.personalDenials(personal.path).skills);
+            try Fixture.equalNames(&.{ prompts[1], prompts[3] }, policy.personalDenials(personal.path).prompts);
+            const colors = (try Fixture.colors(a, value, cwd, base, plan)).forPersonalPath(plan, personal.path).?;
+            try Fixture.equalNames(&.{ themes[0], themes[2], themes[4], themes[5] }, colors);
+            try Fixture.equalNames(&themes, plan.personalPaletteMembers(personal.path).?);
+            const markdown = try Fixture.settings(a, .{ .source = identity, .skills = &.{skill_pattern}, .prompts = &.{prompt_pattern} });
+            const md = try Fixture.combined(a, markdown, cwd, base, plan, false);
+            try Fixture.equalNames(&.{ skills[1], skills[3] }, md.personalDenials(personal.path).skills);
+            try Fixture.equalNames(&.{ prompts[1], prompts[3] }, md.personalDenials(personal.path).prompts);
+        }
+    }
+
+    // A disjoint exact minus retains its old semantics in either order.
+    for ([_]bool{ false, true }) |reverse| {
+        const skill_rules: [2][]const u8 = if (reverse) .{ "-skills/keep.md", "!./skills/pick*.md" } else .{ "!skills/pick*.md", "-./skills/keep.md" };
+        const prompt_rules: [2][]const u8 = if (reverse) .{ "-prompts/keep.md", "!./prompts/pick*.md" } else .{ "!prompts/pick*.md", "-./prompts/keep.md" };
+        const theme_rules: [2][]const u8 = if (reverse) .{ "-themes/keep.json", "!./themes/pick*.json" } else .{ "!themes/pick*.json", "-./themes/keep.json" };
+        const value = try Fixture.settings(a, .{ .source = source, .skills = &skill_rules, .prompts = &prompt_rules, .themes = &theme_rules });
+        const denied = (try Fixture.combined(a, value, cwd, base, plan, true)).personalDenials(personal.path);
+        const expected_skills: [3][]const u8 = if (reverse) .{ skills[0], skills[1], skills[3] } else .{ skills[1], skills[3], skills[0] };
+        const expected_prompts: [3][]const u8 = if (reverse) .{ prompts[0], prompts[1], prompts[3] } else .{ prompts[1], prompts[3], prompts[0] };
+        try Fixture.equalNames(&expected_skills, denied.skills);
+        try Fixture.equalNames(&expected_prompts, denied.prompts);
+        const colors = (try Fixture.colors(a, value, cwd, base, plan)).forPersonalPath(plan, personal.path).?;
+        try Fixture.equalNames(&.{ themes[2], themes[4], themes[5] }, colors);
+    }
+    const exact_nested = try Fixture.settings(a, .{ .source = source, .skills = &.{"!skills/nested/pick*.md"}, .prompts = &.{"!prompts/nested/pick*.md"}, .themes = &.{"!themes/nested/pick*.json"} });
+    const nested = (try Fixture.combined(a, exact_nested, cwd, base, plan, true)).personalDenials(personal.path);
+    try Fixture.equalNames(&.{skills[4]}, nested.skills);
+    try Fixture.equalNames(&.{prompts[4]}, nested.prompts);
+    try Fixture.equalNames(&.{ themes[0], themes[1], themes[2], themes[3], themes[5] }, (try Fixture.colors(a, exact_nested, cwd, base, plan)).forPersonalPath(plan, personal.path).?);
+
+    // Every overlap is ambiguous in the subtract-only personal lane: a
+    // second wildcard, another literal bang, or a legacy exact minus.
+    const Overlap = struct { skill: []const u8, prompt: []const u8, theme: []const u8 };
+    for ([_]Overlap{
+        .{ .skill = "!./skills/pick*.md", .prompt = "!./prompts/pick*.md", .theme = "!./themes/pick*.json" },
+        .{ .skill = "!skills/*two.md", .prompt = "!prompts/*two.md", .theme = "!themes/*two.json" },
+        .{ .skill = "!./skills/pick.md", .prompt = "!./prompts/pick.md", .theme = "!./themes/pick.json" },
+        .{ .skill = "-./skills/pick-two.md", .prompt = "-./prompts/pick-two.md", .theme = "-./themes/pick-two.json" },
+    }) |overlap| {
+        for ([_]bool{ false, true }) |reverse| {
+            const skill_rules: [2][]const u8 = if (reverse) .{ overlap.skill, "!skills/pick*.md" } else .{ "!skills/pick*.md", overlap.skill };
+            const prompt_rules: [2][]const u8 = if (reverse) .{ overlap.prompt, "!prompts/pick*.md" } else .{ "!prompts/pick*.md", overlap.prompt };
+            const theme_rules: [2][]const u8 = if (reverse) .{ overlap.theme, "!themes/pick*.json" } else .{ "!themes/pick*.json", overlap.theme };
+            const skill_value = try Fixture.settings(a, .{ .source = source, .skills = &skill_rules });
+            const prompt_value = try Fixture.settings(a, .{ .source = source, .prompts = &prompt_rules });
+            const theme_value = try Fixture.settings(a, .{ .source = source, .themes = &theme_rules });
+            try t.expectError(error.DuplicatePackageSkillPath, Fixture.combined(a, skill_value, cwd, base, plan, false));
+            try t.expectError(error.DuplicatePackagePromptPath, Fixture.combined(a, prompt_value, cwd, base, plan, false));
+            try t.expectError(error.DuplicatePackagePalettePath, Fixture.combined(a, theme_value, cwd, base, plan, true));
+            try t.expectError(error.DuplicatePackagePalettePath, Fixture.colors(a, theme_value, cwd, base, plan));
+        }
+    }
+
+    inline for ([_]InstalledProjectMemberKind{ .skill, .prompt, .palette }) |kind| {
+        const parent = switch (kind) {
+            .skill => "skills",
+            .prompt => "prompts",
+            .palette => "themes",
+        };
+        const upper_parent = switch (kind) {
+            .skill => "SKILLS",
+            .prompt => "PROMPTS",
+            .palette => "THEMES",
+        };
+        const suffix = if (kind == .palette) ".json" else ".md";
+        const wrong_suffix = if (kind == .palette) ".md" else ".json";
+        const invalid = switch (kind) {
+            .skill => error.InvalidPackageSkillFilter,
+            .prompt => error.InvalidPackagePromptFilter,
+            .palette => error.InvalidPackagePaletteFilter,
+        };
+        const path_error = switch (kind) {
+            .skill => error.InvalidPackageSkillPath,
+            .prompt => error.InvalidPackagePromptPath,
+            .palette => error.InvalidPackagePalettePath,
+        };
+        const malformed = [_][]const u8{
+            "!" ++ parent ++ "/**" ++ suffix,
+            "!./" ++ parent ++ "/a*b*" ++ suffix,
+            "!" ++ parent ++ "/*/pick" ++ suffix,
+            "!" ++ parent ++ "/pick?*" ++ suffix,
+            "!" ++ parent ++ "/pick*" ++ wrong_suffix,
+            "!*.md",
+            "!./*" ++ suffix,
+            "!././" ++ parent ++ "/pick*" ++ suffix,
+            "!" ++ parent ++ "/../pick*" ++ suffix,
+            "!" ++ parent ++ "\\pick*" ++ suffix,
+            "-" ++ parent ++ "/pick*" ++ suffix,
+        };
+        for (malformed) |member| {
+            const single = [_][]const u8{member};
+            var entry: Fixture.Entry = .{ .source = source };
+            switch (kind) {
+                .skill => entry.skills = &single,
+                .prompt => entry.prompts = &single,
+                .palette => entry.themes = &single,
+            }
+            const value = try Fixture.settings(a, entry);
+            try t.expectError(path_error, Fixture.combined(a, value, cwd, base, plan, kind == .palette));
+            if (kind == .palette) try t.expectError(path_error, Fixture.colors(a, value, cwd, base, plan));
+        }
+        // Byte-exact matching on both platforms, and no implicit defaults.
+        for ([_][]const u8{ "!" ++ upper_parent ++ "/pick*" ++ suffix, "!" ++ parent ++ "/PICK*" ++ suffix, "!" ++ parent ++ "/absent*" ++ suffix, "+" ++ parent ++ "/pick*" ++ suffix }) |member| {
+            const single = [_][]const u8{member};
+            var entry: Fixture.Entry = .{ .source = source };
+            switch (kind) {
+                .skill => entry.skills = &single,
+                .prompt => entry.prompts = &single,
+                .palette => entry.themes = &single,
+            }
+            const value = try Fixture.settings(a, entry);
+            try t.expectError(invalid, Fixture.combined(a, value, cwd, base, plan, kind == .palette));
+            if (kind == .palette) try t.expectError(invalid, Fixture.colors(a, value, cwd, base, plan));
+        }
+
+        var entry: Fixture.Entry = .{ .source = source };
+        const pattern = "!" ++ parent ++ "/pick*" ++ suffix;
+        switch (kind) {
+            .skill => entry.skills = &.{pattern},
+            .prompt => entry.prompts = &.{pattern},
+            .palette => entry.themes = &.{pattern},
+        }
+        const value = try Fixture.settings(a, entry);
+        for ([_]?[]const u8{ null, cwd, base ++ "-wrong" }) |scope| {
+            try t.expectError(invalid, Fixture.combined(a, value, cwd, scope, plan, kind == .palette));
+            if (kind == .palette) try t.expectError(invalid, Fixture.colors(a, value, cwd, scope, plan));
+        }
+        var untyped = plan;
+        untyped.personal_filters = &.{};
+        var withheld = plan;
+        withheld.user = &.{};
+        var disabled = personal;
+        disabled.skills_enabled = false;
+        disabled.prompts_enabled = false;
+        var shadowed = withheld;
+        shadowed.project = &.{disabled};
+        var empty = plan;
+        empty.personal_filters = &.{.{ .path = personal.path, .skill_members = &.{}, .prompt_members = &.{}, .members = &.{}, .exact_registry_path = true }};
+        for ([_]struct { selected: RegisteredPlan, failure: anyerror }{
+            .{ .selected = untyped, .failure = error.ProjectPackageDeltaRequiresTypedMembers },
+            .{ .selected = withheld, .failure = error.UnboundPersonalPackageDelta },
+            .{ .selected = shadowed, .failure = error.UnsupportedProjectPackageMemberField },
+            .{ .selected = empty, .failure = invalid },
+        }) |attempt| {
+            try t.expectError(attempt.failure, Fixture.combined(a, value, cwd, base, attempt.selected, kind == .palette));
+            if (kind == .palette) try t.expectError(attempt.failure, Fixture.colors(a, value, cwd, base, attempt.selected));
+        }
+    }
+
+    // Cap the expanded literal denial list, not just the number of patterns.
+    // The prior unmatched Markdown minus remains valid if capacity allows.
+    var full_skills: [packages.max_skill_members][]const u8 = undefined;
+    var full_prompts: [packages.max_prompt_members][]const u8 = undefined;
+    var full_themes: [packages.max_palette_declarations][]const u8 = undefined;
+    for (&full_skills, 0..) |*member, index| member.* = try std.fmt.allocPrint(a, "skills/bounded-{d}.md", .{index});
+    for (&full_prompts, 0..) |*member, index| member.* = try std.fmt.allocPrint(a, "prompts/bounded-{d}.md", .{index});
+    for (&full_themes, 0..) |*member, index| member.* = try std.fmt.allocPrint(a, "themes/bounded-{d}.json", .{index});
+    var full = plan;
+    full.personal_filters = &.{.{ .path = personal.path, .skill_members = &full_skills, .prompt_members = &full_prompts, .members = &full_themes, .exact_registry_path = true }};
+    const whole = try Fixture.settings(a, .{ .source = source, .skills = &.{"!skills/bounded-*.md"}, .prompts = &.{"!prompts/bounded-*.md"}, .themes = &.{"!themes/bounded-*.json"} });
+    const full_denied = (try Fixture.combined(a, whole, cwd, base, full, true)).personalDenials(personal.path);
+    try Fixture.equalNames(&full_skills, full_denied.skills);
+    try Fixture.equalNames(&full_prompts, full_denied.prompts);
+    try t.expectEqual(@as(usize, 0), (try Fixture.colors(a, whole, cwd, base, full)).forPersonalPath(full, personal.path).?.len);
+    try Fixture.equalNames(&full_themes, full.personalPaletteMembers(personal.path).?);
+    for ([_]bool{ false, true }) |reverse| {
+        const skill_rules: [2][]const u8 = if (reverse) .{ "-skills/unlisted.md", "!skills/bounded-*.md" } else .{ "!skills/bounded-*.md", "-skills/unlisted.md" };
+        const prompt_rules: [2][]const u8 = if (reverse) .{ "-prompts/unlisted.md", "!prompts/bounded-*.md" } else .{ "!prompts/bounded-*.md", "-prompts/unlisted.md" };
+        const skill_value = try Fixture.settings(a, .{ .source = source, .skills = &skill_rules });
+        const prompt_value = try Fixture.settings(a, .{ .source = source, .prompts = &prompt_rules });
+        try t.expectError(error.InvalidPackageSkillFilter, Fixture.combined(a, skill_value, cwd, base, full, false));
+        try t.expectError(error.InvalidPackagePromptFilter, Fixture.combined(a, prompt_value, cwd, base, full, false));
+        var spare = full;
+        spare.personal_filters = &.{.{ .path = personal.path, .skill_members = full_skills[0 .. full_skills.len - 1], .prompt_members = full_prompts[0 .. full_prompts.len - 1], .members = &full_themes, .exact_registry_path = true }};
+        const remaining = (try Fixture.combined(a, skill_value, cwd, base, spare, false)).personalDenials(personal.path).skills;
+        try t.expectEqual(full_skills.len, remaining.len);
+        try t.expectEqualStrings("skills/unlisted.md", remaining[if (reverse) 0 else remaining.len - 1]);
+        const remaining_prompts = (try Fixture.combined(a, prompt_value, cwd, base, spare, false)).personalDenials(personal.path).prompts;
+        try t.expectEqual(full_prompts.len, remaining_prompts.len);
+        try t.expectEqualStrings("prompts/unlisted.md", remaining_prompts[if (reverse) 0 else remaining_prompts.len - 1]);
+    }
 }
 
 test "registered local package plan keeps whole project winners and distinct same-name paths" {
