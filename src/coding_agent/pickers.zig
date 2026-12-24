@@ -92,6 +92,35 @@ fn settlePickerStatus(status: anytype, outcome: anyerror!?usize) !?usize {
     }
 }
 
+test "picker settled status is never emitted after fatal terminal restoration" {
+    const t = std.testing;
+    const Status = struct {
+        restores: usize = 0,
+
+        fn restoreSettled(self: *@This()) void {
+            self.restores += 1;
+        }
+    };
+    for ([_]struct { outcome: anyerror!?usize, writes: usize }{
+        .{ .outcome = 2, .writes = 1 },
+        .{ .outcome = null, .writes = 1 },
+        .{ .outcome = error.ReadFailed, .writes = 1 },
+        .{ .outcome = error.WriteFailed, .writes = 1 },
+        .{ .outcome = error.PickerUnavailable, .writes = 1 },
+        .{ .outcome = error.TerminalRestoreFailed, .writes = 0 },
+    }) |scenario| {
+        var status: Status = .{};
+        const result = settlePickerStatus(@as(?*Status, &status), scenario.outcome);
+        if (scenario.outcome) |selected| {
+            try t.expectEqual(selected, try result);
+        } else |err| {
+            try t.expectError(err, result);
+        }
+        try t.expectEqual(scenario.writes, status.restores);
+    }
+    try t.expectError(error.TerminalRestoreFailed, settlePickerStatus(@as(?*Status, null), error.TerminalRestoreFailed));
+}
+
 fn selectTracked(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: picker.Layout, bindings: picker.PickerKeys, cancelled: ?*bool) !?usize {
     if (cancelled) |receipt| {
         return switch (try picker.selectMenuWithOwnedCancel(ctx.gpa, ctx.io, reader, title, labels, initial, layout, bindings)) {

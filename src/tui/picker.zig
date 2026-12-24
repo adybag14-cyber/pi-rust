@@ -2496,6 +2496,115 @@ fn runPickerTerminal(keyboard: anytype, ui: anytype, wants_mouse: bool) !?usize 
     return choice;
 }
 
+test "shared picker restores once after body and mouse failures with fatal precedence" {
+    const t = std.testing;
+    const Event = enum { paint, enable_mouse, choose, disable_mouse, restore, finish };
+    const Mode = enum { normal, paint_failed, enable_failed, read_failed, nested_fatal };
+    const Trace = struct {
+        events: [8]Event = undefined,
+        len: usize = 0,
+
+        fn record(self: *@This(), event: Event) void {
+            self.events[self.len] = event;
+            self.len += 1;
+        }
+    };
+    const FakeKeyboard = struct {
+        trace: *Trace,
+        fails: bool,
+
+        fn restore(self: @This()) !void {
+            self.trace.record(.restore);
+            if (self.fails) return error.FictionalTerminalRestoreFailed;
+        }
+    };
+    const Fixture = struct {
+        trace: *Trace,
+        mode: Mode,
+        selected: ?usize,
+        cleanup_fails: bool,
+        finish_fails: bool,
+
+        fn paint(self: *@This()) !void {
+            self.trace.record(.paint);
+            if (self.mode == .paint_failed) return error.WriteFailed;
+        }
+
+        fn enableMouse(self: *@This()) !void {
+            self.trace.record(.enable_mouse);
+            if (self.mode == .enable_failed) return error.WriteFailed;
+        }
+
+        fn choose(self: *@This()) !?usize {
+            self.trace.record(.choose);
+            if (self.mode == .read_failed) return error.ReadFailed;
+            if (self.mode == .nested_fatal) return error.TerminalRestoreFailed;
+            return self.selected;
+        }
+
+        fn disableMouse(self: *@This()) !void {
+            self.trace.record(.disable_mouse);
+            if (self.cleanup_fails) return error.WriteFailed;
+        }
+
+        fn finish(self: *@This()) !void {
+            self.trace.record(.finish);
+            if (self.finish_fails) return error.WriteFailed;
+        }
+    };
+    const Case = struct {
+        mouse: bool = false,
+        mode: Mode = .normal,
+        selected: ?usize = 2,
+        cleanup_fails: bool = false,
+        finish_fails: bool = false,
+        prefix: []const Event,
+        expects_finish: bool = false,
+        expected_error: ?anyerror = null,
+    };
+    for ([_]Case{
+        .{ .prefix = &.{ .paint, .choose }, .expects_finish = true },
+        .{ .selected = null, .prefix = &.{ .paint, .choose }, .expects_finish = true },
+        .{ .mode = .paint_failed, .prefix = &.{.paint}, .expected_error = error.WriteFailed },
+        .{ .mode = .read_failed, .prefix = &.{ .paint, .choose }, .expected_error = error.ReadFailed },
+        .{ .mode = .nested_fatal, .prefix = &.{ .paint, .choose }, .expected_error = error.TerminalRestoreFailed },
+        .{ .mouse = true, .prefix = &.{ .paint, .enable_mouse, .choose, .disable_mouse }, .expects_finish = true },
+        .{ .mouse = true, .selected = null, .prefix = &.{ .paint, .enable_mouse, .choose, .disable_mouse }, .expects_finish = true },
+        .{ .mouse = true, .mode = .paint_failed, .prefix = &.{.paint}, .expected_error = error.WriteFailed },
+        .{ .mouse = true, .mode = .enable_failed, .prefix = &.{ .paint, .enable_mouse, .disable_mouse }, .expected_error = error.WriteFailed },
+        .{ .mouse = true, .mode = .enable_failed, .cleanup_fails = true, .prefix = &.{ .paint, .enable_mouse, .disable_mouse }, .expected_error = error.WriteFailed },
+        .{ .mouse = true, .mode = .read_failed, .prefix = &.{ .paint, .enable_mouse, .choose, .disable_mouse }, .expected_error = error.ReadFailed },
+        .{ .mouse = true, .mode = .read_failed, .cleanup_fails = true, .prefix = &.{ .paint, .enable_mouse, .choose, .disable_mouse }, .expected_error = error.ReadFailed },
+        .{ .mouse = true, .cleanup_fails = true, .prefix = &.{ .paint, .enable_mouse, .choose, .disable_mouse }, .expected_error = error.WriteFailed },
+        .{ .mouse = true, .mode = .nested_fatal, .cleanup_fails = true, .prefix = &.{ .paint, .enable_mouse, .choose, .disable_mouse }, .expected_error = error.TerminalRestoreFailed },
+        .{ .mouse = true, .finish_fails = true, .prefix = &.{ .paint, .enable_mouse, .choose, .disable_mouse }, .expects_finish = true, .expected_error = error.WriteFailed },
+    }) |scenario| {
+        for ([_]bool{ false, true }) |restore_fails| {
+            var trace: Trace = .{};
+            var fixture: Fixture = .{
+                .trace = &trace,
+                .mode = scenario.mode,
+                .selected = scenario.selected,
+                .cleanup_fails = scenario.cleanup_fails,
+                .finish_fails = scenario.finish_fails,
+            };
+            const outcome = runPickerTerminal(FakeKeyboard{ .trace = &trace, .fails = restore_fails }, &fixture, scenario.mouse);
+            if (restore_fails) {
+                try t.expectError(error.TerminalRestoreFailed, outcome);
+            } else if (scenario.expected_error) |err| {
+                try t.expectError(err, outcome);
+            } else {
+                try t.expectEqual(scenario.selected, try outcome);
+            }
+            const finishes = !restore_fails and scenario.expects_finish;
+            try t.expectEqual(scenario.prefix.len + 1 + @as(usize, @intFromBool(finishes)), trace.len);
+            try t.expectEqualSlices(Event, scenario.prefix, trace.events[0..scenario.prefix.len]);
+            try t.expectEqual(Event.restore, trace.events[scenario.prefix.len]);
+            if (finishes) try t.expectEqual(Event.finish, trace.events[scenario.prefix.len + 1]);
+        }
+    }
+}
+
 test "owned picker receipt distinguishes cancel from copy selection and raw close" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
