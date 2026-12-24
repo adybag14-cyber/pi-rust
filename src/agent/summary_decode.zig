@@ -92,6 +92,19 @@ fn numericObservation(raw: ?Value, format: Format) NumericObservation {
     return strictNumeric(value, format) catch .malformed;
 }
 
+/// Conservative text-only policy is independent of a complete numeric
+/// receipt. A canonical, explicitly positive integer image counter is
+/// evidence of image output even if another usage detail is absent or
+/// malformed. Never let compatibility defaults or receipt suppression
+/// erase that evidence; this does not make an incomplete usage known.
+fn knownPositiveImageOutput(raw: ?Value, format: Format) bool {
+    const obj = raw orelse return false;
+    if (obj != .object) return false;
+    const details = (detailObject(obj, if (format == .chat) "completion_tokens_details" else "output_tokens_details") catch return false) orelse return false;
+    const count = (numericField(details, "image_tokens") catch return false) orelse return false;
+    return count > 0;
+}
+
 const Decision = struct {
     refused: bool = false,
     truncated: bool = false,
@@ -219,9 +232,13 @@ pub const Decoder = struct {
             .chat => inspectChat(root),
             .responses => inspectResponses(root),
         };
-        self.numeric = numericObservation(root.object.get("usage"), format);
+        const raw_usage = root.object.get("usage");
+        self.numeric = numericObservation(raw_usage, format);
         self.observed = .{ .validated_envelope = if (self.numeric == .reported) self.numeric.reported.normalized else null };
         try decision.check();
+        // Refusal and truncation retain precedence. Independent of whether
+        // usage can be normalized, known image output is not a summary.
+        if (knownPositiveImageOutput(raw_usage, format)) return error.NonTextSummaryResponse;
         var result = try switch (format) {
             .chat => ai.openai.parseOpenAIResponse(a, raw),
             .responses => ai.responses.parseResponse(a, raw),
@@ -789,5 +806,128 @@ test "summary adapter and refused envelopes do not propagate malformed cached co
         try t.expect(fake.decoder.observed == .validated_envelope and fake.decoder.observed.validated_envelope == null);
         try t.expect(adapter.observation() == .client_invoked_response_unknown);
         for (output) |byte| try t.expectEqual(@as(u8, 0), byte);
+    }
+}
+
+test "summary decoder rejects positive image usage independently of normalized receipt" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Case = struct {
+        chat: []const u8,
+        responses: []const u8,
+        image: ?u64,
+        normalized: bool = false,
+        malformed: bool = false,
+    };
+    const cases = [_]Case{
+        // Full receipt, missing cache, missing total, and both missing.
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":0},\"completion_tokens_details\":{\"image_tokens\":2}}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens_details\":{\"image_tokens\":2}}",
+            .image = 2,
+            .normalized = true,
+        },
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"completion_tokens_details\":{\"image_tokens\":2}}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16,\"output_tokens_details\":{\"image_tokens\":2}}",
+            .image = 2,
+        },
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":0},\"completion_tokens_details\":{\"image_tokens\":2}}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens_details\":{\"image_tokens\":2}}",
+            .image = 2,
+        },
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"completion_tokens_details\":{\"image_tokens\":2}}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"output_tokens_details\":{\"image_tokens\":2}}",
+            .image = 2,
+        },
+        // A malformed neighboring cache count must not erase the explicit
+        // positive image indication or manufacture a normalized receipt.
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":\"bad\"},\"completion_tokens_details\":{\"image_tokens\":2}}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16,\"input_tokens_details\":{\"cached_tokens\":\"bad\"},\"output_tokens_details\":{\"image_tokens\":2}}",
+            .image = 2,
+            .malformed = true,
+        },
+        // Zero or omitted image details do not constitute known image
+        // output. Neither establishes a complete receipt or known charge.
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"completion_tokens_details\":{\"image_tokens\":0}}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"output_tokens_details\":{\"image_tokens\":0}}",
+            .image = 0,
+        },
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4}",
+            .image = null,
+        },
+    };
+    for (cases) |case| {
+        for ([_]Format{ .chat, .responses }, [_][]const u8{ case.chat, case.responses }) |format, usage| {
+            const raw = try usageFixtureBody(a, format, usage, false);
+            defer a.free(raw);
+            var ordinary = try switch (format) {
+                .chat => ai.openai.parseOpenAIResponse(a, raw),
+                .responses => ai.responses.parseResponse(a, raw),
+            };
+            defer ordinary.deinit(a);
+            try t.expectEqualStrings("fictional permitted summary", ordinary.content);
+            try t.expectEqual(case.image, ordinary.usage.?.imageOutput);
+            try t.expect(ordinary.usage.?.cost == null);
+
+            var decoder: Decoder = .{};
+            if ((case.image orelse 0) > 0) {
+                try t.expectError(error.NonTextSummaryResponse, decoder.decode(a, format, raw));
+            } else {
+                var result = try decoder.decode(a, format, raw);
+                defer result.deinit(a);
+                try t.expectEqualStrings(ordinary.content, result.content);
+                try t.expect(result.usage == null);
+            }
+            try t.expect(decoder.observed == .validated_envelope);
+            try t.expectEqual(case.normalized, decoder.observed.validated_envelope != null);
+            if (case.malformed) {
+                try t.expect(decoder.numeric == .malformed);
+            } else {
+                try t.expect(decoder.numeric == .reported);
+                try t.expectEqual(case.image, decoder.numeric.reported.image_tokens);
+                try t.expectEqual(case.normalized, decoder.numeric.reported.normalized != null);
+            }
+            if (decoder.observed.validated_envelope) |known| {
+                try t.expectEqual(case.image, known.imageOutput);
+                try t.expect(known.cost == null);
+            }
+        }
+    }
+}
+
+test "summary adapter withholds image text with incomplete usage and preserves refusal priority" {
+    const t = std.testing;
+    const a = t.allocator;
+    const summary = @import("summary_provider.zig");
+    const summary_model = @import("summary_model.zig");
+    const request: summary.Request = .{ .purpose = .branch, .rows = &.{.{ .role = "user", .text = "fictional request" }}, .custom_instructions = "" };
+    const chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"completion_tokens_details\":{\"image_tokens\":2}}";
+    const responses = "{\"input_tokens\":12,\"output_tokens\":4,\"output_tokens_details\":{\"image_tokens\":2}}";
+    for ([_]Format{ .chat, .responses }, [_][]const u8{ chat, responses }) |format, usage| {
+        for ([_]bool{ false, true }) |refusal| {
+            const raw = try usageFixtureBody(a, format, usage, refusal);
+            defer a.free(raw);
+            var fake: FictionalWireClient = .{ .fixture = .{ .format = format, .raw = raw }, .purpose = .branch };
+            var adapter: summary_model.Adapter = .{ .allocator = a, .client = .{ .ptr = &fake, .completeFn = FictionalWireClient.complete } };
+            var output: [128]u8 = [_]u8{0xff} ** 128;
+            const cause = if (refusal) error.SummaryProviderRefused else error.NonTextSummaryResponse;
+            try t.expectError(cause, adapter.provider().generate(request, &output));
+            try t.expectEqual(@as(usize, 1), fake.calls);
+            try t.expect(fake.decoder.numeric == .reported);
+            try t.expectEqual(@as(?u64, 2), fake.decoder.numeric.reported.image_tokens);
+            try t.expect(fake.decoder.numeric.reported.cached_tokens == null);
+            try t.expect(fake.decoder.numeric.reported.total_tokens == null);
+            try t.expect(fake.decoder.numeric.reported.normalized == null);
+            try t.expect(fake.decoder.observed == .validated_envelope and fake.decoder.observed.validated_envelope == null);
+            try t.expect(adapter.observation() == .client_invoked_response_unknown);
+            for (output) |byte| try t.expectEqual(@as(u8, 0), byte);
+        }
     }
 }
