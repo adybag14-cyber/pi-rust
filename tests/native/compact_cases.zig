@@ -13,6 +13,7 @@ pub const cases = .{
     .{ "test_local_manual_and_automatic_compaction_exclude_ignored_archive_system_rows", ignoredArchiveSystemCompaction },
     .{ "test_session_compact_preview_matches_the_local_cut_without_mutation", previewCut },
     .{ "test_explicit_bad_attachment_does_not_send_incomplete_prompt", badAttachment },
+    .{ "test_rpc_summary_strategy_requires_host_and_never_dispatches_implicitly", summaryStrategyGate },
 };
 
 fn last(items: []const Case.Json) Case.Json {
@@ -444,4 +445,41 @@ fn badAttachment(ctx: *Case) !void {
     try ctx.write("binary", "\x00test");
     _ = try ctx.pi(&.{ "--session", "missing.jsonl", "-p", "hello", "@binary" }, .{ .success = false });
     try std.testing.expect(!(try ctx.exists("missing.jsonl")));
+}
+
+fn summaryStrategyGate(ctx: *Case) !void {
+    const source = "summary-gate-fictional.jsonl";
+    var raw: std.Io.Writer.Allocating = .init(ctx.a);
+    defer raw.deinit();
+    try appendJson(ctx, &raw.writer, .{ .type = "header", .id = "fictional-summary-gate", .cwd = ctx.root });
+    for (0..10) |i| {
+        try appendJson(ctx, &raw.writer, .{
+            .type = "message",
+            .id = try std.fmt.allocPrint(ctx.a, "m{d}", .{i + 1}),
+            .parentId = if (i == 0) null else try std.fmt.allocPrint(ctx.a, "m{d}", .{i}),
+            .role = "user",
+            .content = "fictional saved history",
+        });
+    }
+    try ctx.write(source, raw.written());
+    try ctx.answers(&.{});
+    const refused = try ctx.rpc(
+        \\{"type":"get_compaction_preview","id":"preview","summaryStrategy":"provider"}
+        \\{"type":"compact","id":"provider","summaryStrategy":"provider","customInstructions":"fictional instructions"}
+        \\{"type":"compact","id":"invalid","summaryStrategy":true}
+        \\{"type":"get_messages","id":"unchanged"}
+        \\
+    , &.{ "--session", source });
+    try std.testing.expectEqualStrings("GeneratedSummaryPreviewUnsupported", try Case.text(try response(ctx, refused, "preview"), "error"));
+    try std.testing.expectEqualStrings("SummaryProviderUnavailable", try Case.text(try response(ctx, refused, "provider"), "error"));
+    try std.testing.expectEqualStrings("InvalidSummaryStrategy", try Case.text(try response(ctx, refused, "invalid"), "error"));
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.pick(refused, "type", "compaction_start")).len);
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.pick(refused, "type", "compaction_end")).len);
+    try std.testing.expectEqual(@as(usize, 10), (try Case.field(try tagged(ctx, refused, "unchanged"), "messages")).array.items.len);
+    try std.testing.expectEqualStrings(raw.written(), try ctx.read(source));
+    const local = try ctx.rpc("{\"type\":\"compact\",\"id\":\"local\",\"summaryStrategy\":\"local\"}\n", &.{ "--session", source, "--no-session" });
+    try std.testing.expectEqualStrings("local-extractive", try Case.text(try tagged(ctx, local, "local"), "strategy"));
+    try std.testing.expectEqual(@as(usize, 1), (try ctx.pick(local, "type", "compaction_start")).len);
+    try std.testing.expectEqual(@as(usize, 1), (try ctx.pick(local, "type", "compaction_end")).len);
+    try std.testing.expectEqualStrings(raw.written(), try ctx.read(source));
 }

@@ -2,6 +2,7 @@
 const std = @import("std");
 const session_mod = @import("session.zig");
 const replay = @import("../ai/replay.zig");
+pub const summary_provider = @import("summary_provider.zig");
 
 pub const CompactOptions = struct {
     /// Keep this many most recent messages on the active branch (default 6).
@@ -270,7 +271,8 @@ fn writeTightSummary(writer: *std.Io.Writer, older: []const *const Entry, limit:
 }
 
 /// Borrowed from the new active branch. Callers must serialize a result
-/// before replacing or closing the session. No provider completion is made.
+/// before replacing or closing the session. Generated text from an explicitly
+/// injected host is distinguished from the default local projection.
 pub const Result = struct {
     summary: []const u8,
     firstKeptEntryId: []const u8,
@@ -296,6 +298,10 @@ fn run(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions, before: u6
     const start = sess.entries.items.len;
     var after: ?usize = null;
     try stage(sess, sink, opts, &after);
+    return appliedResult(sess, start, after, before, if (opts.focus.len > 0) "local-keyword-extractive" else "local-extractive");
+}
+
+fn appliedResult(sess: *const session_mod.Session, start: usize, after: ?usize, before: u64, strategy: []const u8) ?Result {
     const added = sess.entries.items[start..];
     if (added.len == 0) return null;
     return .{
@@ -303,9 +309,26 @@ fn run(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions, before: u6
         .firstKeptEntryId = if (added.len > 1) added[1].id else added[0].id,
         .tokensBefore = before,
         .estimatedTokensAfter = after,
-        .strategy = if (opts.focus.len > 0) "local-keyword-extractive" else "local-extractive",
+        .strategy = strategy,
         .activeMessages = added.len,
     };
+}
+
+/// The caller explicitly supplies a bounded summary callback; no provider
+/// lookup, implicit network dispatch, tool execution, or usage receipt.
+pub fn compactGeneratedStored(store: *session_mod.Store, io: std.Io, opts: CompactOptions, before: u64, provider: summary_provider.Provider) !?Result {
+    return runGenerated(&store.session, .{ .store = store, .io = io }, opts, before, provider);
+}
+
+fn runGenerated(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions, before: u64, provider: summary_provider.Provider) !?Result {
+    const start = sess.entries.items.len;
+    var summary: std.Io.Writer.Allocating = .init(sess.gpa);
+    defer summary.deinit();
+    const plan = (try prepareGenerated(sess, sink, opts, &summary, provider)) orelse return null;
+    defer sess.gpa.free(plan.branch);
+    var after: ?usize = null;
+    try applyPlan(sess, sink, plan, summary.written(), &after, provider);
+    return appliedResult(sess, start, after, before, "injected-summary");
 }
 
 /// Keep the original tree and create a shorter active branch. Never promote
@@ -545,16 +568,11 @@ fn reviewValues(sess: *const session_mod.Session, opts: CompactOptions) !?Review
     };
 }
 
-/// The allocating writer belongs to the caller. Transfer the branch
-/// allocation only on a valid plan, so both paths share the same cutoff,
-/// focus, privacy, byte cap, and no-change decisions.
-fn prepare(sess: *const session_mod.Session, opts: CompactOptions, summary: *std.Io.Writer.Allocating) !?Plan {
-    const gpa = sess.gpa;
-    const focus = try Focus.parse(opts.focus);
+fn selectCut(sess: *const session_mod.Session, opts: CompactOptions) !?Plan {
     if (sess.entries.items.len <= opts.keep_recent) return null;
-    const branch = try sess.branchEntries(gpa);
+    const branch = try sess.branchEntries(sess.gpa);
     var transfer = false;
-    defer if (!transfer) gpa.free(branch);
+    defer if (!transfer) sess.gpa.free(branch);
     if (branch.len <= opts.keep_recent) return null;
     const cut = keepToolExchangeStart(branch, branch.len - opts.keep_recent);
     if (cut <= 1) return null;
@@ -562,6 +580,20 @@ fn prepare(sess: *const session_mod.Session, opts: CompactOptions, summary: *std
     for (branch[0..cut]) |entry| {
         if (!replay.ignoresArchiveSystemRow(entry.role, entry.content)) break;
     } else return null;
+    transfer = true;
+    return .{ .branch = branch, .cut = cut };
+}
+
+/// The allocating writer belongs to the caller. Transfer the branch
+/// allocation only on a valid plan, so both local paths share the same cutoff,
+/// focus, privacy, byte cap, and no-change decisions.
+fn prepare(sess: *const session_mod.Session, opts: CompactOptions, summary: *std.Io.Writer.Allocating) !?Plan {
+    const focus = try Focus.parse(opts.focus);
+    const plan = (try selectCut(sess, opts)) orelse return null;
+    var transfer = false;
+    defer if (!transfer) sess.gpa.free(plan.branch);
+    const branch = plan.branch;
+    const cut = plan.cut;
     // The writer is memory-backed. A failed write here means allocation
     // failed, not a filesystem or provider error.
     const original_layout_fits = writeSummary(&summary.writer, branch, cut, opts, focus) catch return error.OutOfMemory;
@@ -570,14 +602,105 @@ fn prepare(sess: *const session_mod.Session, opts: CompactOptions, summary: *std
         const excerpt_fits = writeTightSummary(&summary.writer, branch[0..cut], opts.max_summary_bytes, focus) catch return error.OutOfMemory;
         if (!excerpt_fits) return null;
     }
-    if (opts.only_if_smaller) {
-        const usage = @import("budget.zig");
-        var removed: usize = 0;
-        for (branch[0..cut]) |item| removed +|= usage.entryTokens(item);
-        if (usage.pendingTokens(summary.written(), 0) >= removed) return null;
-    }
+    if (opts.only_if_smaller and !smallerSummary(branch[0..cut], summary.written())) return null;
     transfer = true;
-    return .{ .branch = branch, .cut = cut };
+    return plan;
+}
+
+fn smallerSummary(older: []const *const Entry, summary: []const u8) bool {
+    const usage = @import("budget.zig");
+    var removed: usize = 0;
+    for (older) |item| removed +|= usage.entryTokens(item);
+    return usage.pendingTokens(summary, 0) < removed;
+}
+
+const GenerationFrontier = struct {
+    entries: usize,
+    sequence: u64,
+    tip: ?usize,
+    saved_hash: ?[32]u8,
+    dirty: bool,
+    originals: session_mod.Session.OriginalUsageCursor,
+
+    fn capture(sess: *const session_mod.Session) !GenerationFrontier {
+        return .{
+            .entries = sess.entries.items.len,
+            .sequence = sess.next_seq,
+            .tip = if (sess.lastEntryId()) |id| sess.index.get(id) orelse return error.InvalidSession else null,
+            .saved_hash = sess.saved_hash,
+            .dirty = sess.dirty,
+            .originals = try sess.originalActiveCursor(),
+        };
+    }
+};
+
+fn checkGeneratedBranchBound(sess: *const session_mod.Session) !void {
+    var current = sess.lastEntryId();
+    var before = sess.entries.items.len;
+    var rows: usize = 0;
+    while (current) |id| {
+        if (rows == summary_provider.max_rows) return error.SummaryLimit;
+        const position = sess.index.get(id) orelse return error.InvalidSession;
+        if (position >= before) return error.InvalidSession;
+        const entry = &sess.entries.items[position];
+        if (!std.mem.eql(u8, entry.id, id)) return error.InvalidSession;
+        before = position;
+        current = entry.parent_id;
+        rows += 1;
+    }
+}
+
+fn prepareGenerated(sess: *const session_mod.Session, sink: ?Sink, opts: CompactOptions, summary: *std.Io.Writer.Allocating, provider: summary_provider.Provider) !?Plan {
+    if (sess.foreign_source) return error.ReadOnlyImport;
+    _ = try Focus.parse(opts.focus);
+    if (opts.max_summary_bytes > summary_provider.max_output_bytes) return error.SummaryLimit;
+    if (opts.max_summary_bytes <= summary_header.len) return null;
+    try provider.checkCancelled();
+    try checkGeneratedBranchBound(sess);
+    const original = (try selectCut(sess, opts)) orelse return null;
+    defer sess.gpa.free(original.branch);
+
+    // Only the older admitted text enters the callback. Inactive rows, retained
+    // turns, hidden context, diagnostic output, and opaque metadata do not.
+    var remaining = summary_provider.max_input_bytes - opts.focus.len;
+    var admitted: usize = 0;
+    for (original.branch[0..original.cut]) |entry| {
+        if (!summaryEligible(entry)) continue;
+        if (entry.role.len > remaining) return error.SummaryLimit;
+        remaining -= entry.role.len;
+        if (entry.content.len > remaining) return error.SummaryLimit;
+        remaining -= entry.content.len;
+        admitted += 1;
+    }
+    if (admitted == 0) return null;
+    var scratch = std.heap.ArenaAllocator.init(sess.gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const rows = try a.alloc(summary_provider.Row, admitted);
+    var index: usize = 0;
+    for (original.branch[0..original.cut]) |entry| {
+        if (!summaryEligible(entry)) continue;
+        rows[index] = .{ .role = try a.dupe(u8, entry.role), .text = try a.dupe(u8, entry.content) };
+        index += 1;
+    }
+    const instructions = try a.dupe(u8, opts.focus);
+    const output = try a.alloc(u8, opts.max_summary_bytes - summary_header.len);
+    const frontier = try GenerationFrontier.capture(sess);
+    if (sink) |writer| try writer.store.ensureCurrent(writer.io);
+    const generated = try provider.generate(.{ .purpose = .compaction, .rows = rows, .custom_instructions = instructions }, output);
+    // Recheck before staging, including the on-disk generation. The trusted
+    // synchronous host must not reenter the session. Never reuse old pointers.
+    if (!std.meta.eql(frontier, try GenerationFrontier.capture(sess))) return error.SessionChanged;
+    if (sink) |writer| try writer.store.ensureCurrent(writer.io);
+    const plan = (try selectCut(sess, opts)) orelse return error.SessionChanged;
+    var transfer = false;
+    defer if (!transfer) sess.gpa.free(plan.branch);
+    if (plan.cut != original.cut or plan.branch.len != original.branch.len) return error.SessionChanged;
+    summary.writer.writeAll(summary_header) catch return error.OutOfMemory;
+    summary.writer.writeAll(generated) catch return error.OutOfMemory;
+    if (opts.only_if_smaller and !smallerSummary(plan.branch[0..plan.cut], summary.written())) return null;
+    transfer = true;
+    return plan;
 }
 
 fn stage(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions, after: ?*?usize) !void {
@@ -585,8 +708,13 @@ fn stage(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions, after: ?
     var summary: std.Io.Writer.Allocating = .init(gpa);
     defer summary.deinit();
     const plan = (try prepare(sess, opts, &summary)) orelse return;
+    defer gpa.free(plan.branch);
+    return applyPlan(sess, sink, plan, summary.written(), after, null);
+}
+
+fn applyPlan(sess: *session_mod.Session, sink: ?Sink, plan: Plan, text: []const u8, after: ?*?usize, provider: ?summary_provider.Provider) !void {
+    const gpa = sess.gpa;
     const branch = plan.branch;
-    defer gpa.free(branch);
     const cut = plan.cut;
     // Build transactionally: allocation failure must not leave a partial branch.
     var staged = try sess.fork(gpa, sess.id);
@@ -594,7 +722,7 @@ fn stage(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions, after: ?
     staged.saved_hash = sess.saved_hash;
     staged.foreign_source = sess.foreign_source;
     const original_active = try staged.originalActiveCursor();
-    var parent = try staged.append(.{ .id = "", .parent_id = null, .role = "user", .content = summary.written(), .kind = .summary });
+    var parent = try staged.append(.{ .id = "", .parent_id = null, .role = "user", .content = text, .kind = .summary });
     try staged.bindOriginalProjection(parent, branch[cut - 1].id);
     for (branch[cut..]) |e| {
         var kept = e.*;
@@ -612,6 +740,7 @@ fn stage(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions, after: ?
     // All fallible report work precedes the transaction boundary. Never
     // report failure after an atomic replacement has already succeeded.
     if (after) |out| out.* = try @import("budget.zig").projectedTokens(gpa, staged.entries.items[sess.entries.items.len..]);
+    if (provider) |callback| try callback.checkCancelled();
     if (sink) |writer| return writer.store.commitProjection(writer.io, staged);
     sess.deinit();
     sess.* = staged;
@@ -1305,4 +1434,290 @@ test "post-compaction estimates are staged before replacing the original session
         }
     };
     try t.checkAllAllocationFailures(t.allocator, Exercise.runCase, .{});
+}
+
+// Every callback fixture receives only authored fictional test text.
+fn generatedFixture(sess: *session_mod.Session) !void {
+    const root = try sess.appendMessage(null, "user", "fictional older question", null, null);
+    _ = try sess.appendMessage(root, "assistant", "inactive sibling fixture", null, null);
+    const answer = try sess.append(.{
+        .id = "",
+        .parent_id = root,
+        .role = "assistant",
+        .content = "fictional older answer",
+        .usage = .{ .input = 7, .output = 3 },
+    });
+    const hidden = try sess.append(.{
+        .id = "",
+        .parent_id = answer,
+        .role = "custom",
+        .content = "hidden fixture",
+        .custom_type = "test-hidden",
+    });
+    const legacy = try sess.appendMessage(hidden, "system", "ignored system fixture", null, null);
+    const failure = try sess.append(.{
+        .id = "",
+        .parent_id = legacy,
+        .role = "assistant",
+        .content = "terminal diagnostic fixture",
+        .stop_reason = .aborted,
+        .is_error = true,
+    });
+    const earlier = try sess.appendMessage(failure, "user", "fictional earlier tool question", null, null);
+    const call = try sess.appendMessage(earlier, "assistant", "", null,
+        \\[{"id":"test-call","function":{"name":"read","arguments":"{}"}}]
+    );
+    const result = try sess.appendMessage(call, "tool", "retained result fixture", "test-call", null);
+    _ = try sess.appendMessage(result, "assistant", "retained answer fixture", null, null);
+}
+
+const GeneratedWitness = struct {
+    const Action = enum { ok, failed, too_long, invalid_utf8, invalid_nul, empty, blank, pre_cancel, post_cancel, commit_cancel, concurrent_save };
+    const External = struct { io: std.Io, path: []const u8, allocator: std.mem.Allocator };
+    action: Action = .ok,
+    calls: usize = 0,
+    checks: usize = 0,
+    external: ?External = null,
+    const answer = "Fictional model-style summary: the earlier question and answer agree.";
+
+    fn provider(self: *GeneratedWitness) summary_provider.Provider {
+        return .{ .context = self, .summarize = summarize, .cancelled = cancelled };
+    }
+
+    fn cancelled(ctx: ?*anyopaque) bool {
+        const self: *GeneratedWitness = @ptrCast(@alignCast(ctx.?));
+        self.checks += 1;
+        return switch (self.action) {
+            .pre_cancel => true,
+            .post_cancel => self.calls != 0,
+            .commit_cancel => self.checks >= 4,
+            else => false,
+        };
+    }
+
+    fn summarize(ctx: ?*anyopaque, request: summary_provider.Request, output: []u8) !usize {
+        const t = std.testing;
+        const self: *GeneratedWitness = @ptrCast(@alignCast(ctx.?));
+        self.calls += 1;
+        try t.expectEqual(summary_provider.Purpose.compaction, request.purpose);
+        try t.expectEqualStrings("fictional focus\nsecond line", request.custom_instructions);
+        try t.expectEqual(@as(usize, 3), request.rows.len);
+        for (request.rows, [_][]const u8{ "user", "assistant", "user" }, [_][]const u8{
+            "fictional older question", "fictional older answer", "fictional earlier tool question",
+        }) |row, role, text| {
+            try t.expectEqualStrings(role, row.role);
+            try t.expectEqualStrings(text, row.text);
+        }
+        if (self.action == .concurrent_save) {
+            const ext = self.external.?;
+            var other = try session_mod.Session.load(ext.allocator, ext.io, ext.path);
+            defer other.deinit();
+            try other.setName("fictional concurrent edit");
+            try other.save(ext.io, ext.path);
+        }
+        return switch (self.action) {
+            .failed => error.FictionalSummaryFailure,
+            .too_long => output.len + 1,
+            .empty => 0,
+            .invalid_utf8 => blk: {
+                output[0] = 0xff;
+                break :blk 1;
+            },
+            .invalid_nul => blk: {
+                @memcpy(output[0..3], "x\x00y");
+                break :blk 3;
+            },
+            .blank => blk: {
+                output[0] = ' ';
+                break :blk 1;
+            },
+            else => blk: {
+                if (output.len < answer.len) return error.TestOutputTooSmall;
+                @memcpy(output[0..answer.len], answer);
+                break :blk answer.len;
+            },
+        };
+    }
+};
+
+const generated_test_opts: CompactOptions = .{ .keep_recent = 2, .focus = "fictional focus\nsecond line" };
+
+test "injected compaction preserves the tool exchange, original accounting and eligible text boundaries" {
+    const t = std.testing;
+    const a = t.allocator;
+    var sess = try session_mod.Session.init(a, "injected-summary", ".");
+    defer sess.deinit();
+    try generatedFixture(&sess);
+    const original_rows = sess.entries.items.len;
+    const totals = sess.usageTotals();
+    const originals = try sess.originalActiveUsageEvidence();
+    var witness: GeneratedWitness = .{};
+    const local_plan = (try preview(&sess, generated_test_opts)).?;
+    try t.expectEqual(@as(usize, 0), witness.calls);
+    const generated = (try runGenerated(&sess, null, generated_test_opts, 42, witness.provider())).?;
+    try t.expectEqual(@as(usize, 1), witness.calls);
+    try t.expectEqualStrings("injected-summary", generated.strategy);
+    try t.expectEqualStrings(summary_header ++ GeneratedWitness.answer, generated.summary);
+    try t.expectEqual(@as(u64, 42), generated.tokensBefore);
+    try t.expect(generated.estimatedTokensAfter != null);
+    try t.expectEqual(local_plan.retained + 1, generated.activeMessages);
+    try t.expectEqual(original_rows + generated.activeMessages, sess.entries.items.len);
+    const active = try sess.branchEntries(a);
+    defer a.free(active);
+    try t.expectEqual(@as(usize, 4), active.len);
+    try t.expectEqual(.summary, active[0].kind);
+    try t.expectEqualStrings("user", active[0].role);
+    try t.expectEqualStrings("assistant", active[1].role);
+    try t.expectEqualStrings("test-call", active[2].tool_call_id.?);
+    try t.expectEqualStrings("retained result fixture", active[2].content);
+    try t.expectEqualStrings("retained answer fixture", active[3].content);
+    try t.expect(active[0].usage == null and active[1].usage == null and active[2].usage == null and active[3].usage == null);
+    try t.expect(std.meta.eql(totals, sess.usageTotals()));
+    try t.expect(std.meta.eql(originals, try sess.originalActiveUsageEvidence()));
+    try t.expectEqualStrings("inactive sibling fixture", sess.entry("m2").?.content);
+    try t.expectEqualStrings("hidden fixture", sess.entry("m4").?.content);
+}
+
+test "injected compaction cancellation and malformed summaries leave the exact session untouched" {
+    const t = std.testing;
+    const a = t.allocator;
+    var sess = try session_mod.Session.init(a, "injected-rejects", ".");
+    defer sess.deinit();
+    try generatedFixture(&sess);
+    const raw = try sess.toJsonl(a);
+    defer a.free(raw);
+    const frontier = try GenerationFrontier.capture(&sess);
+    const failures = [_]struct { action: GeneratedWitness.Action, cause: anyerror, calls: usize }{
+        .{ .action = .pre_cancel, .cause = error.Aborted, .calls = 0 },
+        .{ .action = .post_cancel, .cause = error.Aborted, .calls = 1 },
+        .{ .action = .commit_cancel, .cause = error.Aborted, .calls = 1 },
+        .{ .action = .failed, .cause = error.FictionalSummaryFailure, .calls = 1 },
+        .{ .action = .too_long, .cause = error.InvalidGeneratedSummary, .calls = 1 },
+        .{ .action = .invalid_utf8, .cause = error.InvalidGeneratedSummary, .calls = 1 },
+        .{ .action = .invalid_nul, .cause = error.InvalidGeneratedSummary, .calls = 1 },
+        .{ .action = .empty, .cause = error.InvalidGeneratedSummary, .calls = 1 },
+        .{ .action = .blank, .cause = error.InvalidGeneratedSummary, .calls = 1 },
+    };
+    for (failures) |item| {
+        var witness: GeneratedWitness = .{ .action = item.action };
+        try t.expectError(item.cause, runGenerated(&sess, null, generated_test_opts, 10, witness.provider()));
+        try t.expectEqual(item.calls, witness.calls);
+        const after = try sess.toJsonl(a);
+        defer a.free(after);
+        try t.expectEqualStrings(raw, after);
+        try t.expect(std.meta.eql(frontier, try GenerationFrontier.capture(&sess)));
+    }
+    var witness: GeneratedWitness = .{};
+    try t.expect((try runGenerated(&sess, null, .{ .keep_recent = 100 }, 10, witness.provider())) == null);
+    try t.expect((try runGenerated(&sess, null, .{ .keep_recent = 2, .max_summary_bytes = summary_header.len }, 10, witness.provider())) == null);
+    try t.expectError(error.SummaryLimit, runGenerated(&sess, null, .{ .max_summary_bytes = summary_provider.max_output_bytes + 1 }, 10, witness.provider()));
+    try t.expectEqual(@as(usize, 0), witness.calls);
+}
+
+test "injected compaction store protects concurrent replacement and persists only a successful summary" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var store = try session_mod.Store.open(a, io, dir, dir, .{});
+    defer store.deinit();
+    try generatedFixture(&store.session);
+    try store.save(io);
+    const path = try a.dupe(u8, store.path.?);
+    defer a.free(path);
+    const before = try store.session.toJsonl(a);
+    defer a.free(before);
+    const prior_usage = store.session.usageTotals();
+    var witness: GeneratedWitness = .{ .action = .concurrent_save, .external = .{ .allocator = a, .io = io, .path = path } };
+    try t.expectError(error.SessionChanged, compactGeneratedStored(&store, io, generated_test_opts, 17, witness.provider()));
+    try t.expectEqual(@as(usize, 1), witness.calls);
+    const unchanged = try store.session.toJsonl(a);
+    defer a.free(unchanged);
+    try t.expectEqualStrings(before, unchanged);
+    var other = try session_mod.Session.load(a, io, path);
+    defer other.deinit();
+    try t.expectEqualStrings("fictional concurrent edit", other.name);
+    try t.expectEqual(store.session.entries.items.len, other.entries.items.len);
+    witness = .{};
+    try t.expectError(error.SessionChanged, compactGeneratedStored(&store, io, generated_test_opts, 17, witness.provider()));
+    try t.expectEqual(@as(usize, 0), witness.calls);
+    try store.resumeSession(io, path);
+    try t.expectEqualStrings("fictional concurrent edit", store.session.name);
+    witness = .{ .action = .commit_cancel };
+    const saved_other = try store.session.toJsonl(a);
+    defer a.free(saved_other);
+    try t.expectError(error.Aborted, compactGeneratedStored(&store, io, generated_test_opts, 17, witness.provider()));
+    var cancelled = try session_mod.Session.load(a, io, path);
+    defer cancelled.deinit();
+    const still_saved = try cancelled.toJsonl(a);
+    defer a.free(still_saved);
+    try t.expectEqualStrings(saved_other, still_saved);
+    witness = .{};
+    const generated = (try compactGeneratedStored(&store, io, generated_test_opts, 17, witness.provider())).?;
+    var persisted = try session_mod.Session.load(a, io, path);
+    defer persisted.deinit();
+    try t.expectEqualStrings(store.session.lastEntryId().?, persisted.lastEntryId().?);
+    const active = try persisted.branchEntries(a);
+    defer a.free(active);
+    try t.expectEqualStrings(generated.summary, active[0].content);
+    try t.expect(std.meta.eql(prior_usage, persisted.usageTotals()));
+    try t.expectEqualStrings("fictional concurrent edit", persisted.name);
+}
+
+test "injected compaction bounds context and will not apply a larger summary" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Simple = struct {
+        calls: usize = 0,
+        fn summarize(ctx: ?*anyopaque, request: summary_provider.Request, output: []u8) !usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            try t.expectEqual(@as(usize, 2), request.rows.len);
+            try t.expectEqualStrings("x", request.rows[0].text);
+            try t.expectEqualStrings("y", request.rows[1].text);
+            const bigger = "fictional longer generated answer";
+            @memcpy(output[0..bigger.len], bigger);
+            return bigger.len;
+        }
+    };
+    var simple: Simple = .{};
+    const provider: summary_provider.Provider = .{ .context = &simple, .summarize = Simple.summarize };
+    var tiny = try session_mod.Session.init(a, "generated-limits", ".");
+    defer tiny.deinit();
+    for ([_][]const u8{ "x", "y", "kept-one", "kept-two" }) |text| _ = try tiny.appendMessage(tiny.lastEntryId(), "user", text, null, null);
+    const original = try tiny.toJsonl(a);
+    defer a.free(original);
+    try t.expect((try runGenerated(&tiny, null, .{ .keep_recent = 2, .only_if_smaller = true }, 20, provider)) == null);
+    try t.expectEqual(@as(usize, 1), simple.calls);
+    const unchanged = try tiny.toJsonl(a);
+    defer a.free(unchanged);
+    try t.expectEqualStrings(original, unchanged);
+
+    var oversized = try session_mod.Session.init(a, "generated-oversized", ".");
+    defer oversized.deinit();
+    const big = try a.alloc(u8, summary_provider.max_input_bytes + 1);
+    defer a.free(big);
+    @memset(big, 'X');
+    for ([_][]const u8{ big, "small", "kept-one", "kept-two" }) |text| _ = try oversized.appendMessage(oversized.lastEntryId(), "user", text, null, null);
+    try t.expectError(error.SummaryLimit, runGenerated(&oversized, null, .{ .keep_recent = 2 }, 20, provider));
+    try t.expectEqual(@as(usize, 4), oversized.entries.items.len);
+    try t.expectEqualStrings("m4", oversized.lastEntryId().?);
+    try t.expectEqual(@as(usize, 1), simple.calls);
+
+    var hidden = try session_mod.Session.init(a, "generated-hidden-only", ".");
+    defer hidden.deinit();
+    for (0..2) |_| _ = try hidden.append(.{ .id = "", .parent_id = hidden.lastEntryId(), .role = "custom", .content = "hidden-only fixture", .custom_type = "test-hidden" });
+    for ([_][]const u8{ "kept-one", "kept-two" }) |text| _ = try hidden.appendMessage(hidden.lastEntryId(), "user", text, null, null);
+    try t.expect((try runGenerated(&hidden, null, .{ .keep_recent = 2 }, 20, provider)) == null);
+    try t.expectEqual(@as(usize, 4), hidden.entries.items.len);
+    try t.expectEqual(@as(usize, 1), simple.calls);
+
+    var small_output: [64]u8 = undefined;
+    for ([_][]const u8{ "invalid\xff", "invalid\x00text" }) |text| {
+        try t.expectError(error.InvalidSummaryInput, provider.generate(.{ .purpose = .compaction, .rows = &.{.{ .role = "user", .text = text }}, .custom_instructions = "" }, &small_output));
+    }
+    try t.expectEqual(@as(usize, 1), simple.calls);
 }

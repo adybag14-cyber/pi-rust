@@ -714,11 +714,37 @@ const RetryObservation = struct {
     }
 };
 
+const ManualCompactionMode = enum {
+    local,
+    provider,
+
+    fn parse(obj: Value) !ManualCompactionMode {
+        const item = obj.object.get("summaryStrategy") orelse return .local;
+        if (item != .string) return error.InvalidSummaryStrategy;
+        return std.meta.stringToEnum(ManualCompactionMode, item.string) orelse error.InvalidSummaryStrategy;
+    }
+};
+
+fn manualCompactionProvider(obj: Value, host: ?agent.compaction.summary_provider.Provider) !?agent.compaction.summary_provider.Provider {
+    return switch (try ManualCompactionMode.parse(obj)) {
+        .local => null,
+        .provider => host orelse return error.SummaryProviderUnavailable,
+    };
+}
+
+fn applyManualCompaction(store: *session.Store, io: Io, focus: []const u8, before: u64, summarizer: ?agent.compaction.summary_provider.Provider) !?agent.compaction.Result {
+    if (summarizer) |callback| return agent.compaction.compactGeneratedStored(store, io, .{ .focus = focus }, before, callback);
+    return agent.compaction.compactStored(store, io, .{ .focus = focus }, before);
+}
+
 pub const Server = struct {
     live: *live_state.LiveState,
     store: *session.Store,
     client: ai.ModelClient,
     provider: []const u8,
+    // Explicit embedding-only callback. Neither JSONL nor the default native
+    // executable can install one or use the main prompt's model implicitly.
+    compaction_summary_provider: ?agent.compaction.summary_provider.Provider = null,
 
     queue: agent.inbox.Inbox,
     entry_page_generation: u32 = 0,
@@ -1534,6 +1560,7 @@ pub const Server = struct {
         if (eq(cmd, "clone")) return self.sessionChange(arena, req, obj, .clone);
         if (eq(cmd, "fork")) return self.sessionChange(arena, req, obj, .fork);
         if (eq(cmd, "get_compaction_preview")) {
+            if (try ManualCompactionMode.parse(obj) != .local) return error.GeneratedSummaryPreviewUnsupported;
             const focus = if (obj.object.get("customInstructions")) |item| switch (item) {
                 .string => item.string,
                 else => return error.ExpectedString,
@@ -1543,6 +1570,9 @@ pub const Server = struct {
             return req.ok(.{ .replaced = plan.replaced, .retained = plan.retained, .summaryBytes = plan.summary_bytes });
         }
         if (eq(cmd, "compact")) {
+            // A valid explicit strategy and a trusted host callback are both
+            // required; never silently fall back after a requested summary fails.
+            const summarizer = try manualCompactionProvider(obj, self.compaction_summary_provider);
             const focus = if (obj.object.get("customInstructions")) |item| switch (item) {
                 .string => item.string,
                 else => return error.ExpectedString,
@@ -1555,12 +1585,12 @@ pub const Server = struct {
                 errdefer |err| send(io, .{
                     .type = "compaction_end",
                     .reason = "manual",
-                    .aborted = false,
+                    .aborted = summarizer != null and err == error.Aborted,
                     .willRetry = false,
                     .errorMessage = @errorName(err),
                 }) catch {};
-                const applied = try agent.compaction.compactStored(self.store, io, .{ .focus = focus }, usage.tokens) orelse return error.NoSafeCompactionBoundary;
-                break :blk applied;
+                const applied = try applyManualCompaction(self.store, io, focus, usage.tokens, summarizer);
+                break :blk applied orelse return error.NoSafeCompactionBoundary;
             };
             self.stable_entry_resume = null;
             self.fork_target_resume = null;
@@ -2701,4 +2731,57 @@ test "paged active-visible fork targets allocate only requested rows and keep fu
         _ = try hidden.appendMessage(hidden.lastEntryId(), "user", "x", null, null);
         try testing.expectError(error.VisibleForkProjectionTooLarge, visibleForkCandidateRows(&hidden, &storage));
     }
+}
+
+test "typed RPC manual compaction requires an opt-in and an injected host before applying a summary" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const Witness = struct {
+        calls: usize = 0,
+        fn call(ctx: ?*anyopaque, request: agent.compaction.summary_provider.Request, output: []u8) !usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            try t.expectEqual(agent.compaction.summary_provider.Purpose.compaction, request.purpose);
+            try t.expectEqualStrings("fictional custom instructions", request.custom_instructions);
+            try t.expectEqual(@as(usize, 4), request.rows.len);
+            for (request.rows) |row| try t.expectEqualStrings("fictional retained source", row.text);
+            const text = "fixture-generated summary";
+            @memcpy(output[0..text.len], text);
+            return text.len;
+        }
+    };
+    var witness: Witness = .{};
+    const provider: agent.compaction.summary_provider.Provider = .{ .context = &witness, .summarize = Witness.call };
+    var omitted = try std.json.parseFromSlice(Value, a, "{\"type\":\"compact\"}", .{});
+    defer omitted.deinit();
+    var opt_in = try std.json.parseFromSlice(Value, a, "{\"type\":\"compact\",\"summaryStrategy\":\"provider\"}", .{});
+    defer opt_in.deinit();
+    var local = try std.json.parseFromSlice(Value, a, "{\"type\":\"compact\",\"summaryStrategy\":\"local\"}", .{});
+    defer local.deinit();
+    try t.expect((try manualCompactionProvider(omitted.value, provider)) == null);
+    try t.expect((try manualCompactionProvider(local.value, provider)) == null);
+    try t.expectError(error.SummaryProviderUnavailable, manualCompactionProvider(opt_in.value, null));
+    for ([_][]const u8{ "null", "true", "\"unexpected\"" }) |bad| {
+        const raw = try std.fmt.allocPrint(a, "{{\"type\":\"compact\",\"summaryStrategy\":{s}}}", .{bad});
+        defer a.free(raw);
+        var parsed = try std.json.parseFromSlice(Value, a, raw, .{});
+        defer parsed.deinit();
+        try t.expectError(error.InvalidSummaryStrategy, manualCompactionProvider(parsed.value, provider));
+    }
+    try t.expectEqual(@as(usize, 0), witness.calls);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var store = try session.Store.open(a, io, dir, dir, .{});
+    defer store.deinit();
+    for (0..10) |_| _ = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional retained source", null, null);
+    try store.save(io);
+    const selected = try manualCompactionProvider(opt_in.value, provider);
+    const result = (try applyManualCompaction(&store, io, "fictional custom instructions", 40, selected)).?;
+    try t.expectEqualStrings("injected-summary", result.strategy);
+    try t.expect(std.mem.endsWith(u8, result.summary, "fixture-generated summary"));
+    try t.expectEqual(@as(usize, 1), witness.calls);
+    try t.expectEqual(@as(usize, 7), result.activeMessages);
 }
