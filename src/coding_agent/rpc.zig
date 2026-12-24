@@ -5656,6 +5656,453 @@ test "typed RPC persistent selected summary binding reopens current physical mod
     }
 }
 
+test "typed RPC one-shot affirmative summary confirmation rejects stale consumed and wrong-purpose openings without draft loss" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const confirmed = @import("summary_confirmation.zig");
+    const selected_binding = @import("summary_binding.zig");
+    const dedicated = @import("../agent/summary_dedicated.zig");
+    const receipts = @import("../agent/summary_receipt.zig");
+    const wire = @import("../agent/summary_decode.zig");
+    const Drafts = struct {
+        inventory: agent.inbox.Inventory,
+        pending: agent.inbox.Snapshot,
+        bytes: usize,
+
+        fn seed(queue: *agent.inbox.Inbox, arena: Allocator, pictures: []const ai.images.Image) !Drafts {
+            try queue.push(.steer, "fictional confirmed steering", false);
+            try queue.pushInput(.followUp, "fictional confirmed attachment", pictures, false);
+            return .{ .inventory = queue.inspect(null).?, .pending = try queue.snapshot(arena, false), .bytes = queue.bytes };
+        }
+
+        fn unchanged(self: Drafts, queue: *agent.inbox.Inbox, arena: Allocator) !void {
+            try t.expectEqualDeep(self.inventory, queue.inspect(null).?);
+            try t.expectEqualDeep(self.pending, try queue.snapshot(arena, false));
+            try t.expectEqual(self.bytes, queue.bytes);
+        }
+
+        fn take(queue: *agent.inbox.Inbox, picture: ai.images.Image) !void {
+            const steer = (try queue.pop(false)).?;
+            defer steer.deinit();
+            const follow = (try queue.pop(true)).?;
+            defer follow.deinit();
+            try t.expectEqual(@as(usize, 1), steer.items.len);
+            try t.expectEqual(@as(usize, 1), follow.items.len);
+            try t.expectEqualStrings("fictional confirmed steering", steer.items[0].text);
+            try t.expectEqualStrings("fictional confirmed attachment", follow.items[0].text);
+            try t.expectEqual(@as(usize, 0), steer.items[0].images.len);
+            try t.expectEqual(@as(usize, 1), follow.items[0].images.len);
+            try t.expectEqual(picture.format, follow.items[0].images[0].format);
+            try t.expectEqualStrings(picture.data, follow.items[0].images[0].data);
+            try t.expectEqual(@as(usize, 0), queue.count());
+        }
+    };
+    const Witness = struct {
+        const Notice = struct {
+            id_matches: bool = false,
+            selected_matches: bool = false,
+            raw_invoked: bool = false,
+            outcome: ?ManualSummaryCompletion.Outcome = null,
+            receipt: ?receipts.Receipt = null,
+            close_matches: bool = false,
+            closed_receipt: ?receipts.Receipt = null,
+        };
+        io: Io,
+        format: wire.Format,
+        index: usize = 0,
+        raw_calls: std.atomic.Value(usize) = .init(0),
+        raw_exits: std.atomic.Value(usize) = .init(0),
+        forbidden_calls: std.atomic.Value(usize) = .init(0),
+        notices: [3]Notice = .{ .{}, .{}, .{} },
+        notice_count: usize = 0,
+        close_count: usize = 0,
+        ready: Io.Event = .unset,
+        release: Io.Event = .unset,
+        timed_out: std.atomic.Value(bool) = .init(false),
+
+        fn physical(self: *const @This()) []const u8 {
+            return if (self.index == 2) "fictional-consent-b" else "fictional-consent-a";
+        }
+
+        fn forbidden(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.forbidden_calls.fetchAdd(1, .release);
+            return error.UnexpectedOrdinaryOrFallbackCall;
+        }
+
+        fn respond(raw: ?*anyopaque, alloc: Allocator, _: Io, request: dedicated.RawRequest) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const prior = self.raw_calls.fetchAdd(1, .release);
+            defer _ = self.raw_exits.fetchAdd(1, .release);
+            if (self.index == 1) return error.PurposeMismatchDispatchedRaw;
+            try t.expectEqual(@as(usize, if (self.index == 0) 0 else 1), prior);
+            try t.expectEqual(self.format, request.format);
+            try t.expectEqual(@as(usize, 0), request.options.provider_retry.max_retries);
+            try t.expect(request.options.replay_admission == .deny and !request.control.cancelled());
+            try t.expect(request.body.len <= @as(usize, if (self.index == 2) 2000 else 2800));
+            const parsed = try std.json.parseFromSlice(Value, alloc, request.body, .{});
+            defer parsed.deinit();
+            try t.expectEqualStrings(self.physical(), try str(parsed.value, "model"));
+            try t.expectEqual(@as(i64, if (self.index == 2) 9 else 16), (try field(parsed.value, if (self.format == .chat) "max_completion_tokens" else "max_output_tokens")).integer);
+            return alloc.dupe(u8, if (self.index == 0)
+                if (self.format == .chat)
+                    "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"fictional confirmed refusal text\",\"refusal\":\"fictional refusal\"}}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0,\"prompt_tokens_details\":{\"cached_tokens\":0}}}"
+                else
+                    "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional confirmed refusal text\"},{\"type\":\"refusal\",\"refusal\":\"fictional refusal\"}]}],\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"total_tokens\":0,\"input_tokens_details\":{\"cached_tokens\":0}}}"
+            else if (self.format == .chat)
+                "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"fictional fresh affirmative summary\"}}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":3}}}"
+            else
+                "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional fresh affirmative summary\"}]}],\"usage\":{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16,\"input_tokens_details\":{\"cached_tokens\":3}}}");
+        }
+
+        fn complete(raw: ?*anyopaque, value: ManualSummaryCompletion) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.notice_count += 1;
+            const notice = &self.notices[self.index];
+            notice.outcome = value.outcome;
+            if (value.request_id) |id| notice.id_matches = switch (self.index) {
+                0 => id == .string and eq(id.string, "consent-initial"),
+                1 => id == .integer and id.integer == 333,
+                2 => id == .string and eq(id.string, "consent-fresh"),
+                else => false,
+            };
+            if (value.receipt) |receipt| {
+                notice.selected_matches = receipt.format == self.format and eq(receipt.physical_model_id, self.physical());
+                notice.raw_invoked = receipt.raw_invoked;
+                notice.receipt = receipt.observation;
+            }
+            self.ready.set(self.io);
+            const duration: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5000), .clock = .awake } };
+            const until = duration.toDeadline(self.io);
+            while (!self.release.isSet()) {
+                self.release.waitTimeout(self.io, until) catch |err| switch (err) {
+                    error.Timeout => {
+                        if (until.deadline.durationFromNow(self.io).raw.toNanoseconds() <= 0) {
+                            self.timed_out.store(true, .release);
+                            return;
+                        }
+                    },
+                    error.Canceled => {
+                        self.timed_out.store(true, .release);
+                        return;
+                    },
+                };
+            }
+        }
+
+        fn close(raw: ?*anyopaque, receipt: dedicated.Receipt) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.close_count += 1;
+            const notice = &self.notices[self.index];
+            notice.close_matches = receipt.format == self.format and eq(receipt.physical_model_id, self.physical()) and receipt.raw_invoked == (self.index != 1);
+            notice.closed_receipt = receipt.observation;
+        }
+
+        fn admit(self: *@This(), server: *Server, line: []const u8, drafts: Drafts, arena: Allocator, output: *Io.Writer.Allocating) !void {
+            if (self.index > 0) {
+                self.ready.reset();
+                self.release.reset();
+            }
+            const offset = output.written().len;
+            try t.expect(try server.line(line));
+            const duration: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5000), .clock = .awake } };
+            const until = duration.toDeadline(self.io);
+            while (!self.ready.isSet()) self.ready.waitTimeout(self.io, until) catch |err| switch (err) {
+                error.Timeout => if (until.deadline.durationFromNow(self.io).raw.toNanoseconds() <= 0) return error.ConfirmedCompletionTimeout,
+                error.Canceled => return err,
+            };
+            try t.expectEqual(self.index + 1, self.notice_count);
+            try t.expectEqual(self.index, self.close_count);
+            try t.expectEqual(self.raw_calls.load(.acquire), self.raw_exits.load(.acquire));
+            try t.expectEqual(@as(usize, if (self.index == 2) 2 else 1), self.raw_calls.load(.acquire));
+            try t.expect(server.worker != null and server.current.?.manual != null and server.queue.busy());
+            const notice = self.notices[self.index];
+            try t.expect(notice.id_matches and notice.selected_matches);
+            try t.expectEqual(self.index != 1, notice.raw_invoked);
+            try drafts.unchanged(&server.queue, arena);
+            output_lock.lockUncancelable(self.io);
+            {
+                defer output_lock.unlock(self.io);
+                const frames = output.written()[offset..];
+                try t.expect(std.mem.indexOf(u8, frames, "compaction_start") != null);
+                try t.expect(std.mem.indexOf(u8, frames, "compaction_end") == null);
+            }
+            self.release.set(self.io);
+            try server.join();
+            try server.join();
+            try t.expectEqual(self.index + 1, self.close_count);
+            try t.expect(self.notices[self.index].close_matches);
+            try t.expect(std.meta.eql(notice.receipt.?, self.notices[self.index].closed_receipt.?));
+            try t.expect(!self.timed_out.load(.acquire));
+            try drafts.unchanged(&server.queue, arena);
+        }
+
+        fn denied(self: *@This(), server: *Server, line: []const u8, why: []const u8, drafts: Drafts, arena: Allocator, output: *Io.Writer.Allocating) !void {
+            const offset = output.written().len;
+            const before_raw = self.raw_calls.load(.acquire);
+            const before_notice = self.notice_count;
+            const before_close = self.close_count;
+            try t.expect(try server.line(line));
+            try t.expect(server.worker == null and server.current == null);
+            try t.expectEqual(before_raw, self.raw_calls.load(.acquire));
+            try t.expectEqual(before_notice, self.notice_count);
+            try t.expectEqual(before_close, self.close_count);
+            try t.expectEqual(@as(usize, 0), self.forbidden_calls.load(.acquire));
+            try drafts.unchanged(&server.queue, arena);
+            // Exactly a failure response, not an admitted summary lifecycle.
+            const row = try std.json.parseFromSliceLeaky(Value, arena, std.mem.trim(u8, output.written()[offset..], "\n\r"), .{});
+            try t.expectEqualStrings("response", try str(row, "type"));
+            try t.expect(!(try field(row, "success")).bool);
+            try t.expectEqualStrings(why, try str(row, "error"));
+        }
+    };
+    for ([_][]const u8{ "openai-completions", "openai-responses" }, [_]wire.Format{ .chat, .responses }) |api, format| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+        var store = try session.Store.open(a, io, dir, dir, .{});
+        defer store.deinit();
+        for (0..5) |_| {
+            const question = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional confirmation history", null, null);
+            _ = try store.session.append(.{ .id = "", .parent_id = question, .role = "assistant", .content = "fictional confirmation answer", .usage = .{ .input = 3, .output = 1 } });
+        }
+        try store.save(io);
+        const path = try a.dupe(u8, store.path.?);
+        defer a.free(path);
+        const bytes_before = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+        defer a.free(bytes_before);
+        const memory_before = try store.session.toJsonl(a);
+        defer a.free(memory_before);
+        const totals = store.session.usageTotals();
+        var catalogue = [_]@import("models.zig").Model{
+            .{ .provider = "openai", .api = api, .id = "fictional-consent-a", .name = "Fictional A", .contextWindow = 4096, .maxTokens = 32, .inputLimits = .{ .maxRequestBytes = 4096 } },
+            .{ .provider = "openai", .api = api, .id = "fictional-consent-b", .name = "Fictional B", .contextWindow = 2048, .maxTokens = 9, .inputLimits = .{ .maxRequestBytes = 2000 } },
+        };
+        var displayed: ?[]const u8 = "fictional-confirmation-display";
+        var display_owned = false;
+        defer if (display_owned) a.free(displayed.?);
+        var physical: []const u8 = "fictional-consent-a";
+        var owned_system: ?[]u8 = null;
+        var owned_context: ?[]u8 = null;
+        var effective_input: ai.transport.InputLimits = .{};
+        var effective_output: ?usize = null;
+        var cfg: loop.AgentConfig = .{
+            .provider = "openai",
+            .api = api,
+            .model = physical,
+            .system_prompt = "",
+            .compaction = .{ .context_window = 3072 },
+            .tool_filter = .{ .no_tools = true },
+        };
+        var live: live_state.LiveState = .{
+            .gpa = a,
+            .io = io,
+            .cwd = dir,
+            .agent_dir = null,
+            .available = &catalogue,
+            .catalog = .{ .models = &catalogue },
+            .agent_cfg = &cfg,
+            .owned_system = &owned_system,
+            .owned_context = &owned_context,
+            .model_display = &displayed,
+            .model_display_owned = &display_owned,
+            .active_model = &physical,
+            .active_input_limits = &effective_input,
+            .active_output_limit = &effective_output,
+            .requested_input_bytes = 3000,
+            .requested_output_limit = 16,
+            .requested_context_window = 3072,
+        };
+        live.applyMetadata(physical);
+        var fake: Witness = .{ .io = io, .format = format };
+        var owner: confirmed.Owner = .{ .live = &live, .receipt_sink = .{ .context = &fake, .observe = Witness.close } };
+        const grant: selected_binding.OfflineGrant = .{
+            .route = format,
+            .raw = .{ .context = &fake, .response = Witness.respond },
+            .limits = .{ .request_bytes = 2800, .output_tokens = 20, .response_bytes = 4096, .timeout_ms = 5000 },
+        };
+        try t.expectError(error.SummaryProviderUnavailable, owner.prepare(a, .compaction));
+        try owner.replaceGrant(grant);
+        var output: Io.Writer.Allocating = .init(a);
+        defer output.deinit();
+        const forbidden: ai.ModelClient = .{ .ptr = &fake, .completeFn = Witness.forbidden };
+        var server: Server = .{
+            .live = &live,
+            .store = &store,
+            .client = forbidden,
+            .provider = "openai",
+            .manual_summary_host = .{ .client = forbidden },
+            .manual_summary_completion = .{ .context = &fake, .complete = Witness.complete },
+            .test_request_output = &output.writer,
+            .concurrent = true,
+            .queue = .{ .gpa = a, .io = io },
+        };
+        defer server.deinit();
+        defer fake.release.set(io);
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        var picture: ai.images.Builder = .{};
+        try picture.add(sa, "GIF89a0000");
+        var drafts = try Drafts.seed(&server.queue, sa, picture.items.items);
+        const denied_line = "{\"id\":\"consent-denied\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}";
+        {
+            const offer = try owner.prepare(a, .compaction);
+            defer {
+                server.manual_summary_factory = null;
+                offer.deinit(a);
+            }
+            const detail = offer.details();
+            try t.expectEqualStrings("fictional-consent-a", detail.physical_model_id);
+            try t.expectEqualStrings(api, detail.api);
+            try t.expectEqual(agent.compaction.summary_provider.Purpose.compaction, detail.purpose);
+            try t.expectEqual(@as(usize, 16), detail.output_tokens);
+            try t.expectEqual(@as(usize, 2800), detail.input_bytes);
+            try t.expect(try server.line("{\"id\":\"inert-confirmation-preview\",\"type\":\"get_compaction_preview\"}"));
+            try t.expectEqual(@as(usize, 0), fake.raw_calls.load(.acquire));
+            try t.expectEqual(@as(usize, 0), fake.notice_count);
+            server.manual_summary_factory = try offer.affirm();
+            try fake.admit(&server, "{\"id\":\"consent-initial\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}", drafts, sa, &output);
+            try t.expect(fake.notices[0].outcome.? == .failed and fake.notices[0].outcome.?.failed == error.SummaryProviderRefused);
+            try fake.denied(&server, denied_line, "SummaryConfirmationUsed", drafts, sa, &output);
+        }
+        {
+            const stale = try owner.prepare(a, .compaction);
+            defer {
+                server.manual_summary_factory = null;
+                stale.deinit(a);
+            }
+            server.manual_summary_factory = try stale.affirm();
+            const before_switch = stale.details();
+            // An outstanding affirmation cannot bypass the ordinary
+            // pending-draft model switch gate. Claim only the test-owned
+            // drafts after demonstrating exact preservation.
+            try fake.denied(&server, "{\"id\":\"confirmed-pending-switch\",\"type\":\"set_model\",\"provider\":\"openai\",\"modelId\":\"fictional-consent-b\"}", "PendingMessages", drafts, sa, &output);
+            try t.expectEqual(before_switch.model_revision, live.summary_selection_revision.?);
+            try Drafts.take(&server.queue, picture.items.items[0]);
+            try t.expect(try server.line("{\"id\":\"confirmed-switch-b\",\"type\":\"set_model\",\"provider\":\"openai\",\"modelId\":\"fictional-consent-b\"}"));
+            try t.expectEqualStrings("fictional-consent-b", physical);
+            try t.expectEqual(before_switch.model_revision + 1, live.summary_selection_revision.?);
+            try t.expect(try server.line("{\"id\":\"confirmed-switch-a\",\"type\":\"set_model\",\"provider\":\"openai\",\"modelId\":\"fictional-consent-a\"}"));
+            try t.expectEqualStrings("fictional-consent-a", physical);
+            // No separate owner hook: actual typed setters advance the
+            // LiveState metadata revision automatically.
+            try t.expectEqual(before_switch.model_revision + 2, live.summary_selection_revision.?);
+            try t.expectEqual(before_switch.selection_generation, owner.selection_generation);
+            // Even bit-identical physical metadata after the round trip
+            // cannot resurrect an earlier affirmative action.
+            try t.expectEqualStrings(stale.details().physical_model_id, physical);
+            try t.expectEqual(@as(?usize, 16), effective_output);
+            drafts = try Drafts.seed(&server.queue, sa, picture.items.items);
+            try fake.denied(&server, denied_line, "StaleSummaryConfirmation", drafts, sa, &output);
+            try fake.denied(&server, denied_line, "SummaryConfirmationUsed", drafts, sa, &output);
+        }
+        {
+            const stale = try owner.prepare(a, .compaction);
+            defer {
+                server.manual_summary_factory = null;
+                stale.deinit(a);
+            }
+            server.manual_summary_factory = try stale.affirm();
+            const old_grant_generation = stale.details().grant_generation;
+            try owner.revoke();
+            try t.expectError(error.SummaryProviderUnavailable, owner.prepare(a, .compaction));
+            try owner.replaceGrant(grant);
+            try t.expectEqual(old_grant_generation + 2, owner.grant_generation);
+            try fake.denied(&server, denied_line, "StaleSummaryConfirmation", drafts, sa, &output);
+            try fake.denied(&server, denied_line, "SummaryConfirmationUsed", drafts, sa, &output);
+        }
+        {
+            const wrong = try owner.prepare(a, .branch);
+            defer {
+                server.manual_summary_factory = null;
+                wrong.deinit(a);
+            }
+            server.manual_summary_factory = try wrong.affirm();
+            fake.index = 1;
+            try fake.admit(&server, "{\"id\":333,\"type\":\"compact\",\"summaryStrategy\":\"provider\"}", drafts, sa, &output);
+            try t.expect(fake.notices[1].outcome.? == .failed and fake.notices[1].outcome.?.failed == error.SummaryConsentPurposeMismatch);
+            try fake.denied(&server, denied_line, "SummaryConfirmationUsed", drafts, sa, &output);
+        }
+        const memory_after_denials = try store.session.toJsonl(a);
+        defer a.free(memory_after_denials);
+        try t.expectEqualStrings(memory_before, memory_after_denials);
+        const bytes_after_denials = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+        defer a.free(bytes_after_denials);
+        try t.expectEqualStrings(bytes_before, bytes_after_denials);
+        try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+        try Drafts.take(&server.queue, picture.items.items[0]);
+        const prior_revision = live.summary_selection_revision.?;
+        try t.expect(try server.line("{\"id\":\"confirmed-fresh-switch-b\",\"type\":\"set_model\",\"provider\":\"openai\",\"modelId\":\"fictional-consent-b\"}"));
+        try t.expectEqual(prior_revision + 1, live.summary_selection_revision.?);
+        try t.expectEqualStrings("fictional-consent-b", physical);
+        drafts = try Drafts.seed(&server.queue, sa, picture.items.items);
+        {
+            const fresh = try owner.prepare(a, .compaction);
+            defer {
+                server.manual_summary_factory = null;
+                fresh.deinit(a);
+            }
+            const details = fresh.details();
+            try t.expectEqualStrings("fictional-consent-b", details.physical_model_id);
+            try t.expectEqualStrings(api, details.api);
+            try t.expectEqual(@as(usize, 9), details.output_tokens);
+            try t.expectEqual(@as(usize, 2000), details.input_bytes);
+            try t.expectEqual(live.summary_selection_revision.?, details.model_revision);
+            server.manual_summary_factory = try fresh.affirm();
+            try t.expectError(error.SummaryConfirmationUsed, fresh.affirm());
+            fake.index = 2;
+            try fake.admit(&server, "{\"id\":\"consent-fresh\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}", drafts, sa, &output);
+            try t.expect(fake.notices[2].outcome.? == .applied);
+            var persisted = try session.Session.load(a, io, path);
+            defer persisted.deinit();
+            try t.expectEqualStrings(store.session.lastEntryId().?, persisted.lastEntryId().?);
+            try t.expect(std.meta.eql(totals, persisted.usageTotals()));
+            const active = try persisted.branchEntries(a);
+            defer a.free(active);
+            try t.expectEqual(.summary, active[0].kind);
+            try t.expect(std.mem.endsWith(u8, active[0].content, "fictional fresh affirmative summary"));
+            // Give the synthetic session a new compactable suffix. Even a
+            // successful confirmation cannot be retried on another prompt.
+            const next = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional subsequent question", null, null);
+            _ = try store.session.appendMessage(next, "assistant", "fictional subsequent answer", null, null);
+            try store.save(io);
+            const before_reuse = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+            defer a.free(before_reuse);
+            try fake.denied(&server, denied_line, "SummaryConfirmationUsed", drafts, sa, &output);
+            const after_reuse = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+            defer a.free(after_reuse);
+            try t.expectEqualStrings(before_reuse, after_reuse);
+        }
+        try t.expectEqual(@as(usize, 2), fake.raw_calls.load(.acquire));
+        try t.expectEqual(@as(usize, 2), fake.raw_exits.load(.acquire));
+        try t.expectEqual(@as(usize, 3), fake.notice_count);
+        try t.expectEqual(@as(usize, 3), fake.close_count);
+        try t.expectEqual(@as(usize, 0), fake.forbidden_calls.load(.acquire));
+        const refusal = fake.notices[0].receipt.?;
+        try t.expectEqual(receipts.ClientState.invoked_response_unknown, refusal.client);
+        try t.expectEqual(@as(u64, 0), refusal.numeric.reported.input_total);
+        try t.expectEqual(@as(?u64, 0), refusal.numeric.reported.total_tokens);
+        try t.expect(std.meta.eql(ai.Usage{}, refusal.numeric.reported.normalized.?));
+        const mismatch = fake.notices[1].receipt.?;
+        try t.expectEqual(receipts.ClientState.invoked_response_unknown, mismatch.client);
+        try t.expect(mismatch.numeric == .unvalidated and !fake.notices[1].raw_invoked);
+        const success = fake.notices[2].receipt.?;
+        try t.expectEqual(receipts.ClientState.response_observed, success.client);
+        try t.expectEqual(@as(u64, 12), success.numeric.reported.input_total);
+        try t.expectEqual(@as(u64, 4), success.numeric.reported.output_total);
+        try t.expectEqual(@as(?u64, 16), success.numeric.reported.total_tokens);
+        try t.expectEqual(@as(?u64, 3), success.numeric.reported.cached_tokens);
+        try t.expect(success.numeric.reported.normalized.?.cost == null);
+        try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+        try drafts.unchanged(&server.queue, sa);
+        try Drafts.take(&server.queue, picture.items.items[0]);
+        try t.expect(std.mem.indexOf(u8, output.written(), "fictional confirmed refusal text") == null);
+    }
+}
+
 test "typed RPC line executes an injected fictional summary with exact success and cancellation frames" {
     const t = std.testing;
     const a = t.allocator;
