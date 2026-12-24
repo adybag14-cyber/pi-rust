@@ -948,12 +948,12 @@ fn heldThinkingCycle(ctx: *Case) !void {
     };
     const Fixture = struct {
         fn input(case_ctx: *Case, count: usize) ![]const u8 {
-            var commands: std.Io.Writer.Allocating = .init(case_ctx.a);
-            defer commands.deinit();
-            try commands.writer.writeAll("{\"type\":\"get_state\",\"id\":\"initial\"}\n{\"type\":\"get_available_thinking_levels\",\"id\":\"levels\"}\n");
-            for (0..count) |_| try commands.writer.writeAll("{\"type\":\"cycle_thinking_level\",\"id\":\"cycle\"}\n");
-            try commands.writer.writeAll("{\"type\":\"get_state\",\"id\":\"final\"}\n");
-            return try commands.toOwnedSlice();
+            var request_writer: std.Io.Writer.Allocating = .init(case_ctx.a);
+            defer request_writer.deinit();
+            try request_writer.writer.writeAll("{\"type\":\"get_state\",\"id\":\"initial\"}\n{\"type\":\"get_available_thinking_levels\",\"id\":\"levels\"}\n");
+            for (0..count) |_| try request_writer.writer.writeAll("{\"type\":\"cycle_thinking_level\",\"id\":\"cycle\"}\n");
+            try request_writer.writer.writeAll("{\"type\":\"get_state\",\"id\":\"final\"}\n");
+            return try request_writer.toOwnedSlice();
         }
 
         fn response(row: Case.Json, id: []const u8, command: []const u8) !Case.Json {
