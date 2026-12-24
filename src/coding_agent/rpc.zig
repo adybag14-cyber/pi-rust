@@ -8,6 +8,8 @@ const Value = std.json.Value;
 const ai = @import("../ai/root.zig");
 const agent = @import("../agent/root.zig");
 const loop = @import("../agent/loop.zig");
+const summary_model = @import("../agent/summary_model.zig");
+const summary_attempt = @import("../agent/summary_attempt.zig");
 const session = agent.session;
 const live_state = @import("live_state.zig");
 const resources = @import("resources.zig");
@@ -80,6 +82,8 @@ const Request = struct {
     fn emit(self: Request, data: anytype) !void {
         if (@import("builtin").is_test) {
             if (self.test_output) |writer| {
+                output_lock.lockUncancelable(self.io);
+                defer output_lock.unlock(self.io);
                 try std.json.Stringify.value(data, options, writer);
                 return writer.writeByte('\n');
             }
@@ -96,6 +100,19 @@ const Request = struct {
 
     fn fail(self: Request, why: []const u8) !void {
         return self.emit(.{ .id = self.id, .type = "response", .command = self.command, .success = false, .@"error" = why });
+    }
+
+    fn clone(self: Request, a: Allocator) !Request {
+        var owned = self;
+        owned.command = try a.dupe(u8, self.command);
+        if (self.id) |id| {
+            owned.id = switch (id) {
+                .string => .{ .string = try a.dupe(u8, id.string) },
+                .integer => id,
+                else => return error.InvalidRequestId,
+            };
+        }
+        return owned;
     }
 };
 
@@ -681,6 +698,7 @@ const SettlementRequestId = union(enum) {
 
 const Running = struct {
     shell: ?DirectShell = null,
+    manual: ?ManualCompaction = null,
     settlement_id: ?SettlementRequestId = null,
     storage: std.heap.ArenaAllocator,
     prompt: []const u8,
@@ -689,6 +707,47 @@ const Running = struct {
     name: []const u8,
     path: ?[]const u8,
     parent: ?[]const u8,
+};
+
+/// An embedding may explicitly inject a separate borrowed model client and
+/// an observation sink with lifetime through the join. No CLI option or
+/// JSONL field installs this host; the ordinary prompt client is never used.
+/// The sink executes on the manual owner, must be bounded and not reenter
+/// this Server or the store. Host client allocations must be worker-safe.
+pub const ManualSummaryHost = summary_attempt.Host;
+pub const ManualSummaryAttempt = summary_attempt.Attempt;
+pub const ManualSummaryFactory = summary_attempt.Factory;
+pub const ManualSummaryControl = agent.compaction.summary_provider.AttemptControl;
+
+const ManualSource = union(enum) {
+    host: ManualSummaryHost,
+    factory: ManualSummaryFactory,
+
+    fn open(self: ManualSource, a: Allocator, io: Io, control: *ManualSummaryControl) !ManualSummaryAttempt {
+        return switch (self) {
+            .host => |host| .{ .host = host },
+            .factory => |factory| try factory.open(factory.context, a, io, control),
+        };
+    }
+};
+
+const ManualCompaction = struct {
+    const Control = ManualSummaryControl;
+    req: Request,
+    attempt: ManualSummaryAttempt,
+    before: u64,
+    control: *Control,
+    announced: bool = false,
+
+    fn adapter(self: ManualCompaction, a: Allocator, io: Io) summary_model.Adapter {
+        return .{
+            .allocator = a,
+            .client = self.attempt.host.client,
+            .attempt = self.control,
+            .observation_sink = self.attempt.host.observation_sink,
+            .manual_driver = .{ .io = io, .timeout_ms = self.attempt.host.timeout_ms },
+        };
+    }
 };
 /// Serialize notices from the input and agent threads without holding an
 /// inbox lock during stdout I/O. Intermediate rapid changes may coalesce;
@@ -761,6 +820,11 @@ pub const Server = struct {
     // Explicit embedding-only callback. Neither JSONL nor the default native
     // executable can install one or use the main prompt's model implicitly.
     compaction_summary_provider: ?agent.compaction.summary_provider.Provider = null,
+    manual_summary_host: ?ManualSummaryHost = null,
+    // Explicit per-attempt factory, preferred when both are installed. Open
+    // is non-invoking admission on the input owner; the returned client and
+    // receipt state are fresh and stay alive through the outer worker join.
+    manual_summary_factory: ?ManualSummaryFactory = null,
     test_request_output: TestRequestOutput = no_test_request_output,
 
     queue: agent.inbox.Inbox,
@@ -844,6 +908,7 @@ pub const Server = struct {
             defer {
                 self.worker = null;
                 self.shell_phase.store(.idle, .release);
+                if (self.current.?.manual) |manual| manual.attempt.release(self.live.gpa);
                 self.current.?.storage.deinit();
                 self.current = null;
             }
@@ -851,13 +916,27 @@ pub const Server = struct {
         }
     }
     pub fn deinit(self: *Server) void {
+        _ = self.cancelManualSummary();
         self.join() catch {};
         self.queue.deinit();
+    }
+
+    /// Input owner signals only the attempt gate. The inner request owner
+    /// alone cancels/joins its model future; never cancel the outer worker.
+    /// Call before a blocking shutdown join, including normal EOF.
+    pub fn cancelManualSummary(self: *Server) ?ManualCompaction.Control.CancelResult {
+        if (self.worker == null) return null;
+        if (self.current) |current| if (current.manual) |manual| return manual.control.requestCancel();
+        return null;
     }
 
     fn background(self: *Server) anyerror!void {
         self.ready.waitUncancelable(self.live.io);
         defer self.queue.finish();
+        if (self.current.?.manual) |manual| {
+            defer self.queue.compacting.store(false, .release);
+            return self.runManualCompaction(manual, self.current.?.prompt);
+        }
         var scratch = std.heap.ArenaAllocator.init(self.live.gpa);
         defer scratch.deinit();
         if (self.current.?.shell) |shell| {
@@ -866,6 +945,97 @@ pub const Server = struct {
             };
         }
         try self.executePrompt(scratch.allocator(), self.current.?.prompt, self.current.?.images, self.current.?.settlement_id);
+    }
+
+    fn runManualCompaction(self: *Server, manual: ManualCompaction, focus: []const u8) !void {
+        const io = self.live.io;
+        var adapter = manual.adapter(self.live.gpa, io);
+        const summarizer = adapter.provider();
+        defer summarizer.finishAttempt();
+        // A failed start frame cannot admit a model invocation.
+        if (!manual.announced) return;
+        const req = manual.req;
+        const applied = applyManualCompaction(self.store, io, focus, manual.before, summarizer);
+        const result: anyerror!agent.compaction.Result = blk: {
+            const value = applied catch |err| break :blk err;
+            if (value) |projection| break :blk projection;
+            break :blk if (manual.control.cancelled()) error.Aborted else error.NoSafeCompactionBoundary;
+        };
+        if (result) |value| {
+            self.stable_entry_resume = null;
+            self.fork_target_resume = null;
+            self.queue.message_count.store(value.activeMessages, .release);
+            try req.emit(.{ .type = "compaction_end", .reason = "manual", .aborted = false, .willRetry = false, .result = value });
+            return req.ok(value);
+        } else |err| {
+            try req.emit(.{
+                .type = "compaction_end",
+                .reason = "manual",
+                .aborted = err == error.Aborted,
+                .willRetry = false,
+                .errorMessage = @errorName(err),
+            });
+            return req.fail(@errorName(err));
+        }
+    }
+
+    fn startManualCompaction(self: *Server, req: Request, focus: []const u8, before: u64, active: usize, source: ManualSource) !void {
+        const io = self.live.io;
+        const sess = &self.store.session;
+        std.debug.assert(self.concurrent and self.worker == null and self.current == null and !self.queue.busy());
+        {
+            var storage = std.heap.ArenaAllocator.init(self.live.gpa);
+            errdefer storage.deinit();
+            const a = storage.allocator();
+            const control = try a.create(ManualCompaction.Control);
+            control.* = .{};
+            const owned_req = try req.clone(a);
+            const owned_focus = try a.dupe(u8, focus);
+            const id = try a.dupe(u8, sess.id);
+            const name = try a.dupe(u8, sess.name);
+            const path = if (self.store.path) |p| try a.dupe(u8, p) else null;
+            const parent = if (sess.parent_session) |p| try a.dupe(u8, p) else null;
+            // Open only after the explicit request's cloned state fits. On
+            // open error no attempt is admitted, and no fallback is tried.
+            const attempt = try source.open(self.live.gpa, io, control);
+            const manual: ManualCompaction = .{ .req = owned_req, .attempt = attempt, .before = before, .control = control };
+            // If spawning fails, there is no worker to join. Finalize the
+            // not-invoked receipt and release before the guard is freed.
+            errdefer {
+                var adapter = manual.adapter(self.live.gpa, io);
+                adapter.provider().finishAttempt();
+                attempt.release(self.live.gpa);
+            }
+            self.current = .{
+                .manual = manual,
+                .storage = storage,
+                .prompt = owned_focus,
+                .images = &.{},
+                .id = id,
+                .name = name,
+                .path = path,
+                .parent = parent,
+            };
+            errdefer self.current = null;
+            self.queue.begin(active);
+            self.queue.compacting.store(true, .release);
+            errdefer {
+                self.queue.compacting.store(false, .release);
+                self.queue.finish();
+            }
+            self.ready.reset();
+            self.worker = try io.concurrent(background, .{self});
+        }
+        // The worker cannot read the copied request until the start frame
+        // is emitted. On delivery failure, release the gate and join first.
+        req.emit(.{ .type = "compaction_start", .reason = "manual" }) catch |err| {
+            _ = self.cancelManualSummary();
+            self.ready.set(io);
+            self.join() catch {};
+            return err;
+        };
+        self.current.?.manual.?.announced = true;
+        self.ready.set(io);
     }
     fn retryObservation(self: *Server, state: *RetryObservation) ?*RetryObservation {
         if (!self.retry_attempt_events or !self.wire_deltas or !self.settled_events or self.live.agent_cfg.request_monitor != null) return null;
@@ -1079,6 +1249,8 @@ pub const Server = struct {
             return true;
         };
         if (obj == .object and obj.object.contains("method") and !obj.object.contains("type")) {
+            if (self.queue.busy() and self.current != null and self.current.?.manual != null)
+                return self.legacyWhileManual(arena, text, req);
             try self.join();
             return self.legacy(arena, text);
         }
@@ -1098,12 +1270,37 @@ pub const Server = struct {
             return true;
         };
         if (eq(req.command, "quit") or eq(req.command, "exit")) {
+            _ = self.cancelManualSummary();
             try self.join();
             try req.ok({});
             return false;
         }
         if (self.worker != null and !self.queue.busy()) try self.join();
         self.dispatch(arena, req, obj) catch |err| try req.fail(@errorName(err));
+        return true;
+    }
+
+    /// Legacy control messages may arrive while the manual owner holds the
+    /// session. Validate before any shutdown signal; ordinary legacy errors
+    /// and ping are complete frames, and prompts cannot access the session.
+    fn legacyWhileManual(self: *Server, arena: Allocator, text: []const u8, output: Request) !bool {
+        const req = modes.parseRpcLine(arena, text) catch {
+            try output.emit(.{ .id = "?", .@"error" = "invalid request" });
+            return true;
+        };
+        if (eq(req.method, "quit") or eq(req.method, "exit")) {
+            _ = self.cancelManualSummary();
+            try self.join();
+            try output.emit(.{ .id = req.id, .result = "bye" });
+            return false;
+        }
+        if (eq(req.method, "ping")) {
+            try output.emit(.{ .id = req.id, .result = "pong" });
+        } else if (eq(req.method, "prompt")) {
+            try output.emit(.{ .id = req.id, .@"error" = "AgentBusy" });
+        } else {
+            try output.emit(.{ .id = req.id, .@"error" = "unknown method" });
+        }
         return true;
     }
 
@@ -1146,6 +1343,18 @@ pub const Server = struct {
         const io = self.live.io;
         const running = self.worker != null;
         const shell_running = self.current != null and self.current.?.shell != null;
+        const manual_running = self.current != null and self.current.?.manual != null;
+        if (manual_running) {
+            if (eq(cmd, "abort")) {
+                const decision = self.cancelManualSummary() orelse unreachable;
+                return req.ok(.{ .abortRequested = decision == .requested, .mode = "manual-summary", .commitmentBegun = decision == .commitment_begun });
+            }
+            // Do not admit new messages or touch mutable session/client
+            // state until the manual owner has joined. Explicit queue
+            // inspection and user-directed queue controls remain available.
+            if (!eq(cmd, "get_state") and !eq(cmd, "get_queue") and !eq(cmd, "clear_queue") and
+                !eq(cmd, "set_steering_mode") and !eq(cmd, "set_follow_up_mode")) return error.AgentBusy;
+        }
         if (eq(cmd, "abort_bash")) return req.ok(.{ .cancelled = try self.abortDirectShell() });
         if (shell_running and eq(cmd, "abort")) return req.ok(.{ .abortRequested = try self.abortDirectShell(), .mode = "direct-shell" });
         if (shell_running and !eq(cmd, "get_state")) return error.AgentBusy;
@@ -1158,7 +1367,7 @@ pub const Server = struct {
                 .sessionId = if (curr) |c| c.id else self.store.session.id,
                 .parentSession = if (curr) |c| c.parent else self.store.session.parent_session,
                 .sessionName = if (name.len == 0) null else name,
-                .isStreaming = running and !shell_running,
+                .isStreaming = running and !shell_running and !manual_running,
                 .requestTimeoutMs = self.live.agent_cfg.request_timeout_ms,
                 .maxRequestBytes = if (self.live.active_input_limits) |limits| limits.maxRequestBytes else null,
                 .isBashRunning = shell_running,
@@ -1589,7 +1798,12 @@ pub const Server = struct {
         if (eq(cmd, "compact")) {
             // A valid explicit strategy and a trusted host callback are both
             // required; never silently fall back after a requested summary fails.
-            const summarizer = try manualCompactionProvider(obj, self.compaction_summary_provider);
+            const mode = try ManualCompactionMode.parse(obj);
+            const async_source: ?ManualSource = if (mode == .provider and self.concurrent)
+                if (self.manual_summary_factory) |factory| .{ .factory = factory } else if (self.manual_summary_host) |host| .{ .host = host } else null
+            else
+                null;
+            const summarizer = if (async_source == null) try manualCompactionProvider(obj, self.compaction_summary_provider) else null;
             const focus = if (obj.object.get("customInstructions")) |item| switch (item) {
                 .string => item.string,
                 else => return error.ExpectedString,
@@ -1597,6 +1811,7 @@ pub const Server = struct {
             const before = try sess.branchEntries(arena);
             if (before.len <= 7) return error.SessionTooShort;
             const usage = try self.live.agent_cfg.contextUsage(arena, sess);
+            if (async_source) |source| return self.startManualCompaction(req, focus, usage.tokens, before.len, source);
             try req.emit(.{ .type = "compaction_start", .reason = "manual" });
             const result = blk: {
                 errdefer |err| req.emit(.{
@@ -2801,6 +3016,950 @@ test "typed RPC manual compaction requires an opt-in and an injected host before
     try t.expect(std.mem.endsWith(u8, result.summary, "fixture-generated summary"));
     try t.expectEqual(@as(usize, 1), witness.calls);
     try t.expectEqual(@as(usize, 7), result.activeMessages);
+}
+
+test "concurrent injected manual RPC summary joins its real blocked client and preserves drafts across abort and shutdown" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const Scenario = enum { abort, quit, legacy_commands_abort, legacy_commands_complete, legacy_quit, legacy_exit, eof, deinit, late_abort };
+    const Witness = struct {
+        io: Io,
+        immediate: bool,
+        complete_on_wake: bool,
+        blocked: Io.Event = .unset,
+        receipt_ready: Io.Event = .unset,
+        release_receipt: Io.Event = .unset,
+        calls: std.atomic.Value(usize) = .init(0),
+        exits: std.atomic.Value(usize) = .init(0),
+        cancelled: std.atomic.Value(bool) = .init(false),
+        ordinary: std.atomic.Value(usize) = .init(0),
+        receipt_timed_out: std.atomic.Value(bool) = .init(false),
+        receipts: usize = 0,
+        observation: summary_model.Observation = .not_invoked,
+
+        fn ordinaryCall(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.ordinary.fetchAdd(1, .release);
+            return error.UnexpectedOrdinaryModelCall;
+        }
+
+        fn complete(raw: *anyopaque, alloc: Allocator, messages: []const ai.ChatMessage, tools: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.calls.fetchAdd(1, .release);
+            defer _ = self.exits.fetchAdd(1, .release);
+            try t.expectEqualStrings("[]", tools);
+            try t.expectEqual(@as(usize, 2), messages.len);
+            const wire = try std.json.parseFromSlice(Value, alloc, messages[1].content, .{});
+            defer wire.deinit();
+            try t.expectEqualStrings("compaction", try str(wire.value, "purpose"));
+            try t.expectEqualStrings("fictional owned focus", try str(wire.value, "customInstructions"));
+            if (!self.immediate) {
+                if (self.blocked.wait(self.io)) |_| {
+                    if (!self.complete_on_wake) return error.UnexpectedFictionalWake;
+                } else |err| {
+                    if (err != error.Canceled) return err;
+                    self.cancelled.store(true, .release);
+                }
+            }
+            const content = try alloc.dupe(u8, "fictional joined summary");
+            errdefer alloc.free(content);
+            return .{ .content = content, .tool_calls = try alloc.alloc(ai.ToolCall, 0), .usage = .{ .input = 23, .output = 5 } };
+        }
+
+        fn observe(raw: ?*anyopaque, value: summary_model.Observation) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.receipts += 1;
+            self.observation = value;
+            self.receipt_ready.set(self.io);
+            // Only the synthetic late-abort case holds the worker after
+            // commitment and before delivery, with a bounded wait.
+            if (self.immediate) self.release_receipt.waitTimeout(self.io, .{ .duration = .{ .raw = .fromMilliseconds(5000), .clock = .awake } }) catch {
+                self.receipt_timed_out.store(true, .release);
+            };
+        }
+
+        fn waitBlocked(self: *@This()) !void {
+            for (0..1000) |_| {
+                if (@atomicLoad(Io.Event, &self.blocked, .acquire) == .waiting) return;
+                if (self.exits.load(.acquire) != 0) return error.ClientDidNotBlock;
+                try self.io.sleep(.fromMilliseconds(5), .awake);
+            }
+            return error.FictionalClientWaitTimeout;
+        }
+    };
+
+    for ([_]Scenario{ .abort, .quit, .legacy_commands_abort, .legacy_commands_complete, .legacy_quit, .legacy_exit, .eof, .deinit, .late_abort }) |scenario| {
+        const committed = scenario == .late_abort or scenario == .legacy_commands_complete;
+        const legacy_commands = scenario == .legacy_commands_abort or scenario == .legacy_commands_complete;
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+        var store = try session.Store.open(a, io, dir, dir, .{});
+        defer store.deinit();
+        for (0..5) |_| {
+            const question = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional question", null, null);
+            _ = try store.session.appendMessage(question, "assistant", "fictional answer", null, null);
+        }
+        try store.save(io);
+        const path = try a.dupe(u8, store.path.?);
+        defer a.free(path);
+        const raw_before = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+        defer a.free(raw_before);
+        const memory_before = try store.session.toJsonl(a);
+        defer a.free(memory_before);
+        const totals = store.session.usageTotals();
+        var cfg = loop.AgentConfig{ .system_prompt = "", .tool_filter = .{ .no_tools = true } };
+        var owned_system: ?[]u8 = null;
+        var owned_context: ?[]u8 = null;
+        var model: ?[]const u8 = null;
+        var model_owned = false;
+        var live: live_state.LiveState = .{
+            .gpa = a,
+            .io = io,
+            .cwd = dir,
+            .agent_dir = null,
+            .agent_cfg = &cfg,
+            .owned_system = &owned_system,
+            .owned_context = &owned_context,
+            .model_display = &model,
+            .model_display_owned = &model_owned,
+        };
+        var fake: Witness = .{ .io = io, .immediate = scenario == .late_abort, .complete_on_wake = scenario == .legacy_commands_complete };
+        var captured: Io.Writer.Allocating = .init(a);
+        defer captured.deinit();
+        var server: Server = .{
+            .live = &live,
+            .store = &store,
+            .client = .{ .ptr = &fake, .completeFn = Witness.ordinaryCall },
+            .provider = "fictional-disabled",
+            .manual_summary_host = .{
+                .client = .{ .ptr = &fake, .completeFn = Witness.complete },
+                .timeout_ms = 10_000,
+                .observation_sink = .{ .context = &fake, .observe = Witness.observe },
+            },
+            .test_request_output = &captured.writer,
+            .concurrent = true,
+            .queue = .{ .gpa = a, .io = io },
+        };
+        var alive = true;
+        defer if (alive) server.deinit();
+        defer fake.release_receipt.set(io);
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        var picture: ai.images.Builder = .{};
+        try picture.add(sa, "GIF89a0000");
+        try server.queue.push(.steer, "fictional steering draft", false);
+        try server.queue.pushInput(.followUp, "fictional image draft", picture.items.items, false);
+        const queue_before = server.queue.inspect(null).?;
+        const pending = try server.queue.snapshot(sa, false);
+        const pending_bytes = server.queue.bytes;
+
+        // Preview remains local. Possession of an injected host is not
+        // dispatch authority without the explicit provider strategy.
+        try t.expect(try server.line("{\"id\":\"preview\",\"type\":\"get_compaction_preview\"}"));
+        try t.expectEqual(@as(usize, 0), fake.calls.load(.acquire));
+        try t.expect(try server.line("{\"id\":\"fictional-owned-request-id\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"fictional owned focus\"}"));
+        try t.expect(server.worker != null and server.current.?.manual != null);
+        if (scenario == .late_abort) {
+            try fake.receipt_ready.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(5000), .clock = .awake } });
+        } else {
+            try fake.waitBlocked();
+        }
+        try t.expect(server.queue.busy() and server.queue.compacting.load(.acquire));
+        try t.expect(try server.line("{\"id\":\"state\",\"type\":\"get_state\"}"));
+        try t.expect(try server.line("{\"id\":\"queue\",\"type\":\"get_queue\"}"));
+        try t.expect(try server.line("{\"id\":\"new-prompt\",\"type\":\"prompt\",\"message\":\"do not admit\",\"streamingBehavior\":\"steer\"}"));
+        try t.expect(try server.line("{\"id\":\"new-steer\",\"type\":\"steer\",\"message\":\"do not admit\"}"));
+        try t.expect(try server.line("{\"id\":\"new-follow\",\"type\":\"follow_up\",\"message\":\"do not admit\"}"));
+        if (legacy_commands) {
+            // Each legacy non-shutdown request must return while the inner
+            // request is genuinely blocked, without publishing usage or
+            // mutating either pending lane. In particular an invalid quit
+            // (missing request ID) is not shutdown authority.
+            for ([_][]const u8{
+                "{\"id\":712,\"method\":\"ping\"}",
+                "{\"method\":\"quit\"}",
+                "{\"id\":null,\"method\":\"exit\"}",
+                "{\"id\":\"invalid-method\",\"method\":7}",
+                "{\"id\":\"legacy-prompt\",\"method\":\"prompt\",\"params\":{\"prompt\":\"do not admit\"}}",
+                "{\"id\":\"legacy-unknown\",\"method\":\"fictional-unknown\"}",
+                "{",
+            }) |legacy_line| {
+                try t.expect(try server.line(legacy_line));
+                try t.expect(server.worker != null and server.current.?.manual != null);
+                try t.expect(server.queue.busy() and server.queue.compacting.load(.acquire) and !server.queue.aborted());
+                try t.expectEqual(.waiting, @atomicLoad(Io.Event, &fake.blocked, .acquire));
+                try t.expectEqual(@as(usize, 1), fake.calls.load(.acquire));
+                try t.expectEqual(@as(usize, 0), fake.exits.load(.acquire));
+                try t.expect(!fake.cancelled.load(.acquire));
+                try t.expect(!fake.receipt_ready.isSet());
+                try t.expectEqualDeep(queue_before, server.queue.inspect(null).?);
+                try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+                try t.expectEqual(pending_bytes, server.queue.bytes);
+            }
+        }
+        switch (scenario) {
+            .abort, .legacy_commands_abort, .late_abort => {
+                try t.expect(try server.line("{\"id\":\"abort\",\"type\":\"abort\"}"));
+                fake.release_receipt.set(io);
+                try server.join();
+            },
+            .quit => try t.expect(!try server.line("{\"id\":\"quit\",\"type\":\"quit\"}")),
+            .legacy_commands_complete => {
+                fake.blocked.set(io);
+                try server.join();
+            },
+            .legacy_quit => try t.expect(!try server.line("{\"id\":\"legacy-quit\",\"method\":\"quit\"}")),
+            .legacy_exit => try t.expect(!try server.line("{\"id\":\"legacy-exit\",\"method\":\"exit\"}")),
+            .eof => {
+                // Same signal-before-join sequence as normal main RPC EOF.
+                try t.expectEqual(.requested, server.cancelManualSummary().?);
+                try server.join();
+            },
+            .deinit => {
+                server.deinit();
+                alive = false;
+            },
+        }
+        if (alive) {
+            try t.expect(server.worker == null and server.current == null);
+            try t.expect(!server.queue.busy() and !server.queue.aborted() and !server.queue.compacting.load(.acquire));
+            try t.expectEqualDeep(queue_before, server.queue.inspect(null).?);
+            try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+            try t.expectEqual(pending_bytes, server.queue.bytes);
+            // Only the fixture claims these fictional drafts after all
+            // preservation assertions; verify the owned image bytes too.
+            const steering = (try server.queue.pop(false)).?;
+            defer steering.deinit();
+            const follow = (try server.queue.pop(true)).?;
+            defer follow.deinit();
+            try t.expectEqual(@as(usize, 1), steering.items.len);
+            try t.expectEqual(@as(usize, 1), follow.items.len);
+            try t.expectEqualStrings("fictional steering draft", steering.items[0].text);
+            try t.expectEqualStrings("fictional image draft", follow.items[0].text);
+            try t.expectEqual(@as(usize, 0), steering.items[0].images.len);
+            try t.expectEqual(@as(usize, 1), follow.items[0].images.len);
+            try t.expectEqual(picture.items.items[0].format, follow.items[0].images[0].format);
+            try t.expectEqualStrings(picture.items.items[0].data, follow.items[0].images[0].data);
+        }
+        try t.expectEqual(@as(usize, 0), fake.ordinary.load(.acquire));
+        try t.expectEqual(@as(usize, 1), fake.calls.load(.acquire));
+        try t.expectEqual(@as(usize, 1), fake.exits.load(.acquire));
+        try t.expectEqual(!committed, fake.cancelled.load(.acquire));
+        try t.expect(!fake.receipt_timed_out.load(.acquire));
+        try t.expectEqual(@as(usize, 1), fake.receipts);
+        try t.expect(fake.observation == .response_observed);
+        try t.expect(std.meta.eql(ai.Usage{ .input = 23, .output = 5 }, fake.observation.response_observed.usage.?));
+        try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+        if (committed) {
+            var reopened = try session.Session.load(a, io, path);
+            defer reopened.deinit();
+            try t.expectEqualStrings(store.session.lastEntryId().?, reopened.lastEntryId().?);
+            try t.expect(reopened.entries.items.len > 10);
+        } else {
+            const raw_after = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+            defer a.free(raw_after);
+            try t.expectEqualStrings(raw_before, raw_after);
+            const memory_after = try store.session.toJsonl(a);
+            defer a.free(memory_after);
+            try t.expectEqualStrings(memory_before, memory_after);
+        }
+
+        // Both threads' complete frames must parse, and the copied request
+        // ID must survive its original reader arena through the outer join.
+        var lines = std.mem.splitScalar(u8, captured.written(), '\n');
+        var starts: usize = 0;
+        var ends: usize = 0;
+        var correlated: usize = 0;
+        var rejections: usize = 0;
+        var abort_replies: usize = 0;
+        var quit_replies: usize = 0;
+        var legacy_ping_replies: usize = 0;
+        var legacy_invalid_replies: usize = 0;
+        var legacy_prompt_replies: usize = 0;
+        var legacy_unknown_replies: usize = 0;
+        var legacy_shutdown_replies: usize = 0;
+        var malformed_replies: usize = 0;
+        var controls: usize = 0;
+        while (lines.next()) |line_text| {
+            if (line_text.len == 0) continue;
+            const row = try std.json.parseFromSliceLeaky(Value, sa, line_text, .{});
+            if (row.object.get("type")) |kind| {
+                if (eq(kind.string, "compaction_start")) {
+                    starts += 1;
+                    try t.expectEqual(@as(usize, 0), ends);
+                } else if (eq(kind.string, "compaction_end")) {
+                    ends += 1;
+                    try t.expectEqual(@as(usize, 1), starts);
+                    try t.expectEqual(!committed, (try field(row, "aborted")).bool);
+                    try t.expect(!(try field(row, "willRetry")).bool);
+                } else {
+                    try t.expectEqualStrings("response", kind.string);
+                    if (eq(try str(row, "command"), "unknown")) {
+                        malformed_replies += 1;
+                        try t.expectEqualStrings("invalid JSON", try str(row, "error"));
+                        try t.expect(!(try field(row, "success")).bool);
+                        try t.expectEqual(@as(usize, 0), correlated);
+                        continue;
+                    }
+                    const id = try str(row, "id");
+                    if (eq(id, "fictional-owned-request-id")) {
+                        correlated += 1;
+                        try t.expectEqual(@as(usize, 1), ends);
+                        try t.expectEqual(committed, (try field(row, "success")).bool);
+                        if (!committed) try t.expectEqualStrings("Aborted", try str(row, "error"));
+                    } else if (eq(id, "abort")) {
+                        abort_replies += 1;
+                        const data = try field(row, "data");
+                        try t.expectEqualStrings("manual-summary", try str(data, "mode"));
+                        try t.expectEqual(scenario != .late_abort, (try field(data, "abortRequested")).bool);
+                        try t.expectEqual(scenario == .late_abort, (try field(data, "commitmentBegun")).bool);
+                    } else if (eq(id, "quit")) {
+                        quit_replies += 1;
+                        try t.expectEqual(@as(usize, 1), correlated);
+                    } else if (eq(id, "new-prompt") or eq(id, "new-steer") or eq(id, "new-follow")) {
+                        rejections += 1;
+                        try t.expect(!(try field(row, "success")).bool);
+                        try t.expectEqualStrings("AgentBusy", try str(row, "error"));
+                    } else if (eq(id, "state") or eq(id, "queue") or eq(id, "preview")) {
+                        controls += 1;
+                        try t.expect((try field(row, "success")).bool);
+                        if (eq(id, "state")) {
+                            const state = try field(row, "data");
+                            try t.expect((try field(state, "isCompacting")).bool);
+                            try t.expect(!(try field(state, "isStreaming")).bool);
+                        }
+                    } else return error.UnexpectedManualResponse;
+                }
+            } else {
+                const id = try str(row, "id");
+                if (eq(id, "legacy-quit") or eq(id, "legacy-exit")) {
+                    legacy_shutdown_replies += 1;
+                    try t.expectEqualStrings("bye", try str(row, "result"));
+                    try t.expectEqual(@as(usize, 1), correlated);
+                } else {
+                    try t.expectEqual(@as(usize, 0), correlated);
+                    if (eq(id, "712")) {
+                        legacy_ping_replies += 1;
+                        try t.expectEqualStrings("pong", try str(row, "result"));
+                    } else if (eq(id, "?")) {
+                        legacy_invalid_replies += 1;
+                        try t.expectEqualStrings("invalid request", try str(row, "error"));
+                    } else if (eq(id, "legacy-prompt")) {
+                        legacy_prompt_replies += 1;
+                        try t.expectEqualStrings("AgentBusy", try str(row, "error"));
+                    } else if (eq(id, "legacy-unknown")) {
+                        legacy_unknown_replies += 1;
+                        try t.expectEqualStrings("unknown method", try str(row, "error"));
+                    } else return error.UnexpectedLegacyResponse;
+                }
+            }
+        }
+        try t.expectEqual(@as(usize, 1), starts);
+        try t.expectEqual(@as(usize, 1), ends);
+        try t.expectEqual(@as(usize, 1), correlated);
+        try t.expectEqual(@as(usize, 3), rejections);
+        try t.expectEqual(@as(usize, 3), controls);
+        try t.expectEqual(@as(usize, if (scenario == .abort or scenario == .legacy_commands_abort or scenario == .late_abort) 1 else 0), abort_replies);
+        try t.expectEqual(@as(usize, if (scenario == .quit) 1 else 0), quit_replies);
+        try t.expectEqual(@as(usize, if (legacy_commands) 1 else 0), legacy_ping_replies);
+        try t.expectEqual(@as(usize, if (legacy_commands) 3 else 0), legacy_invalid_replies);
+        try t.expectEqual(@as(usize, if (legacy_commands) 1 else 0), legacy_prompt_replies);
+        try t.expectEqual(@as(usize, if (legacy_commands) 1 else 0), legacy_unknown_replies);
+        try t.expectEqual(@as(usize, if (legacy_commands) 1 else 0), malformed_replies);
+        try t.expectEqual(@as(usize, if (scenario == .legacy_quit or scenario == .legacy_exit) 1 else 0), legacy_shutdown_replies);
+    }
+}
+
+test "successive explicit manual RPC factory attempts each own a new request and receipt through join" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const Fixture = struct {
+        const Owner = @This();
+        const Report = struct {
+            calls: std.atomic.Value(usize) = .init(0),
+            exits: std.atomic.Value(usize) = .init(0),
+            cancelled: std.atomic.Value(bool) = .init(false),
+            blocked: Io.Event = .unset,
+            observations: usize = 0,
+            receipt: summary_model.Observation = .not_invoked,
+            joined_and_observed_at_close: bool = false,
+            close_decision: ?ManualSummaryControl.CancelResult = null,
+        };
+        const Lease = struct { owner: *Owner, index: usize, io: Io, control: *ManualSummaryControl };
+        opened: usize = 0,
+        closed: usize = 0,
+        failed_opens: usize = 0,
+        fail_next: bool = true,
+        ordinary_calls: std.atomic.Value(usize) = .init(0),
+        reports: [4]Report = .{ .{}, .{}, .{}, .{} },
+
+        fn forbidden(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *Owner = @ptrCast(@alignCast(raw));
+            _ = self.ordinary_calls.fetchAdd(1, .release);
+            return error.UnexpectedOrdinaryOrFallbackCall;
+        }
+
+        fn open(raw: ?*anyopaque, alloc: Allocator, worker_io: Io, control: *ManualSummaryControl) anyerror!ManualSummaryAttempt {
+            const self: *Owner = @ptrCast(@alignCast(raw.?));
+            if (self.fail_next) {
+                self.fail_next = false;
+                self.failed_opens += 1;
+                return error.FictionalFactoryRefusal;
+            }
+            // The prior outer join must have closed the prior lease, and
+            // its cancelled gate must not be the new request's gate state.
+            try t.expectEqual(self.opened, self.closed);
+            try t.expect(!control.cancelled());
+            if (self.opened == self.reports.len) return error.UnexpectedExtraFactoryOpen;
+            const lease = try alloc.create(Lease);
+            lease.* = .{ .owner = self, .index = self.opened, .io = worker_io, .control = control };
+            self.opened += 1;
+            return .{
+                .host = .{
+                    .client = .{ .ptr = lease, .completeFn = complete },
+                    .timeout_ms = 10_000,
+                    .observation_sink = .{ .context = lease, .observe = observe },
+                },
+                .context = lease,
+                .close = close,
+            };
+        }
+
+        fn complete(raw: *anyopaque, alloc: Allocator, messages: []const ai.ChatMessage, tools: []const u8) anyerror!ai.ModelResponse {
+            const lease: *Lease = @ptrCast(@alignCast(raw));
+            const report = &lease.owner.reports[lease.index];
+            _ = report.calls.fetchAdd(1, .release);
+            defer _ = report.exits.fetchAdd(1, .release);
+            if (lease.index == 0) return error.ClientAdmittedAfterFailedStartFrame;
+            try t.expectEqualStrings("[]", tools);
+            try t.expectEqual(@as(usize, 2), messages.len);
+            const wire = try std.json.parseFromSlice(Value, alloc, messages[1].content, .{});
+            defer wire.deinit();
+            try t.expectEqualStrings("compaction", try str(wire.value, "purpose"));
+            const focus = [_][]const u8{ "failed start focus", "first fictional focus", "second fictional focus", "third fictional focus" };
+            try t.expectEqualStrings(focus[lease.index], try str(wire.value, "customInstructions"));
+            if (lease.index == 2) {
+                report.blocked.wait(lease.io) catch |err| {
+                    if (err != error.Canceled) return err;
+                    report.cancelled.store(true, .release);
+                };
+                if (!report.cancelled.load(.acquire)) return error.UnexpectedFictionalWake;
+            }
+            // First response reports real test usage but fails text
+            // validation; second reports usage while losing cancellation;
+            // third must independently commit with another usage value.
+            const content = try alloc.dupe(u8, if (lease.index == 1) " " else "fictional independent summary");
+            errdefer alloc.free(content);
+            return .{
+                .content = content,
+                .tool_calls = try alloc.alloc(ai.ToolCall, 0),
+                .usage = .{ .input = @as(u64, @intCast(lease.index)) * 11, .output = 3 },
+            };
+        }
+
+        fn observe(raw: ?*anyopaque, value: summary_model.Observation) void {
+            const lease: *Lease = @ptrCast(@alignCast(raw.?));
+            const report = &lease.owner.reports[lease.index];
+            report.observations += 1;
+            report.receipt = value;
+        }
+
+        fn close(raw: ?*anyopaque, alloc: Allocator) void {
+            const lease: *Lease = @ptrCast(@alignCast(raw.?));
+            const report = &lease.owner.reports[lease.index];
+            const expected_calls: usize = if (lease.index == 0) 0 else 1;
+            report.joined_and_observed_at_close = report.calls.load(.acquire) == expected_calls and report.exits.load(.acquire) == expected_calls and report.observations == 1;
+            report.close_decision = lease.control.requestCancel();
+            lease.owner.closed += 1;
+            alloc.destroy(lease);
+        }
+
+        fn waitIdle(server: *Server) !void {
+            for (0..1000) |_| {
+                if (!server.queue.busy()) return;
+                try server.live.io.sleep(.fromMilliseconds(5), .awake);
+            }
+            return error.FictionalWorkerWaitTimeout;
+        }
+
+        fn waitBlocked(self: *Owner, worker_io: Io) !void {
+            for (0..1000) |_| {
+                if (@atomicLoad(Io.Event, &self.reports[2].blocked, .acquire) == .waiting) return;
+                if (self.reports[2].exits.load(.acquire) != 0) return error.FictionalClientDidNotBlock;
+                try worker_io.sleep(.fromMilliseconds(5), .awake);
+            }
+            return error.FictionalClientWaitTimeout;
+        }
+    };
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var store = try session.Store.open(a, io, dir, dir, .{});
+    defer store.deinit();
+    for (0..5) |_| {
+        const question = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional historical question", null, null);
+        _ = try store.session.append(.{ .id = "", .parent_id = question, .role = "assistant", .content = "fictional historical answer", .usage = .{ .input = 4, .output = 1 } });
+    }
+    try store.save(io);
+    const path = try a.dupe(u8, store.path.?);
+    defer a.free(path);
+    const raw_before = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(raw_before);
+    const totals = store.session.usageTotals();
+    var cfg = loop.AgentConfig{ .system_prompt = "", .tool_filter = .{ .no_tools = true } };
+    var owned_system: ?[]u8 = null;
+    var owned_context: ?[]u8 = null;
+    var model: ?[]const u8 = null;
+    var model_owned = false;
+    var live: live_state.LiveState = .{
+        .gpa = a,
+        .io = io,
+        .cwd = dir,
+        .agent_dir = null,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &model,
+        .model_display_owned = &model_owned,
+    };
+    var fake: Fixture = .{};
+    var output: Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    const forbidden: ai.ModelClient = .{ .ptr = &fake, .completeFn = Fixture.forbidden };
+    var server: Server = .{
+        .live = &live,
+        .store = &store,
+        .client = forbidden,
+        .provider = "fictional-disabled",
+        .manual_summary_host = .{ .client = forbidden },
+        .manual_summary_factory = .{ .context = &fake, .open = Fixture.open },
+        .test_request_output = &output.writer,
+        .concurrent = true,
+        .queue = .{ .gpa = a, .io = io },
+    };
+    defer server.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+    try server.queue.push(.steer, "fictional pending steering", false);
+    try server.queue.push(.followUp, "fictional pending follow-up", false);
+    const pending = try server.queue.snapshot(sa, false);
+    const inventory = server.queue.inspect(null).?;
+    try t.expect(try server.line("{\"id\":\"preview-only\",\"type\":\"get_compaction_preview\"}"));
+    try t.expectEqual(@as(usize, 0), fake.opened);
+    try t.expectEqual(@as(usize, 0), fake.failed_opens);
+    // No fallback to the ordinary or even the static explicit host if
+    // the configured factory itself refuses an explicit request.
+    try t.expect(try server.line("{\"id\":\"open-refused\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}"));
+    try t.expectEqual(@as(usize, 1), fake.failed_opens);
+    try t.expectEqual(@as(usize, 0), fake.opened);
+    try t.expectEqual(@as(usize, 0), fake.closed);
+    try t.expect(server.worker == null and server.current == null);
+
+    // Force an actual output failure on the start frame after a fresh
+    // factory lease and outer worker exist. The ready gate must never
+    // admit the client; its owner finalizes not_invoked and the input
+    // owner joins/releases exactly once even though output is unavailable.
+    var failed_start_writer: Io.Writer = .failing;
+    server.test_request_output = &failed_start_writer;
+    try t.expectError(error.WriteFailed, server.line("{\"id\":\"start-frame-failed\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"failed start focus\"}"));
+    server.test_request_output = &output.writer;
+    try t.expect(server.worker == null and server.current == null);
+    try t.expect(!server.queue.busy() and !server.queue.compacting.load(.acquire) and !server.queue.aborted());
+    try t.expectEqual(@as(usize, 1), fake.opened);
+    try t.expectEqual(@as(usize, 1), fake.closed);
+    try t.expect(fake.reports[0].joined_and_observed_at_close);
+    try t.expectEqual(@as(usize, 0), fake.reports[0].calls.load(.acquire));
+    try t.expectEqual(@as(usize, 0), fake.reports[0].exits.load(.acquire));
+    try t.expectEqual(@as(usize, 1), fake.reports[0].observations);
+    try t.expect(fake.reports[0].receipt == .not_invoked);
+    try t.expectEqual(.finished, fake.reports[0].close_decision.?);
+    try server.join();
+    try t.expectEqual(@as(usize, 1), fake.closed);
+    try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+    try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+    const after_failed_start = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(after_failed_start);
+    try t.expectEqualStrings(raw_before, after_failed_start);
+
+    try t.expect(try server.line("{\"id\":\"first-owned-id\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"first fictional focus\"}"));
+    try Fixture.waitIdle(&server);
+    try t.expectEqual(@as(usize, 2), fake.opened);
+    try t.expectEqual(@as(usize, 1), fake.closed);
+    const after_refusal = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(after_refusal);
+    try t.expectEqualStrings(raw_before, after_refusal);
+
+    // The next admission performs the previous exact outer join and
+    // closes the prior lease before opening the next factory attempt.
+    try t.expect(try server.line("{\"id\":902,\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"second fictional focus\"}"));
+    try fake.waitBlocked(io);
+    try t.expectEqual(@as(usize, 3), fake.opened);
+    try t.expectEqual(@as(usize, 2), fake.closed);
+    try t.expect(fake.reports[1].joined_and_observed_at_close);
+    try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+    try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+    try t.expect(try server.line("{\"id\":\"cancel-second\",\"type\":\"abort\"}"));
+    try Fixture.waitIdle(&server);
+    try t.expectEqual(@as(usize, 2), fake.closed);
+    const after_cancel = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(after_cancel);
+    try t.expectEqualStrings(raw_before, after_cancel);
+
+    // Success after the cancelled gate must use a fresh client and a fresh
+    // receipt, without resetting or reusing the old adapter/decoder state.
+    try t.expect(try server.line("{\"id\":\"third-owned-id\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"third fictional focus\"}"));
+    try Fixture.waitIdle(&server);
+    try t.expectEqual(@as(usize, 4), fake.opened);
+    try t.expectEqual(@as(usize, 3), fake.closed);
+    try server.join();
+    try server.join();
+    try t.expectEqual(@as(usize, 4), fake.closed);
+    try t.expect(server.worker == null and server.current == null and !server.queue.busy() and !server.queue.aborted());
+    try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+    try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+    try t.expectEqual(@as(usize, 0), fake.ordinary_calls.load(.acquire));
+    for (&fake.reports, 0..) |*report, i| {
+        try t.expect(report.joined_and_observed_at_close);
+        try t.expectEqual(@as(usize, 1), report.observations);
+        try t.expectEqual(i == 2, report.cancelled.load(.acquire));
+        if (i == 0) {
+            try t.expect(report.receipt == .not_invoked);
+        } else {
+            try t.expect(report.receipt == .response_observed);
+            try t.expectEqual(@as(u64, @intCast(i)) * 11, report.receipt.response_observed.usage.?.input);
+            try t.expectEqual(@as(u64, 3), report.receipt.response_observed.usage.?.output);
+        }
+        try t.expectEqual(if (i == 3) ManualSummaryControl.CancelResult.commitment_begun else .finished, report.close_decision.?);
+    }
+    try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+    var reopened = try session.Session.load(a, io, path);
+    defer reopened.deinit();
+    try t.expectEqualStrings(store.session.lastEntryId().?, reopened.lastEntryId().?);
+    const active = try reopened.branchEntries(a);
+    defer a.free(active);
+    try t.expect(std.mem.endsWith(u8, active[0].content, "fictional independent summary"));
+    try t.expect(std.meta.eql(totals, reopened.usageTotals()));
+
+    var lines = std.mem.splitScalar(u8, output.written(), '\n');
+    var starts: usize = 0;
+    var ends: usize = 0;
+    var completed: usize = 0;
+    var preview_replies: usize = 0;
+    var factory_refusals: usize = 0;
+    var abort_replies: usize = 0;
+    while (lines.next()) |line_text| {
+        if (line_text.len == 0) continue;
+        const row = try std.json.parseFromSliceLeaky(Value, sa, line_text, .{});
+        const kind = try str(row, "type");
+        if (eq(kind, "compaction_start")) {
+            starts += 1;
+            try t.expectEqual(starts - 1, completed);
+        } else if (eq(kind, "compaction_end")) {
+            ends += 1;
+            try t.expectEqual(ends, starts);
+            try t.expectEqual(ends == 2, (try field(row, "aborted")).bool);
+        } else {
+            try t.expectEqualStrings("response", kind);
+            const id = try field(row, "id");
+            if (id == .integer) {
+                try t.expectEqual(@as(i64, 902), id.integer);
+                try t.expectEqual(@as(usize, 1), completed);
+                completed += 1;
+                try t.expectEqualStrings("Aborted", try str(row, "error"));
+            } else if (eq(id.string, "first-owned-id")) {
+                try t.expectEqual(@as(usize, 0), completed);
+                completed += 1;
+                try t.expectEqualStrings("InvalidGeneratedSummary", try str(row, "error"));
+            } else if (eq(id.string, "third-owned-id")) {
+                try t.expectEqual(@as(usize, 2), completed);
+                completed += 1;
+                try t.expect((try field(row, "success")).bool);
+            } else if (eq(id.string, "preview-only")) {
+                preview_replies += 1;
+                try t.expect((try field(row, "success")).bool);
+            } else if (eq(id.string, "open-refused")) {
+                factory_refusals += 1;
+                try t.expectEqualStrings("FictionalFactoryRefusal", try str(row, "error"));
+            } else if (eq(id.string, "cancel-second")) {
+                abort_replies += 1;
+                try t.expect((try field(try field(row, "data"), "abortRequested")).bool);
+            } else return error.UnexpectedFactoryFrame;
+        }
+    }
+    try t.expectEqual(@as(usize, 3), starts);
+    try t.expectEqual(@as(usize, 3), ends);
+    try t.expectEqual(@as(usize, 3), completed);
+    try t.expectEqual(@as(usize, 1), preview_replies);
+    try t.expectEqual(@as(usize, 1), factory_refusals);
+    try t.expectEqual(@as(usize, 1), abort_replies);
+}
+
+test "typed manual RPC strict factory retains distinct raw receipts through refusal decoded cancellation and explicit retry" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const strict = @import("../agent/summary_attempt_factory.zig");
+    const wire = @import("../agent/summary_decode.zig");
+    const receipts = @import("../agent/summary_receipt.zig");
+    const plans = [_]strict.Plan{
+        .{ .format = .chat, .raw = "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"fictional withheld missing text\",\"refusal\":\"fictional refusal\"}}]}" },
+        .{ .format = .responses, .raw = "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional withheld zero text\"},{\"type\":\"refusal\",\"refusal\":\"fictional refusal\"}]}],\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"total_tokens\":0,\"input_tokens_details\":{\"cached_tokens\":0}}}" },
+        .{ .format = .chat, .waiting = true, .raw = "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"fictional discarded decoded response\"}}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}" },
+        .{ .format = .responses, .raw = "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional successful strict summary\"}]}],\"usage\":{\"input_tokens\":20,\"output_tokens\":5,\"total_tokens\":25,\"input_tokens_details\":{\"cached_tokens\":2}}}" },
+    };
+    var releases = [_]?strict.Released{null} ** plans.len;
+    var factory: strict.FixtureFactory = .{ .plans = &plans, .releases = &releases };
+    const Witness = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        fn forbidden(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.calls.fetchAdd(1, .release);
+            return error.UnexpectedOrdinaryModelCall;
+        }
+    };
+    var fake: Witness = .{};
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var store = try session.Store.open(a, io, dir, dir, .{});
+    defer store.deinit();
+    for (0..5) |_| {
+        const question = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional historical question", null, null);
+        _ = try store.session.append(.{ .id = "", .parent_id = question, .role = "assistant", .content = "fictional historical answer", .usage = .{ .input = 4, .output = 1 } });
+    }
+    try store.save(io);
+    const path = try a.dupe(u8, store.path.?);
+    defer a.free(path);
+    const memory_before = try store.session.toJsonl(a);
+    defer a.free(memory_before);
+    const bytes_before = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(bytes_before);
+    const totals = store.session.usageTotals();
+    var cfg = loop.AgentConfig{ .system_prompt = "", .tool_filter = .{ .no_tools = true } };
+    var owned_system: ?[]u8 = null;
+    var owned_context: ?[]u8 = null;
+    var model: ?[]const u8 = null;
+    var model_owned = false;
+    var live: live_state.LiveState = .{
+        .gpa = a,
+        .io = io,
+        .cwd = dir,
+        .agent_dir = null,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &model,
+        .model_display_owned = &model_owned,
+    };
+    var output: Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    const forbidden: ai.ModelClient = .{ .ptr = &fake, .completeFn = Witness.forbidden };
+    var server: Server = .{
+        .live = &live,
+        .store = &store,
+        .client = forbidden,
+        .provider = "fictional-disabled",
+        .manual_summary_host = .{ .client = forbidden },
+        .manual_summary_factory = factory.factory(),
+        .test_request_output = &output.writer,
+        .concurrent = true,
+        .queue = .{ .gpa = a, .io = io },
+    };
+    defer server.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+    var picture: ai.images.Builder = .{};
+    try picture.add(sa, "GIF89a0000");
+    try server.queue.push(.steer, "fictional steering draft", false);
+    try server.queue.pushInput(.followUp, "fictional attachment draft", picture.items.items, false);
+    const inventory = server.queue.inspect(null).?;
+    const pending = try server.queue.snapshot(sa, false);
+    const pending_bytes = server.queue.bytes;
+    try t.expect(try server.line("{\"id\":\"strict-preview\",\"type\":\"get_compaction_preview\"}"));
+    try t.expectEqual(@as(usize, 0), factory.attempted);
+    const commands = [_][]const u8{
+        "{\"id\":\"strict-missing-refused\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"fictional unknown usage\"}",
+        "{\"id\":\"strict-zero-refused\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"fictional zero usage\"}",
+        "{\"id\":813,\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"fictional decoded cancellation\"}",
+        "{\"id\":\"strict-success\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"fictional explicit retry\"}",
+    };
+    for (commands, 0..) |command, i| {
+        try t.expect(try server.line(command));
+        try t.expectEqual(i + 1, factory.attempted);
+        try t.expectEqual(i + 1, factory.opened);
+        try t.expectEqual(i, factory.closed);
+        try t.expect(factory.active and releases[i] == null);
+        if (i == 2) {
+            const manual = server.current.?.manual.?;
+            // Observe the actual wait event, which is reached only AFTER
+            // strict decoding, without invoking the fixture's cancellation
+            // bridge or reading its worker-owned raw receipt.
+            for (0..500) |_| {
+                if (strict.FixtureFactory.waiting(manual.attempt)) break;
+                if (!server.queue.busy()) return error.StrictClientDidNotBlock;
+                try io.sleep(.fromMilliseconds(5), .awake);
+            }
+            try t.expect(strict.FixtureFactory.waiting(manual.attempt));
+            try t.expect(!manual.control.cancelled());
+            try t.expect(server.queue.busy() and server.queue.compacting.load(.acquire));
+            try t.expect(try server.line("{\"id\":\"strict-wait-state\",\"type\":\"get_state\"}"));
+            try t.expect(try server.line("{\"id\":\"strict-wait-queue\",\"type\":\"get_queue\"}"));
+            try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+            try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+            try t.expect(releases[i] == null);
+            try t.expect(try server.line("{\"id\":\"strict-abort\",\"type\":\"abort\"}"));
+        }
+        try server.join();
+        try server.join(); // no duplicate factory release
+        try t.expectEqual(i + 1, factory.closed);
+        try t.expect(!factory.active and server.worker == null and server.current == null);
+        try t.expect(!server.queue.busy() and !server.queue.compacting.load(.acquire) and !server.queue.aborted());
+        const record = releases[i].?;
+        try t.expectEqual(i, record.index);
+        try t.expectEqual(@as(usize, 1), record.calls);
+        try t.expectEqual(@as(usize, 1), record.exits);
+        try t.expect(record.decoded);
+        try t.expectEqual(i == 2, record.cancel_seen);
+        try t.expectEqual(i == 2, record.control_cancelled);
+        try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+        try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+        try t.expectEqual(pending_bytes, server.queue.bytes);
+        try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+        if (i != plans.len - 1) {
+            const memory_after = try store.session.toJsonl(a);
+            defer a.free(memory_after);
+            try t.expectEqualStrings(memory_before, memory_after);
+            const bytes_after = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+            defer a.free(bytes_after);
+            try t.expectEqualStrings(bytes_before, bytes_after);
+        }
+    }
+    try t.expectEqual(plans.len, factory.closed);
+    try t.expectEqual(@as(usize, 0), fake.calls.load(.acquire));
+    const unknown = releases[0].?.receipt.?;
+    try t.expectEqual(receipts.ClientState.invoked_response_unknown, unknown.client);
+    try t.expect(unknown.numeric == .missing);
+    const zero = releases[1].?.receipt.?;
+    try t.expectEqual(receipts.ClientState.invoked_response_unknown, zero.client);
+    try t.expect(zero.numeric == .reported);
+    try t.expectEqual(@as(u64, 0), zero.numeric.reported.input_total);
+    try t.expectEqual(@as(u64, 0), zero.numeric.reported.output_total);
+    try t.expectEqual(@as(?u64, 0), zero.numeric.reported.cached_tokens);
+    try t.expectEqual(@as(?u64, 0), zero.numeric.reported.total_tokens);
+    try t.expectEqual(wire.TotalValidity.consistent, zero.numeric.reported.total_validity);
+    try t.expect(std.meta.eql(ai.Usage{}, zero.numeric.reported.normalized.?));
+    const cancelled = releases[2].?.receipt.?;
+    try t.expectEqual(receipts.ClientState.response_observed, cancelled.client);
+    try t.expect(cancelled.numeric == .reported);
+    try t.expectEqual(@as(u64, 7), cancelled.numeric.reported.input_total);
+    try t.expectEqual(@as(u64, 2), cancelled.numeric.reported.output_total);
+    try t.expect(cancelled.numeric.reported.cached_tokens == null and cancelled.numeric.reported.total_tokens == null and cancelled.numeric.reported.normalized == null);
+    try t.expectEqual(wire.TotalValidity.missing, cancelled.numeric.reported.total_validity);
+    const success = releases[3].?.receipt.?;
+    try t.expectEqual(receipts.ClientState.response_observed, success.client);
+    try t.expect(success.numeric == .reported);
+    try t.expectEqual(@as(u64, 20), success.numeric.reported.input_total);
+    try t.expectEqual(@as(u64, 5), success.numeric.reported.output_total);
+    try t.expectEqual(@as(?u64, 2), success.numeric.reported.cached_tokens);
+    try t.expectEqual(@as(?u64, 25), success.numeric.reported.total_tokens);
+    try t.expectEqual(wire.TotalValidity.consistent, success.numeric.reported.total_validity);
+    const normalized = success.numeric.reported.normalized.?;
+    try t.expectEqual(@as(u64, 18), normalized.input);
+    try t.expectEqual(@as(u64, 5), normalized.output);
+    try t.expectEqual(@as(u64, 2), normalized.cacheRead);
+    try t.expectEqual(@as(u64, 25), normalized.totalTokens);
+    try t.expect(normalized.cost == null);
+    // The receipt is separate from the persisted original usage and no
+    // failed/refused response text was projected into the session.
+    var reopened = try session.Session.load(a, io, path);
+    defer reopened.deinit();
+    try t.expectEqualStrings(store.session.lastEntryId().?, reopened.lastEntryId().?);
+    try t.expect(std.meta.eql(totals, reopened.usageTotals()));
+    const active = try reopened.branchEntries(a);
+    defer a.free(active);
+    try t.expectEqual(.summary, active[0].kind);
+    try t.expect(std.mem.endsWith(u8, active[0].content, "fictional successful strict summary"));
+    const final_bytes = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(final_bytes);
+    for ([_][]const u8{ "fictional withheld missing text", "fictional withheld zero text", "fictional discarded decoded response", "\"prompt_tokens\"" }) |marker| {
+        try t.expect(std.mem.indexOf(u8, final_bytes, marker) == null);
+        try t.expect(std.mem.indexOf(u8, output.written(), marker) == null);
+    }
+    // Verify the fictional attachment content after the preservation checks.
+    const steering = (try server.queue.pop(false)).?;
+    defer steering.deinit();
+    const follow = (try server.queue.pop(true)).?;
+    defer follow.deinit();
+    try t.expectEqual(@as(usize, 1), steering.items.len);
+    try t.expectEqual(@as(usize, 1), follow.items.len);
+    try t.expectEqualStrings("fictional steering draft", steering.items[0].text);
+    try t.expectEqualStrings("fictional attachment draft", follow.items[0].text);
+    try t.expectEqual(@as(usize, 1), follow.items[0].images.len);
+    try t.expectEqual(picture.items.items[0].format, follow.items[0].images[0].format);
+    try t.expectEqualStrings(picture.items.items[0].data, follow.items[0].images[0].data);
+
+    // Actual typed response envelopes must remain correlated to their
+    // independently owned IDs; numeric receipts never become RPC retries.
+    var lines = std.mem.splitScalar(u8, output.written(), '\n');
+    var starts: usize = 0;
+    var ends: usize = 0;
+    var completed: usize = 0;
+    var controls: usize = 0;
+    var abort_replies: usize = 0;
+    while (lines.next()) |line_text| {
+        if (line_text.len == 0) continue;
+        const row = try std.json.parseFromSliceLeaky(Value, sa, line_text, .{});
+        const kind = try str(row, "type");
+        if (eq(kind, "compaction_start")) {
+            try t.expectEqual(starts, completed);
+            starts += 1;
+        } else if (eq(kind, "compaction_end")) {
+            ends += 1;
+            try t.expectEqual(starts, ends);
+            try t.expectEqual(ends == 3, (try field(row, "aborted")).bool);
+            try t.expect(!(try field(row, "willRetry")).bool);
+        } else {
+            try t.expectEqualStrings("response", kind);
+            const id = try field(row, "id");
+            if (id == .integer) {
+                try t.expectEqual(@as(i64, 813), id.integer);
+                try t.expectEqual(@as(usize, 2), completed);
+                completed += 1;
+                try t.expectEqualStrings("Aborted", try str(row, "error"));
+            } else if (eq(id.string, "strict-missing-refused") or eq(id.string, "strict-zero-refused")) {
+                try t.expectEqual(@as(usize, if (eq(id.string, "strict-missing-refused")) 0 else 1), completed);
+                completed += 1;
+                try t.expectEqualStrings("SummaryProviderRefused", try str(row, "error"));
+            } else if (eq(id.string, "strict-success")) {
+                try t.expectEqual(@as(usize, 3), completed);
+                completed += 1;
+                try t.expect((try field(row, "success")).bool);
+            } else if (eq(id.string, "strict-abort")) {
+                abort_replies += 1;
+                const data = try field(row, "data");
+                try t.expect((try field(data, "abortRequested")).bool);
+                try t.expect(!(try field(data, "commitmentBegun")).bool);
+            } else if (eq(id.string, "strict-preview") or eq(id.string, "strict-wait-state") or eq(id.string, "strict-wait-queue")) {
+                controls += 1;
+                try t.expect((try field(row, "success")).bool);
+            } else return error.UnexpectedStrictFactoryFrame;
+        }
+    }
+    try t.expectEqual(@as(usize, 4), starts);
+    try t.expectEqual(@as(usize, 4), ends);
+    try t.expectEqual(@as(usize, 4), completed);
+    try t.expectEqual(@as(usize, 3), controls);
+    try t.expectEqual(@as(usize, 1), abort_replies);
 }
 
 test "typed RPC line executes an injected fictional summary with exact success and cancellation frames" {

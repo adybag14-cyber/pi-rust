@@ -15,6 +15,8 @@ pub const Observation = union(enum) { unvalidated_response, validated_envelope: 
 /// normalizer can default an unavailable/invalid cached count to zero. Only
 /// an explicit cache split and total produce a legacy normalized receipt.
 /// This is a numeric observation, never a bill or a pricing estimate.
+pub const TotalValidity = enum { missing, consistent, inconsistent, overflow };
+
 pub const NumericObservation = union(enum) {
     unvalidated,
     missing,
@@ -24,6 +26,7 @@ pub const NumericObservation = union(enum) {
         output_total: u64,
         cached_tokens: ?u64,
         total_tokens: ?u64,
+        total_validity: TotalValidity,
         reasoning_tokens: ?u64,
         image_tokens: ?u64,
         normalized: ?ai.Usage,
@@ -47,6 +50,12 @@ fn detailObject(obj: Value, name: []const u8) error{MalformedSummaryUsage}!?Valu
     };
 }
 
+fn validateTotal(input: u64, output: u64, total: ?u64) TotalValidity {
+    const sum = std.math.add(u64, input, output) catch return .overflow;
+    const reported = total orelse return .missing;
+    return if (sum == reported) .consistent else .inconsistent;
+}
+
 fn strictNumeric(raw: Value, format: Format) !NumericObservation {
     const chat = format == .chat;
     // Keep the isolated canonical wire format explicit. A compatibility
@@ -68,9 +77,11 @@ fn strictNumeric(raw: Value, format: Format) !NumericObservation {
     const total = try numericField(raw, "total_tokens");
     if ((cached orelse 0) > input or (reasoning orelse 0) > output or (images orelse 0) > output) return error.MalformedSummaryUsage;
     // Use the established decoder only after validating every consumed
-    // canonical numeric field. Without cache/total presence, retain raw
-    // aggregate observations, but do not export a guessed Usage scalar.
-    const normalized: ?ai.Usage = if (cached != null and total != null)
+    // field, including checked aggregate arithmetic. Preserve raw numeric
+    // observations even when the supplied total is inconsistent or absent,
+    // but never export those observations as a normalized Usage scalar.
+    const validity = validateTotal(input, output, total);
+    const normalized: ?ai.Usage = if (cached != null and validity == .consistent)
         ai.Usage.parse(raw, .openai) orelse return error.MalformedSummaryUsage
     else
         null;
@@ -79,6 +90,7 @@ fn strictNumeric(raw: Value, format: Format) !NumericObservation {
         .output_total = output,
         .cached_tokens = cached,
         .total_tokens = total,
+        .total_validity = validity,
         .reasoning_tokens = reasoning,
         .image_tokens = images,
         .normalized = normalized,
@@ -928,6 +940,71 @@ test "summary adapter withholds image text with incomplete usage and preserves r
             try t.expect(fake.decoder.observed == .validated_envelope and fake.decoder.observed.validated_envelope == null);
             try t.expect(adapter.observation() == .client_invoked_response_unknown);
             for (output) |byte| try t.expectEqual(@as(u8, 0), byte);
+        }
+    }
+}
+
+test "summary numeric totals preserve raw inconsistency and refuse normalization on checked overflow" {
+    const t = std.testing;
+    const a = t.allocator;
+    // The wire parser currently accepts signed JSON integers only. Exercise
+    // the u64 arithmetic guard directly too, without saturating or wrapping.
+    try t.expectEqual(TotalValidity.overflow, validateTotal(std.math.maxInt(u64), 1, 0));
+    try t.expectEqual(TotalValidity.overflow, validateTotal(std.math.maxInt(u64), 1, null));
+    try t.expectEqual(TotalValidity.consistent, validateTotal(std.math.maxInt(u64), 0, std.math.maxInt(u64)));
+    try t.expectEqual(TotalValidity.missing, validateTotal(12, 4, null));
+    try t.expectEqual(TotalValidity.consistent, validateTotal(0, 0, 0));
+    const Case = struct { chat: []const u8, responses: []const u8, input: u64, output: u64, total: u64 };
+    const cases = [_]Case{
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":0,\"prompt_tokens_details\":{\"cached_tokens\":0}}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":0,\"input_tokens_details\":{\"cached_tokens\":0}}",
+            .input = 12,
+            .output = 4,
+            .total = 0,
+        },
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":999,\"prompt_tokens_details\":{\"cached_tokens\":0}}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":999,\"input_tokens_details\":{\"cached_tokens\":0}}",
+            .input = 12,
+            .output = 4,
+            .total = 999,
+        },
+        .{
+            .chat = "{\"prompt_tokens\":9223372036854775807,\"completion_tokens\":9223372036854775807,\"total_tokens\":9223372036854775807,\"prompt_tokens_details\":{\"cached_tokens\":0}}",
+            .responses = "{\"input_tokens\":9223372036854775807,\"output_tokens\":9223372036854775807,\"total_tokens\":9223372036854775807,\"input_tokens_details\":{\"cached_tokens\":0}}",
+            .input = std.math.maxInt(i64),
+            .output = std.math.maxInt(i64),
+            .total = std.math.maxInt(i64),
+        },
+    };
+    for (cases) |case| {
+        for ([_]Format{ .chat, .responses }, [_][]const u8{ case.chat, case.responses }) |format, usage| {
+            const raw = try usageFixtureBody(a, format, usage, false);
+            defer a.free(raw);
+            var ordinary = try switch (format) {
+                .chat => ai.openai.parseOpenAIResponse(a, raw),
+                .responses => ai.responses.parseResponse(a, raw),
+            };
+            defer ordinary.deinit(a);
+            try t.expectEqual(case.total, ordinary.usage.?.totalTokens);
+            var decoder: Decoder = .{};
+            var isolated = try decoder.decode(a, format, raw);
+            defer isolated.deinit(a);
+            try t.expectEqualStrings(ordinary.content, isolated.content);
+            try t.expect(isolated.usage == null);
+            try t.expect(decoder.numeric == .reported);
+            const reported = decoder.numeric.reported;
+            try t.expectEqual(case.input, reported.input_total);
+            try t.expectEqual(case.output, reported.output_total);
+            try t.expectEqual(@as(?u64, case.total), reported.total_tokens);
+            try t.expectEqual(TotalValidity.inconsistent, reported.total_validity);
+            try t.expect(reported.normalized == null and decoder.observed.validated_envelope == null);
+            const refused = try usageFixtureBody(a, format, usage, true);
+            defer a.free(refused);
+            var rejected: Decoder = .{};
+            try t.expectError(error.SummaryProviderRefused, rejected.decode(a, format, refused));
+            try t.expect(std.meta.eql(decoder.numeric, rejected.numeric));
         }
     }
 }

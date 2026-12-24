@@ -782,13 +782,33 @@ const BranchSummaryUI = struct {
     }
 };
 
-const BranchSummaryContext = struct {
+const summary_attempt = @import("../agent/summary_attempt.zig");
+const summary_model = @import("../agent/summary_model.zig");
+const SummaryControl = @import("../agent/summary_provider.zig").AttemptControl;
+
+const BranchSummarySource = union(enum) {
     provider: @import("branch_preview.zig").SummaryProvider,
+    factory: struct {
+        capability: summary_attempt.Factory,
+        reader: *Io.Reader,
+        interrupts: ?*const keymap.InterruptBindings,
+    },
+};
+
+const BranchSummaryContext = struct {
+    source: BranchSummarySource,
     options: @import("branch_preview.zig").GenerationOptions,
 };
 
-fn branchSummaryContext(ctx: slash.SlashContext, store: *const session.Store, target: []const u8) ?BranchSummaryContext {
-    const provider = ctx.branch_summary_provider orelse return null;
+fn branchSummaryContext(ctx: slash.SlashContext, store: *const session.Store, target: []const u8, reader: *Io.Reader) ?BranchSummaryContext {
+    // This is an inert capability choice, not an attempt or a client. A
+    // supplied factory takes precedence over the legacy borrowed callback.
+    const source: BranchSummarySource = if (ctx.branch_summary_factory) |factory|
+        .{ .factory = .{ .capability = factory, .reader = reader, .interrupts = if (ctx.bindings) |map| &map.interrupts else null } }
+    else if (ctx.branch_summary_provider) |provider|
+        .{ .provider = provider }
+    else
+        return null;
     if (!ctx.local_fullscreen or !ctx.local_transcript_viewport or ctx.sess != &store.session or !store.exists or store.path == null or
         ctx.sess.dirty or ctx.sess.foreign_source or ctx.sess.parent_session != null or
         !(Io.File.stdin().isTty(ctx.io) catch false) or !(Io.File.stdout().isTty(ctx.io) catch false)) return null;
@@ -797,15 +817,72 @@ fn branchSummaryContext(ctx: slash.SlashContext, store: *const session.Store, ta
     if (policy.skip_prompt) return null;
     const topology = @import("branch_preview.zig").preview(ctx.sess, target) catch return null;
     if (topology.leaving == 0) return null;
-    return .{ .provider = provider, .options = .{ .policy = policy, .context_window = live.agent_cfg.compaction.window() } };
+    return .{ .source = source, .options = .{ .policy = policy, .context_window = live.agent_cfg.compaction.window() } };
 }
+
+// Only the established owner-side foreground monitor reads keys or restores
+// the terminal. Mirror a real consumed interrupt into this attempt's atomic
+// control; typed-ahead input and paste remain the monitor's own contract.
+const TreeSummaryMonitor = struct {
+    foreground: @import("../tui/terminal.zig").Foreground,
+    control: *SummaryControl,
+
+    fn monitor(self: *TreeSummaryMonitor) summary_model.ManualMonitor {
+        return .{ .context = self, .enter = enter, .poll = poll, .leave = leave };
+    }
+
+    fn enter(raw: *anyopaque, io: Io) bool {
+        const self: *TreeSummaryMonitor = @ptrCast(@alignCast(raw));
+        const owner = self.foreground.monitor();
+        return owner.enter(owner.context, io);
+    }
+
+    fn poll(raw: *anyopaque) !bool {
+        const self: *TreeSummaryMonitor = @ptrCast(@alignCast(raw));
+        const owner = self.foreground.monitor();
+        if (!try owner.poll(owner.context)) return false;
+        _ = self.control.requestCancel();
+        return true;
+    }
+
+    fn leave(raw: *anyopaque) !void {
+        const self: *TreeSummaryMonitor = @ptrCast(@alignCast(raw));
+        const owner = self.foreground.monitor();
+        try owner.leave(owner.context);
+    }
+};
 
 fn selectGeneratedTree(store: *session.Store, io: Io, a: Allocator, sess: *const session.Session, chosen: *const session.SessionEntry, config: BranchSummaryContext) !Result {
     if (sess != &store.session or (sess.entry(chosen.id) orelse return error.InvalidSession) != chosen) return error.InvalidSession;
     const parent = ownedTreeUserParent(store, sess, chosen);
     const draft = if (parent != null) try a.dupe(u8, chosen.content) else null;
     errdefer if (draft) |text| a.free(text);
-    try @import("branch_preview.zig").generateAndSelect(store, io, parent orelse chosen.id, config.options, config.provider);
+    const target = parent orelse chosen.id;
+    switch (config.source) {
+        .provider => |provider| try @import("branch_preview.zig").generateAndSelect(store, io, target, config.options, provider),
+        .factory => |fresh| {
+            // Only after selection validation, literal draft preparation and
+            // explicit confirmation. Each lease owns distinct client state.
+            // The embedding host supplies a worker-safe allocator/client.
+            var control: SummaryControl = .{};
+            const lease = try fresh.capability.open(fresh.capability.context, a, io, &control);
+            defer lease.release(a);
+            var foreground: TreeSummaryMonitor = .{
+                .foreground = .{ .reader = fresh.reader, .interrupts = fresh.interrupts },
+                .control = &control,
+            };
+            var adapter: summary_model.Adapter = .{
+                .allocator = a,
+                .client = lease.host.client,
+                .attempt = &control,
+                .observation_sink = lease.host.observation_sink,
+                .manual_driver = .{ .io = io, .monitor = foreground.monitor(), .timeout_ms = lease.host.timeout_ms },
+            };
+            // The guarded transaction joins its worker and finalizes the
+            // receipt before returning, including all early failure paths.
+            try @import("branch_preview.zig").generateAndSelect(store, io, target, config.options, adapter.provider());
+        },
+    }
     return .{ .switched = draft };
 }
 
@@ -910,7 +987,7 @@ test "tree generated summary navigates before a selected native user draft and p
     };
     var fixture: Fixture = .{};
     const result = try selectGeneratedTree(&store, t.io, a, &store.session, store.session.entry(chosen_copy).?, .{
-        .provider = .{ .context = &fixture, .summarize = Fixture.summarize },
+        .source = .{ .provider = .{ .context = &fixture, .summarize = Fixture.summarize } },
         .options = .{ .policy = .{}, .context_window = 32_768, .custom_instructions = "fixture focus" },
     });
     try t.expect(result == .switched);
@@ -925,6 +1002,56 @@ test "tree generated summary navigates before a selected native user draft and p
     try t.expectEqualStrings(draft, store.session.entry(chosen_copy).?.content);
     try t.expect(store.session.entry(active_copy) != null);
     try t.expect(!store.session.dirty);
+}
+
+test "tree factory is not opened on invalid selection identity or failed draft allocation" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(t.io, &dir_buf)];
+    var store = try session.Store.open(a, t.io, dir, dir, .{ .session_id = "fictional-tree-factory-preparation" });
+    defer store.deinit();
+    const root = try store.session.appendMessage(null, "user", "fictional root", null, null);
+    const chosen = try store.session.appendMessage(root, "user", "fictional literal draft", null, null);
+    const chosen_id = try a.dupe(u8, chosen);
+    defer a.free(chosen_id);
+    const tip = try store.session.appendMessage(chosen, "assistant", "fictional response", null, null);
+    const tip_id = try a.dupe(u8, tip);
+    defer a.free(tip_id);
+    try store.save(t.io);
+    const file = std.fs.path.basename(store.path.?);
+    const before = try tmp.dir.readFileAlloc(t.io, file, a, .limited(64 * 1024));
+    defer a.free(before);
+    const Probe = struct {
+        opens: usize = 0,
+
+        fn open(raw: ?*anyopaque, _: Allocator, _: Io, _: *SummaryControl) !summary_attempt.Attempt {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.opens += 1;
+            return error.UnexpectedFixtureOpen;
+        }
+    };
+    var probe: Probe = .{};
+    var reader = Io.Reader.fixed("");
+    const config: BranchSummaryContext = .{
+        .source = .{ .factory = .{ .capability = .{ .context = &probe, .open = Probe.open }, .reader = &reader, .interrupts = null } },
+        .options = .{ .policy = .{}, .context_window = 32_768 },
+    };
+    const entry = store.session.entry(chosen_id).?;
+    const copy = entry.*;
+    try t.expectError(error.InvalidSession, selectGeneratedTree(&store, t.io, a, &store.session, &copy, config));
+    var zero: [0]u8 = .{};
+    var exhausted = std.heap.FixedBufferAllocator.init(&zero);
+    try t.expectError(error.OutOfMemory, selectGeneratedTree(&store, t.io, exhausted.allocator(), &store.session, entry, config));
+    try t.expectEqual(@as(usize, 0), probe.opens);
+    try t.expectEqualStrings(tip_id, store.session.lastEntryId().?);
+    try t.expectEqual(@as(usize, 3), store.session.entries.items.len);
+    try t.expect(!store.session.dirty);
+    const after = try tmp.dir.readFileAlloc(t.io, file, a, .limited(64 * 1024));
+    defer a.free(after);
+    try t.expectEqualStrings(before, after);
 }
 
 fn treeRowText(a: std.mem.Allocator, row: tree_project.Row, e: session.SessionEntry, row_index: usize, selected: usize, label: ?[]const u8) ![]u8 {
@@ -1511,6 +1638,7 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
                 .direct_tree_filter_toggles = true,
                 .owned_tree_all_toggle = owned_tree,
                 .tree_editor_pages = if (owned_tree) picker.TreeEditorPages.fromBindings(ctx.bindings) else null,
+                .tree_escape_timeout_ms = if (owned_tree) ctx.owned_tree_escape_timeout_ms else null,
                 .moves = profileMoves(ctx),
                 .tree_copy = copy,
                 .editable_tree = if (edit_enabled) .{
@@ -1530,7 +1658,7 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             }
             if (cancelled == null and ctx.local_fullscreen and ctx.local_transcript_viewport) {
                 const target = ownedTreeUserParent(store, ctx.sess, chosen_entry) orelse chosen_entry.id;
-                if (branchSummaryContext(ctx, store, target)) |configured_summary| {
+                if (branchSummaryContext(ctx, store, target, reader)) |configured_summary| {
                     // Reopen the configured filter at this original row, its
                     // nearest visible ancestor, or the last visible fallback.
                     // Navigation still needs a fresh selection and confirmation.

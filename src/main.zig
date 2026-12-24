@@ -1161,6 +1161,7 @@ fn start(init: std.process.Init) !void {
         server.queue.setMode(.steer, settings.steering_mode);
         server.queue.setMode(.followUp, settings.follow_up_mode);
         try runRpcMode(gpa, io, &server);
+        _ = server.cancelManualSummary();
         try server.join();
         return;
     }
@@ -1453,6 +1454,10 @@ fn start(init: std.process.Init) !void {
             .terminal_clipboard = terminal_clipboard,
             .local_fullscreen = local_fullscreen_terminal,
             .local_transcript_viewport = local_fullscreen_terminal and screen_open and paste_enabled,
+            .owned_tree_escape_timeout_ms = if (owned_chooser and (posix or @import("builtin").os.tag == .windows))
+                (if (escape_timeout_setting == null) 10 else escape_timeout)
+            else
+                null,
             .local_compaction_notice = usage_notices.compaction_costs,
             .program_status = if (local_fullscreen_terminal) program_status else null,
             .keybindings_source = keybindings_source,

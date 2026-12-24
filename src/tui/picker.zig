@@ -208,6 +208,7 @@ const Menu = struct {
     owned_cancelled: ?*bool = null,
     fork_newest_matching: bool = false,
     fork_escape_timeout_ms: ?u16 = null,
+    tree_escape_timeout_ms: ?u16 = null,
     tree_copy: ?TreeCopyGesture = null,
     picker_moves: keymap.PickerMoveBindings = .{},
     transcript_moves: ?keymap.TranscriptBindings = null,
@@ -236,6 +237,9 @@ const Menu = struct {
     direct_tree_filter_toggles: bool = false,
     direct_tree_filter_active: bool = false,
     tree_query_original: ?usize = null,
+    // Only the ordinary owned tree retains its last original through a
+    // temporarily empty filter/query; legacy and parked menus keep old rules.
+    owned_tree_original: ?usize = null,
     show_label_times: bool = false,
     checked: ?[]bool = null,
     order: ?[]usize = null,
@@ -340,6 +344,8 @@ const Menu = struct {
     }
 
     fn filter(self: *Menu) void {
+        if (self.owned_tree_all_toggle and self.tree != null and self.pos < self.count)
+            self.owned_tree_original = self.matches[self.pos];
         self.tree_query_original = null;
         self.pos = 0;
         self.count = 0;
@@ -554,8 +560,51 @@ const Menu = struct {
         self.applyTreeFilter(mode, false);
     }
 
+    fn ownedTreeOriginal(self: *const Menu) ?usize {
+        return if (self.pos < self.count) self.matches[self.pos] else self.owned_tree_original;
+    }
+
+    fn resetOwnedTreeFolds(self: *Menu) void {
+        self.resetProjectedFolds();
+        if (self.tree) |nodes| for (nodes) |*node| {
+            node.folded = false;
+        };
+    }
+
+    fn restoreOwnedTreeOriginal(self: *Menu, original: ?usize) void {
+        const nodes = self.tree orelse return;
+        self.owned_tree_original = original;
+        if (self.count == 0) return;
+        // Actual filtered original IDs are already in validated preorder.
+        // Walk the parent chain and candidate prefix monotonically. A
+        // missing visible ancestor falls back to the last visible entry.
+        self.pos = self.count - 1;
+        var current = original;
+        var end = self.count;
+        while (current) |row| {
+            if (row >= nodes.len) break;
+            while (end != 0 and self.matches[end - 1] > row) end -= 1;
+            if (end == 0) break;
+            if (self.matches[end - 1] == row) {
+                self.pos = end - 1;
+                break;
+            }
+            current = if (nodes[row].parent) |parent| if (parent < row) parent else null else null;
+        }
+        self.owned_tree_original = self.matches[self.pos];
+    }
+
     fn applyTreeFilter(self: *Menu, mode: Filter, direct: bool) void {
         const nodes = self.tree orelse return;
+        if (self.owned_tree_all_toggle) {
+            const original = self.ownedTreeOriginal();
+            self.resetOwnedTreeFolds();
+            self.mode = mode;
+            self.direct_tree_filter_active = direct;
+            self.filter();
+            self.restoreOwnedTreeOriginal(original);
+            return;
+        }
         const row = if (self.count > 0) self.matches[self.pos] else 0;
         const strict_before = self.configured_tree or self.direct_tree_filter_active;
         if (direct or self.mode != mode or strict_before != (self.configured_tree or direct)) self.resetProjectedFolds();
@@ -949,6 +998,14 @@ const Menu = struct {
     fn clearTreeQueryForCancel(self: *Menu) bool {
         if (!self.direct_tree_filter_toggles or self.len == 0) return false;
         const nodes = self.tree orelse return false;
+        if (self.owned_tree_all_toggle) {
+            const original = self.ownedTreeOriginal();
+            self.len = 0;
+            self.resetOwnedTreeFolds();
+            self.filter();
+            self.restoreOwnedTreeOriginal(original);
+            return true;
+        }
         const row = if (self.count != 0) self.matches[self.pos] else 0;
         self.len = 0;
         self.resetProjectedFolds();
@@ -1255,6 +1312,15 @@ const Menu = struct {
     }
 
     fn changeQueryLength(self: *Menu, next_len: usize) void {
+        if (self.owned_tree_all_toggle and self.tree != null) {
+            if (next_len == self.len) return;
+            const original = self.ownedTreeOriginal();
+            self.len = next_len;
+            self.resetOwnedTreeFolds();
+            self.filter();
+            self.restoreOwnedTreeOriginal(original);
+            return;
+        }
         const tree_original = self.rememberedTreeQueryOriginal();
         var anchor: ?usize = null;
         if (next_len != self.len) {
@@ -1397,10 +1463,17 @@ const Menu = struct {
         self.show_label_times = false;
         self.by_match = false;
         self.threaded = self.initial_threaded;
+        self.owned_tree_original = null;
         self.filter();
-        if (self.configured_tree) {
-            // Initial is an original preorder row, not a filtered position.
-            // Keep it if visible; otherwise choose the nearest remaining row.
+        if (self.owned_tree_all_toggle and self.tree != null) {
+            // Ordinary owned tree initial is an original preorder row.
+            // Keep it if visible, otherwise use the nearest visible ancestor
+            // or last visible entry. An empty view retains the original for
+            // its next filter/query change. A summary reopen already supplies
+            // its own visible original and therefore retains its behavior.
+            self.restoreOwnedTreeOriginal(initial);
+        } else if (self.configured_tree) {
+            // Legacy and parked menus retain their existing initial rule.
             while (self.pos + 1 < self.count and self.matches[self.pos] < initial) self.pos += 1;
         } else {
             self.pos = @min(initial, self.count -| 1);
@@ -1528,9 +1601,13 @@ const Menu = struct {
                 0x15 => self.changeQueryLength(0),
                 8, 127 => self.changeQueryLength(@import("grapheme.zig").previous(self.query[0..self.len], self.len)),
                 0x1b, '\t', 0x10, 0x0e => {
-                    if (b == 0x1b) if (self.fork_escape_timeout_ms) |timeout_ms| {
+                    const escape_timeout = if (self.tree_escape_timeout_ms != null) self.tree_escape_timeout_ms else self.fork_escape_timeout_ms;
+                    if (b == 0x1b) if (escape_timeout) |timeout_ms| {
                         if (io) |channel| switch (try tty.waitOwnedForkEscapeByte(reader, channel, timeout_ms)) {
-                            .expired => return self.reportCancellation(),
+                            .expired => {
+                                if (self.tree_escape_timeout_ms != null and self.clearTreeQueryForCancel()) continue;
+                                return self.reportCancellation();
+                            },
                             // Keep buffered or readable sequences, and the old decoder's EOF/read error.
                             .readable, .closed_or_unavailable => {},
                         };
@@ -1671,7 +1748,7 @@ pub const Layout = union(enum) {
 /// reopened tree has no query or folds, so use exactly its configured strict
 /// visibility predicate, then walk parent-before-child links. An invisible
 /// selection falls back to the last visible original if no ancestor survives.
-/// Ordinary picker initial selection, motion, filtering and keys are unchanged.
+/// Keep this reopen anchor distinct from live owned filter/query transitions.
 pub fn summaryReopenInitial(layout: Layout, original: usize) usize {
     const view = switch (layout) {
         .tree_with_filter => |configured| configured,
@@ -1692,6 +1769,136 @@ pub fn summaryReopenInitial(layout: Layout, original: usize) usize {
     }
     // An empty filtered view has no selected row and still needs a new choice.
     return 0;
+}
+
+test "ordinary owned tree initial focus selects visible ancestor or last and retains empty original" {
+    const t = std.testing;
+    const labels = [_][]const u8{ "root", "parent", "tip", "other", "last" };
+    for ([_]struct {
+        owned: bool,
+        initial: Filter,
+        labeled: bool = true,
+        keys: []const u8 = "\rZ",
+        expected: usize,
+    }{
+        .{ .owned = true, .initial = .users, .expected = 1 },
+        .{ .owned = true, .initial = .labeled, .expected = 4 },
+        .{ .owned = true, .initial = .labeled, .labeled = false, .keys = "\x0c\rZ", .expected = 2 },
+        .{ .owned = true, .initial = .labeled, .labeled = false, .keys = "\x15\rZ", .expected = 1 },
+        .{ .owned = true, .initial = .all, .expected = 2 },
+        // Legacy/parked geometry retains its previously admitted adjacent
+        // original rather than silently adopting the new owned behavior.
+        .{ .owned = false, .initial = .users, .expected = 3 },
+        .{ .owned = false, .initial = .labeled, .expected = 3 },
+    }) |scenario| {
+        var nodes = [_]Node{
+            .{ .parent = null, .end = 3, .user_turn = true },
+            .{ .parent = 0, .end = 3, .user_turn = true },
+            .{ .parent = 1, .end = 3 },
+            .{ .parent = null, .end = 5, .user_turn = true, .labeled = scenario.labeled },
+            .{ .parent = 3, .end = 5, .labeled = scenario.labeled },
+        };
+        var matches: [labels.len]usize = undefined;
+        var reader = Io.Reader.fixed(scenario.keys);
+        var menu: Menu = .{
+            .labels = &labels,
+            .matches = &matches,
+            .tree = &nodes,
+            .initial_mode = scenario.initial,
+            .configured_tree = true,
+            .direct_tree_filter_toggles = true,
+            .owned_tree_all_toggle = scenario.owned,
+        };
+        try t.expectEqual(@as(?usize, scenario.expected), try menu.choose(t.allocator, &reader, null, 80, 2));
+        try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
+    }
+}
+
+test "owned tree filter and query transitions retain original through empty and unfold" {
+    const t = std.testing;
+    const labels = [_][]const u8{ "common root", "common parent", "common @ child", "common ~ tip", "common peer", "common @ last" };
+    var nodes = [_]Node{
+        .{ .parent = null, .end = 4, .user_turn = true },
+        .{ .parent = 0, .end = 4 },
+        .{ .parent = 1, .end = 4, .user_turn = true, .labeled = true },
+        .{ .parent = 2, .end = 4 },
+        .{ .parent = null, .end = 6, .user_turn = true },
+        .{ .parent = 4, .end = 6, .labeled = true },
+    };
+    var matches: [labels.len]usize = undefined;
+    var projected: [labels.len]bool = @splat(false);
+    var menu: Menu = .{
+        .labels = &labels,
+        .matches = &matches,
+        .tree = &nodes,
+        .projected_folds = &projected,
+        .mode = .default,
+        .configured_tree = true,
+        .direct_tree_filter_toggles = true,
+        .owned_tree_all_toggle = true,
+    };
+    menu.filter();
+    menu.pos = 3; // actual tip, whose nearest user ancestor is original 2
+    menu.query[0] = '~';
+    menu.changeQueryLength(1);
+    try t.expectEqualSlices(usize, &.{3}, menu.matches[0..menu.count]);
+    try t.expect(menu.treeShortcut(.@"ctrl+u"));
+    try t.expectEqual(@as(usize, 0), menu.count);
+    try t.expectEqual(@as(?usize, 3), menu.owned_tree_original);
+    menu.changeQueryLength(0);
+    try t.expectEqualSlices(usize, &.{ 0, 2, 4 }, menu.matches[0..menu.count]);
+    try t.expectEqual(@as(usize, 2), menu.matches[menu.pos]);
+    try t.expect(menu.treeShortcut(.@"ctrl+d"));
+    try t.expectEqual(@as(usize, 2), menu.matches[menu.pos]);
+
+    menu.pos = 0; // hidden root has no labeled ancestor; use last visible
+    try t.expect(menu.treeShortcut(.@"ctrl+l"));
+    try t.expectEqualSlices(usize, &.{ 2, 5 }, menu.matches[0..menu.count]);
+    try t.expectEqual(@as(usize, 5), menu.matches[menu.pos]);
+    try t.expect(menu.treeShortcut(.@"ctrl+l"));
+    try t.expectEqual(@as(usize, 5), menu.matches[menu.pos]);
+
+    menu.pos = 0;
+    menu.query[0] = '@';
+    menu.changeQueryLength(1);
+    try t.expectEqual(@as(usize, 5), menu.matches[menu.pos]);
+    menu.query[1] = 'z';
+    menu.changeQueryLength(2);
+    try t.expectEqual(@as(usize, 0), menu.count);
+    try t.expectEqual(@as(?usize, 5), menu.owned_tree_original);
+    menu.changeQueryLength(1);
+    try t.expectEqual(@as(usize, 5), menu.matches[menu.pos]);
+    menu.changeQueryLength(0);
+    try t.expectEqual(@as(usize, 5), menu.matches[menu.pos]);
+
+    for ([_]Key{ .@"ctrl+a", .@"ctrl+o", .@"ctrl+shift+o" }) |key| {
+        nodes[0].folded = true;
+        menu.filter();
+        menu.pos = 0;
+        try t.expectEqualSlices(usize, &.{ 0, 4, 5 }, menu.matches[0..menu.count]);
+        try t.expect(menu.treeShortcut(key));
+        try t.expectEqualSlices(usize, &.{ 0, 1, 2, 3, 4, 5 }, menu.matches[0..menu.count]);
+        try t.expectEqual(@as(usize, 0), menu.matches[menu.pos]);
+        try t.expect(!nodes[0].folded);
+    }
+    nodes[0].folded = true;
+    menu.filter();
+    menu.pos = 0;
+    @memcpy(menu.query[0..6], "common");
+    menu.changeQueryLength(6);
+    try t.expect(!nodes[0].folded);
+    try t.expectEqual(@as(usize, 6), menu.count);
+    projected[0] = true;
+    menu.filter();
+    try t.expectEqual(@as(usize, 3), menu.count);
+    menu.query[6] = 'x';
+    menu.changeQueryLength(7);
+    try t.expectEqual(@as(usize, 0), menu.count);
+    try t.expectEqual(@as(?usize, 0), menu.owned_tree_original);
+    try t.expect(!projected[0]);
+    try t.expect(menu.clearTreeQueryForCancel());
+    try t.expectEqual(@as(usize, 6), menu.count);
+    try t.expectEqual(@as(usize, 0), menu.matches[menu.pos]);
 }
 
 test "summary modal reopen anchors visible originals nearest ancestor or last visible fallback" {
@@ -1759,6 +1966,7 @@ pub const PickerKeys = struct {
     direct_tree_filter_toggles: bool = false,
     owned_tree_all_toggle: bool = false,
     tree_editor_pages: ?TreeEditorPages = null,
+    tree_escape_timeout_ms: ?u16 = null,
     moves: keymap.PickerMoveBindings = .{},
     transcript: ?keymap.TranscriptBindings = null,
     transcript_prompts: []const bool = &.{},
@@ -2039,6 +2247,7 @@ fn selectMenuImpl(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
         .owned_cancelled = cancelled,
         .fork_newest_matching = fork_newest_matching,
         .fork_escape_timeout_ms = fork_escape_timeout_ms,
+        .tree_escape_timeout_ms = if (tree != null and bindings.owned_tree_all_toggle and cancelled == null) bindings.tree_escape_timeout_ms else null,
         .tree_copy = bindings.tree_copy,
         .can_thread = layout == .saved and layout.saved.can_thread,
         .initial_threaded = layout == .saved and layout.saved.can_thread,

@@ -334,6 +334,9 @@ pub fn runIdleWrappedPicker(ctx: *Case, options: Options, open_frame: []const u8
 
 fn runMode(ctx: *Case, options: Options, job: bool, idle: ?*IdleComposer) !Result {
     if (options.mapped_thinking_fixture != null and (job or idle != null)) return error.InvalidMappedThinkingFixture;
+    const tree_escape = options.owned_tree_escape;
+    if (tree_escape and (job or idle != null or !driving.isOwnedTreeEscapeFixture(options)))
+        return error.InvalidOwnedTreeEscapeFixture;
     // XNU revokes the controlling tty when our session-leader supervisor
     // exits. The supervisor checks the exact saved settings while the tty is
     // still live, both at the real stop and after reaping Pi. Keep the outer
@@ -442,6 +445,34 @@ fn runMode(ctx: *Case, options: Options, job: bool, idle: ?*IdleComposer) !Resul
             if (drive.takeResize()) |next| {
                 const dimensions: std.posix.winsize = .{ .row = next.rows, .col = next.columns, .xpixel = 0, .ypixel = 0 };
                 if (ioctl(pty.slave.handle, set_winsize, &dimensions) != 0) return error.PtyResizeFailed;
+            }
+            if (tree_escape and drive.index == 1) {
+                if (!std.mem.eql(u8, keys, "\x1b[A") or drive.offset != 0 or !raw)
+                    return error.InvalidOwnedTreeEscapeFixture;
+                const cursor = output.items.len;
+                if (write(pty.master.handle, keys.ptr, 2) != 2)
+                    return error.InvalidOwnedTreeEscapeFixture;
+                const started = Io.Timestamp.now(ctx.io, .awake).toMilliseconds();
+                const held = proc.now(ctx.io, 75);
+                while (!proc.expired(ctx.io, held)) {
+                    if (try reader.receive(&buf)) |n| {
+                        if (n > output_cap - output.items.len) return error.PtyTailLimit;
+                        try output.appendSlice(ctx.a, buf[0..n]);
+                    }
+                    if (!try isRaw(pty.slave.handle) or
+                        std.mem.indexOf(u8, output.items[cursor..], "session entries") != null or
+                        std.mem.indexOf(u8, output.items[cursor..], "[3/4] default Filter:") != null or
+                        std.mem.indexOf(u8, output.items[cursor..], "Branch selected") != null)
+                        return error.FixtureIncompleteTreeSequenceChangedView;
+                    try Io.sleep(ctx.io, .fromMilliseconds(2), .awake);
+                }
+                if (proc.expired(ctx.io, drive.deadline) or proc.expired(ctx.io, deadline)) return error.PtyStepTimeout;
+                const elapsed = Io.Timestamp.now(ctx.io, .awake).toMilliseconds() - started;
+                if (elapsed < 75 or write(pty.master.handle, keys[2..].ptr, 1) != 1)
+                    return error.InvalidOwnedTreeEscapeFixture;
+                std.debug.print("PTY tree split CSI prefix held {d}ms before remainder\n", .{elapsed});
+                try drive.written(ctx.io, 3, output.items.len);
+                continue;
             }
             const n = write(pty.master.handle, keys.ptr, keys.len);
             if (n > 0) {

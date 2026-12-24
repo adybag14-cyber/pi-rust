@@ -6,6 +6,7 @@ const pi = @import("pi_zig");
 const Case = @import("case.zig");
 const terminal = if (builtin.os.tag == .windows) @import("windows_pty.zig") else @import("posix_pty.zig");
 const Stage = @import("terminal_drive.zig").Stage;
+const tree_factory = @import("tree_summary_factory.zig");
 const Io = std.Io;
 const marker_name = "branch-summary-host-marker.txt";
 const marker_content = "private synthetic branch summary terminal fixture\n";
@@ -147,6 +148,10 @@ pub const cases = .{
     .{ "test_owned_tree_ctrl_b_f_pages_respect_editor_bindings", treeCtrlBFPages },
     .{ "test_offline_injected_tree_summary_rejected_truncated_next_key", rejectedTruncatedNextKey },
     .{ "test_offline_injected_tree_summary_restore_failure_fatal", restoreFailureFatal },
+    .{ "test_offline_injected_tree_summary_factory_fresh_retries", factoryTerminal },
+    .{ "test_owned_tree_standalone_escape_clears_query_then_closes", ownedTreeEscape },
+    .{ "test_owned_tree_live_filter_focus_and_fold_reset", ownedTreeLiveFocus },
+    .{ "test_owned_tree_initial_focus_nearest_or_last", ownedTreeInitialFocus },
 };
 
 fn realTerminalDispatch(ctx: *Case) !void {
@@ -504,6 +509,291 @@ fn restoreFailureFatal(ctx: *Case) !void {
     }
 }
 
+fn factoryTerminal(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    try ctx.write(marker_name, marker_content);
+    const binary = ctx.binary;
+    ctx.binary = ctx.runner;
+    defer ctx.binary = binary;
+    try ctx.env.put("TERM", "xterm-256color");
+
+    const select_target = [_]Stage{
+        .{ .wait_for = .{ .saw = "Select branch tip" }, .keys = target_text },
+        .{ .wait_for = .{ .saw = "[1/1] all Filter: " ++ target_text }, .keys = "\r" },
+    };
+    const generate = select_target ++ [_]Stage{.{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\r" }};
+    const custom = [_]Stage{
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\x1b[B\r" },
+        .{ .wait_for = .{ .saw = custom_title }, .keys = tree_factory.focus ++ "\r" },
+    };
+    const restored = "[6/6] all Filter:";
+    const reopen = [_]Stage{.{ .wait_for = .{ .saw = restored }, .keys = "\r" }} ++ custom;
+    const leave = [_]Stage{.{ .wait_for = .{ .saw = restored }, .keys = "\x03" }};
+    const wait_cancel = generate ++ [_]Stage{.{ .wait_for = .{ .saw = tree_factory.waiting }, .keys = "\x03" }};
+    const mapped_cancel = generate ++ [_]Stage{.{ .wait_for = .{ .saw = tree_factory.waiting }, .keys = "\x1b[18~" }};
+    const active_leave = wait_cancel ++ leave;
+    const active_retry = wait_cancel ++ reopen;
+    const mapped_retry = mapped_cancel ++ reopen;
+    const pre_leave = generate ++ leave;
+    const pre_retry = generate ++ reopen;
+    const plain = select_target ++ [_]Stage{.{ .wait_for = .{ .saw = modal }, .keys = "\r" }};
+    const tree_cancel = [_]Stage{.{ .wait_for = .{ .saw = "Select branch tip" }, .keys = "\x03" }};
+    const modal_cancel = select_target ++ [_]Stage{.{ .wait_for = .{ .saw = modal }, .keys = "\x03" }} ++ leave;
+    const custom_cancel = select_target ++ [_]Stage{
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\x1b[B\r" },
+        .{ .wait_for = .{ .saw = custom_title }, .keys = "discarded instructions\x03" },
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x03" },
+    } ++ leave;
+    // User must explicitly submit another /tree in the ordinary editor.
+    // Deliver that next input in the same burst as generation confirmation
+    // to exercise the monitor's typed-ahead boundary, not a later retry.
+    const refusal_retry = select_target ++ [_]Stage{
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\r/tree\r" },
+    } ++ select_target ++ custom;
+    const refusal_paste = select_target ++ [_]Stage{
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\r\x1b[200~" ++ tree_factory.pasted ++ "\x1b[201~\r" },
+    };
+    const open_failure = select_target ++ [_]Stage{
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\r" ++ next_key_text ++ "\r" },
+    };
+
+    for (std.meta.tags(tree_factory.Arm)) |arm| {
+        const stages: []const Stage = switch (arm) {
+            .factory_plain => &plain,
+            .factory_skip_prompt => &select_target,
+            .factory_tree_cancel => &tree_cancel,
+            .factory_modal_cancel => &modal_cancel,
+            .factory_custom_cancel => &custom_cancel,
+            .factory_active_cancel_leave => &active_leave,
+            .factory_active_cancel_retry => &active_retry,
+            .factory_mapped_cancel_retry => &mapped_retry,
+            .factory_pre_cancel_leave => &pre_leave,
+            .factory_pre_cancel_retry => &pre_retry,
+            .factory_refusal_retry => &refusal_retry,
+            .factory_refusal_paste => &refusal_paste,
+            .factory_open_failure => &open_failure,
+        };
+        const result = try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{ marker_arg, @tagName(arm) },
+            .stages = stages,
+            .timeout_ms = 16_000,
+            .stage_timeout_ms = 5_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        try Case.contains(result.output, try std.fmt.allocPrint(ctx.a, "tree-summary-host verified {s}", .{@tagName(arm)}));
+        try Case.absent(result.output, tree_factory.withheld);
+        if (arm.waits() or arm.preCancels()) try Case.contains(result.output, "Branch summarization cancelled.");
+        if (arm == .factory_refusal_retry or arm == .factory_refusal_paste or arm == .factory_open_failure)
+            try Case.contains(result.output, decoder_not_saved);
+        if (arm.succeeds()) {
+            try Case.contains(result.output, "Branch summary saved.");
+        } else {
+            try Case.absent(result.output, "Branch summary saved.");
+            if (!arm.plain()) try Case.absent(result.output, "Branch selected");
+        }
+        if (arm == .factory_skip_prompt or arm == .factory_tree_cancel) try Case.absent(result.output, modal);
+    }
+}
+
+fn ownedTreeEscape(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    const drive = @import("terminal_drive.zig");
+    const archive = drive.owned_tree_escape_archive;
+    const source = "{\"type\":\"header\",\"id\":\"fictional-tree-escape\",\"cwd\":\".\",\"tipId\":\"m4\",\"next_seq\":5}\n" ++
+        "{\"type\":\"message\",\"id\":\"m1\",\"role\":\"user\",\"content\":\"fictional root\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"m1\",\"role\":\"assistant\",\"content\":\"" ++ drive.owned_tree_escape_query ++ " parent\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m3\",\"parentId\":\"m2\",\"role\":\"user\",\"content\":\"" ++ drive.owned_tree_escape_query ++ " child\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m4\",\"parentId\":\"m3\",\"role\":\"assistant\",\"content\":\"fictional active reply\"}\n";
+    try ctx.write(archive, source);
+    try ctx.answers(&.{});
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "0");
+    for ([_][]const u8{ "PI_TUI_ESC_TIMEOUT", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "TMUX", "STY" }) |key|
+        try std.testing.expect(ctx.env.get(key) == null);
+    const before_files = (try ctx.sessionFiles()).len;
+    // Both the missing setting (10 ms) and the admitted 35 ms override
+    // exercise the same real, separately held terminal tape.
+    for ([_]?[]const u8{ null, "35" }) |timeout| {
+        if (timeout) |ms| try ctx.env.put("PI_TUI_ESC_TIMEOUT", ms);
+        const result = try terminal.run(ctx, .{
+            .session = archive,
+            .flags = &.{ "--no-tools", "--no-mcp" },
+            .owned_tree_escape = true,
+            .stages = drive.ownedTreeEscapeStages(),
+            .timeout_ms = 20_000,
+            .stage_timeout_ms = 5_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        try Case.contains(result.output, "[1/2] default Filter: " ++ drive.owned_tree_escape_query);
+        try Case.contains(result.output, "[1/1] default Filter: " ++ drive.owned_tree_escape_query);
+        try Case.contains(result.output, "[2/4] default Filter:");
+        try Case.absent(result.output, "Branch selected");
+        try Case.absent(result.output, "Turn failed:");
+        try std.testing.expectEqualStrings(source, try ctx.read(archive));
+        try std.testing.expectEqual(before_files, (try ctx.sessionFiles()).len);
+    }
+}
+
+fn ownedTreeLiveFocus(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    const archive = "owned-tree-live-focus.jsonl";
+    const source =
+        \\{"type":"header","id":"fictional-tree-live-focus","cwd":".","tipId":"m4","next_seq":7}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"fixture-common root"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"fixture-common parent"}
+        \\{"type":"message","id":"m3","parentId":"m2","role":"user","content":"fixture-common @ chosen","piZigLabel":"first-label"}
+        \\{"type":"message","id":"m4","parentId":"m3","role":"assistant","content":"fixture-common ~ active tip"}
+        \\{"type":"message","id":"m5","parentId":null,"role":"user","content":"fixture-common other root"}
+        \\{"type":"message","id":"m6","parentId":"m5","role":"assistant","content":"fixture-common @ fallback","piZigLabel":"last-label"}
+        \\
+    ;
+    try ctx.write(archive, source);
+    try ctx.answers(&.{});
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const before_files = (try ctx.sessionFiles()).len;
+    const home = "\x1b[H";
+    const fold = "\x1b[1;5D";
+    const result = try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--no-tools", "--no-mcp" },
+        .timeout_ms = 20_000,
+        .report_timeout_state = true,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[4/6] default Filter:" }, .keys = "~" },
+            .{ .wait_for = .{ .saw = "[1/1] default Filter: ~" }, .keys = "\x15" },
+            .{ .wait_for = .{ .saw = "[0/0] users Filter: ~" }, .keys = "\x7f" },
+            // m4 was hidden by both the mode and query. Clearing that
+            // query must take its nearest visible parent m3, not m5/last.
+            .{ .wait_for = .{ .saw = "[2/3] users Filter:" }, .keys = "\x04" },
+            .{ .wait_for = .{ .saw = "[3/6] default Filter:" }, .keys = home },
+            .{ .wait_for = .{ .saw = "[1/6] default Filter:" }, .keys = "\x0c" },
+            // m1 has no labeled ancestor. Its fallback is m6, not m3.
+            .{ .wait_for = .{ .saw = "[2/2] labeled Filter:" }, .keys = "\x0c" },
+            .{ .wait_for = .{ .saw = "[6/6] default Filter:" }, .keys = home ++ "@" },
+            .{ .wait_for = .{ .saw = "[2/2] default Filter: @" }, .keys = "z" },
+            .{ .wait_for = .{ .saw = "[0/0] default Filter: @z" }, .keys = "\x7f" },
+            .{ .wait_for = .{ .saw = "[2/2] default Filter: @" }, .keys = "\x7f" },
+            .{ .wait_for = .{ .saw = "[6/6] default Filter:" }, .keys = home },
+            .{ .wait_for = .{ .saw = "[1/6] default Filter:" }, .keys = fold },
+            .{ .wait_for = .{ .saw = "[1/3] default Filter:" }, .keys = "\x01" },
+            // All and both cycles unfold the actual original topology.
+            .{ .wait_for = .{ .saw = "[1/6] all Filter:" }, .keys = fold },
+            .{ .wait_for = .{ .saw = "[1/3] all Filter:" }, .keys = "\x0f" },
+            .{ .wait_for = .{ .saw = "[1/6] default Filter:" }, .keys = fold },
+            .{ .wait_for = .{ .saw = "[1/3] default Filter:" }, .keys = "\x1b[111;6u" },
+            .{ .wait_for = .{ .saw = "[1/6] all Filter:" }, .keys = fold },
+            .{ .wait_for = .{ .saw = "[1/3] all Filter:" }, .keys = "fixture-common" },
+            // Typing clears raw folds. Folding within the query produces
+            // a projected fold, which must also clear on an empty edit.
+            .{ .wait_for = .{ .saw = "[1/6] all Filter: fixture-common" }, .keys = fold },
+            .{ .wait_for = .{ .saw = "[1/3] all Filter: fixture-common" }, .keys = "x" },
+            .{ .wait_for = .{ .saw = "[0/0] all Filter: fixture-commonx" }, .keys = "\x7f" },
+            .{ .wait_for = .{ .saw = "[1/6] all Filter: fixture-common" }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = "/session\r" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    });
+    if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+    try Case.contains(result.output, "session id=fictional-tree-live-focus");
+    try Case.contains(result.output, "tip=m4");
+    try Case.absent(result.output, "Branch selected");
+    try Case.absent(result.output, "Turn failed:");
+    try std.testing.expectEqualStrings(source, try ctx.read(archive));
+    try std.testing.expectEqual(before_files, (try ctx.sessionFiles()).len);
+}
+
+fn ownedTreeInitialFocus(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    const archive = "owned-tree-initial-focus.jsonl";
+    const common =
+        \\{"type":"header","id":"fictional-tree-initial-focus","cwd":".","tipId":"m3","next_seq":6}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"original root"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"user","content":"nearest visible parent"}
+        \\{"type":"message","id":"m3","parentId":"m2","role":"assistant","content":"original hidden active tip"}
+        \\
+    ;
+    const labeled = common ++
+        "{\"type\":\"message\",\"id\":\"m4\",\"parentId\":null,\"role\":\"user\",\"content\":\"inactive first visible candidate\",\"piZigLabel\":\"first\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m5\",\"parentId\":\"m4\",\"role\":\"assistant\",\"content\":\"inactive last visible candidate\",\"piZigLabel\":\"last\"}\n";
+    const empty = common ++
+        "{\"type\":\"message\",\"id\":\"m4\",\"parentId\":null,\"role\":\"user\",\"content\":\"inactive first visible candidate\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m5\",\"parentId\":\"m4\",\"role\":\"assistant\",\"content\":\"inactive last visible candidate\"}\n";
+    const finish = [_]Stage{
+        .{ .wait_for = .prompt, .keys = "/session\r" },
+        .{ .wait_for = .prompt, .keys = "/quit\r" },
+    };
+    const users = "{\"treeFilterMode\":\"user-only\"}";
+    const labels = "{\"treeFilterMode\":\"labeled-only\"}";
+    try ctx.answers(&.{});
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const before_files = (try ctx.sessionFiles()).len;
+    for ([_]struct { source: []const u8, profile: []const u8, steps: []const Stage }{
+        .{
+            .source = labeled,
+            .profile = users,
+            .steps = &.{
+                .{ .keys = "/tree\r" },
+                // m3 is hidden; adjacent preorder candidate m4 is not its ancestor.
+                .{ .wait_for = .{ .saw = "[2/3] users Filter:" }, .keys = "\x03" },
+            },
+        },
+        .{
+            .source = labeled,
+            .profile = labels,
+            .steps = &.{
+                .{ .keys = "/tree\r" },
+                // Neither m4 nor m5 is an ancestor. Pick the last, m5.
+                .{ .wait_for = .{ .saw = "[2/2] labeled Filter:" }, .keys = "\x03" },
+            },
+        },
+        .{
+            .source = empty,
+            .profile = labels,
+            .steps = &.{
+                .{ .keys = "/tree\r" },
+                .{ .wait_for = .{ .saw = "[0/0] labeled Filter:" }, .keys = "\x0c" },
+                // Restored default must recover the actual original m3.
+                .{ .wait_for = .{ .saw = "[3/5] default Filter:" }, .keys = "\x03" },
+            },
+        },
+        .{ .source = empty, .profile = labels, .steps = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[0/0] labeled Filter:" }, .keys = "\x15" },
+            .{ .wait_for = .{ .saw = "[2/3] users Filter:" }, .keys = "\x03" },
+        } },
+    }) |arm| {
+        try ctx.write(archive, arm.source);
+        try ctx.write("agent/settings.json", arm.profile);
+        const stages = try std.mem.concat(ctx.a, Stage, &.{ arm.steps, &finish });
+        const result = try terminal.run(ctx, .{
+            .session = archive,
+            .flags = &.{ "--no-tools", "--no-mcp" },
+            .stages = stages,
+            .timeout_ms = 12_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        try Case.contains(result.output, "session id=fictional-tree-initial-focus");
+        try Case.contains(result.output, "tip=m3");
+        try Case.absent(result.output, "Branch selected");
+        try Case.absent(result.output, "Edit the literal draft");
+        try std.testing.expectEqualStrings(arm.source, try ctx.read(archive));
+        try std.testing.expectEqualStrings(arm.profile, try ctx.read("agent/settings.json"));
+        try std.testing.expectEqual(before_files, (try ctx.sessionFiles()).len);
+    }
+}
+
 const SlashContext = pi.coding_agent.slash.SlashContext;
 const Provider = @typeInfo(@FieldType(SlashContext, "branch_summary_provider")).optional.child;
 const Request = @typeInfo(@typeInfo(@FieldType(Provider, "summarize")).pointer.child).@"fn".params[1].type.?;
@@ -636,6 +926,7 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     const io = init.io;
     const a = init.arena.allocator();
     const gpa = init.gpa;
+    const factory_arm = std.meta.stringToEnum(tree_factory.Arm, raw[9]);
     const restore_arm = std.meta.stringToEnum(RestoreArm, raw[9]);
     const decoder_arm = std.meta.stringToEnum(DecoderArm, raw[9]);
     const hidden_arm = std.meta.stringToEnum(HiddenArm, raw[9]);
@@ -646,7 +937,7 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     else
         null;
     const arm: Arm = std.meta.stringToEnum(Arm, raw[9]) orelse
-        if (restore_arm != null) .default_after_back else if (decoder_arm != null) .plain else if (hidden_arm) |hidden_case| (if (hidden_case.aborts()) .abort else .plain) else if (configured) |filter|
+        if (factory_arm) |factory_case| (if (factory_case == .factory_skip_prompt) .skip_prompt else .plain) else if (restore_arm != null) .default_after_back else if (decoder_arm != null) .plain else if (hidden_arm) |hidden_case| (if (hidden_case.aborts()) .abort else .plain) else if (configured) |filter|
             (if (filter.abort) .abort else .default_after_back)
         else
             return error.InvalidTreeSummaryFixture;
@@ -742,6 +1033,11 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
         .model_display = &model,
         .model_display_owned = &model_owned,
     };
+    var factory: tree_factory.Fixture = .{ .arm = factory_arm orelse .factory_plain };
+    var binding_map: pi.tui.keys.Bindings = if (factory_arm == .factory_mapped_cancel_retry)
+        try pi.tui.keys.Bindings.parse(a, "{\"app.interrupt\":\"f7\"}")
+    else
+        .{};
     var fixture: OfflineFixture = .{ .arm = arm, .restore_arm = restore_arm };
     var decoded_fixture: OfflineDecodedFixture = .{ .arm = decoder_arm orelse .decoder_chat_refusal };
     var adapter: pi.fixture_summary_adapter = .{ .allocator = gpa, .client = decoded_fixture.client() };
@@ -761,6 +1057,9 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
         .local_presentation = if (configured != null) &presentation else null,
         .local_fullscreen = true,
         .local_transcript_viewport = true,
+        .bindings = if (factory_arm != null) &binding_map else null,
+        .branch_summary_factory = if (factory_arm != null) factory.factory() else null,
+        // Keep the legacy callback installed as a negative fallback witness.
         .branch_summary_provider = if (decoder_arm != null) adapter.provider() else .{
             .context = &fixture,
             .summarize = OfflineFixture.summarize,
@@ -778,8 +1077,38 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
         defer pi.tui.render.writeAll(io, pi.tui.input.disable_paste) catch {};
         try pi.tui.render.writeAll(io, "\x1b[?1049h\x1b[H");
         defer pi.tui.render.writeAll(io, "\x1b[?1049l") catch {};
-        const selection = pi.coding_agent.pickers.dispatch(ctx, reader, "/tree") catch |err|
+        var selection = pi.coding_agent.pickers.dispatch(ctx, reader, "/tree") catch |err|
             break :selected_result @as(anyerror!pi.coding_agent.pickers.Result, err);
+        if (factory_arm) |factory_case| {
+            if (factory_case == .factory_refusal_retry or factory_case == .factory_refusal_paste or factory_case == .factory_open_failure) {
+                // Verify the failed selection before reading any new input,
+                // including the actual typed-ahead /tree resubmission.
+                const t = std.testing;
+                try t.expect(selection == .handled);
+                try t.expect(!factory.active and factory.opens == 1);
+                try t.expectEqual(@as(usize, if (factory_case == .factory_open_failure) 0 else 1), factory.closes);
+                try t.expectEqualStrings(tip_copy, store.session.lastEntryId().?);
+                try t.expectEqual(count, store.session.entries.items.len);
+                const unchanged = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+                try t.expectEqualStrings(before, unchanged);
+                editor_restarts += 1;
+                var history: pi.tui.editor.History = .{};
+                defer history.clear(gpa);
+                const message = try pi.tui.input.readInteractive(reader, gpa, io, true, &history, &.{}, binding_map);
+                defer gpa.free(message.text);
+                try t.expect(message.intent == .submit and !message.unconfirmed_plain_submission);
+                if (factory_case == .factory_refusal_paste) {
+                    try t.expect(message.literal);
+                    try t.expectEqualStrings(tree_factory.pasted, message.text);
+                    try t.expectEqual(@as(usize, 0), history.len);
+                } else {
+                    try t.expect(!message.literal);
+                    try t.expectEqualStrings(if (factory_case == .factory_refusal_retry) "/tree" else next_key_text, message.text);
+                    if (factory_case == .factory_refusal_retry)
+                        selection = try pi.coding_agent.pickers.dispatch(ctx, reader, message.text);
+                }
+            }
+        }
         if (decoder_arm != null or restore_arm != null) {
             editor_restarts += 1;
             // A rejected generation must not supply a switched/literal
@@ -801,7 +1130,37 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     // A fatal arm has no successful picker result. The ordinary branches
     // below only inspect the result after resolving their error union.
     const result: pi.coding_agent.pickers.Result = if (restore_arm == null) try outcome else .skip;
-    if (restore_arm) |restore| {
+    if (factory_arm) |factory_case| {
+        try factory.verify();
+        try t.expectEqual(@as(usize, 0), fixture.calls);
+        try t.expectEqual(@as(usize, 0), decoded_fixture.calls);
+        try t.expectEqual(@as(usize, if (factory_case == .factory_refusal_retry or factory_case == .factory_refusal_paste or factory_case == .factory_open_failure) 1 else 0), editor_restarts);
+        if (factory_case.succeeds() or factory_case.plain()) {
+            try t.expect(result == .switched);
+            const draft = result.switched orelse return error.ExpectedFixtureDraft;
+            defer gpa.free(draft);
+            try t.expectEqualStrings(target_text, draft);
+            if (factory_case.succeeds()) {
+                try t.expectEqual(count + 1, store.session.entries.items.len);
+                const summary = store.session.entry(store.session.lastEntryId().?).?;
+                try t.expectEqual(.summary, summary.kind);
+                try t.expectEqualStrings(parent_copy, summary.parent_id.?);
+                try t.expectEqualStrings("[Branch summary]\n" ++ tree_factory.summary_text, summary.content);
+                try t.expect(summary.usage == null);
+                const archive = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+                try t.expect(std.mem.indexOf(u8, archive, tree_factory.withheld) == null);
+            } else {
+                try t.expectEqual(count, store.session.entries.items.len);
+                try t.expectEqualStrings(parent_copy, store.session.lastEntryId().?);
+            }
+        } else {
+            try t.expect(result == .handled);
+            try t.expectEqualStrings(tip_copy, store.session.lastEntryId().?);
+            try t.expectEqual(count, store.session.entries.items.len);
+            const after = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+            try t.expectEqualStrings(before, after);
+        }
+    } else if (restore_arm) |restore| {
         // The shipped main's existing fatal picker-error switch exits on
         // this exact error instead of continuing into the editor. Assert
         // the dispatch boundary, including the concurrent cancel signal.

@@ -84,6 +84,12 @@ pub const SlashContext = struct {
     // Optional, explicitly injected synchronous host callback. The normal
     // launcher does not bind a live model or grant context disclosure here.
     branch_summary_provider: ?@import("branch_preview.zig").SummaryProvider = null,
+    // Explicit per-confirmation injection only. A factory is never opened
+    // merely by offering the menu, and failure cannot fall back to a client.
+    branch_summary_factory: ?@import("../agent/summary_attempt.zig").Factory = null,
+    // Launcher-owned ordinary fullscreen tree only; never park a chooser
+    // or infer permission from a redirected or fixture reader.
+    owned_tree_escape_timeout_ms: ?u16 = null,
     local_compaction_notice: bool = false,
     program_status: ?@import("../tui/capabilities.zig").ProgramStatus = null,
     keybindings_source: @import("../tui/keys.zig").Source = .none,
@@ -1551,6 +1557,7 @@ test "held project identity and personal palette subtraction share the staged re
     const empty_root = "work/.pi/" ++ empty_bundle;
     const personal_bundle = "m04-unified-personal";
     const personal_root = "profile/" ++ personal_bundle;
+    const unknown_root = "unified-unregistered";
     const prompt = "prompts/unified-picked.md";
     const project_palette = "palettes/unified-project.json";
     const keep = "palettes/unified-keep.json";
@@ -1615,6 +1622,7 @@ test "held project identity and personal palette subtraction share the staged re
         threadlocal var denied: usize = 0;
         threadlocal var empty_leaf: usize = 0;
         threadlocal var block = false;
+        threadlocal var block_drop = true;
 
         fn reset(refuse: bool) void {
             total = 0;
@@ -1623,6 +1631,7 @@ test "held project identity and personal palette subtraction share the staged re
             denied = 0;
             empty_leaf = 0;
             block = refuse;
+            block_drop = true;
         }
 
         fn observe(path: []const u8) bool {
@@ -1641,13 +1650,39 @@ test "held project identity and personal palette subtraction share the staged re
             return false;
         }
 
+        fn blocked(path: []const u8) bool {
+            const observed = observe(path);
+            const leaf = std.fs.path.basename(path);
+            return (observed and block) or std.mem.eql(u8, leaf, unknown_root) or
+                (block_drop and std.mem.eql(u8, leaf, std.fs.path.basename(drop)));
+        }
+
         fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
-            if (observe(path) and block) return error.AccessDenied;
+            if (blocked(path)) return error.AccessDenied;
             return t.io.vtable.dirStatFile(userdata, dir, path, opts);
         }
 
+        fn openFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (blocked(path)) return error.AccessDenied;
+            var file = try t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+            // The test decorator changes the open pointer used by the native
+            // pinned Windows Threaded package reader to recognize its handle.
+            const target = @import("builtin");
+            if (comptime target.os.tag == .windows and std.mem.eql(u8, target.zig_version_string, "0.16.0")) {
+                const native = Io.Threaded.global_single_threaded.io().vtable;
+                const leaf = std.fs.path.basename(path);
+                if ((std.mem.eql(u8, leaf, "package.json") or std.mem.eql(u8, leaf, std.fs.path.basename(project_palette)) or
+                    std.mem.eql(u8, leaf, std.fs.path.basename(keep)) or std.mem.eql(u8, leaf, std.fs.path.basename(drop)) or
+                    std.mem.eql(u8, leaf, std.fs.path.basename(empty_palette))) and
+                    opts.mode == .read_only and !opts.allow_directory and !opts.follow_symlinks and opts.resolve_beneath and
+                    t.io.vtable.dirOpenFile == native.dirOpenFile and t.io.vtable.fileReadPositional == native.fileReadPositional)
+                    file.flags.nonblocking = true;
+            }
+            return file;
+        }
+
         fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
-            if (observe(path) and block) return error.AccessDenied;
+            if (blocked(path)) return error.AccessDenied;
             return t.io.vtable.dirOpenDir(userdata, dir, path, opts);
         }
     };
@@ -1657,6 +1692,7 @@ test "held project identity and personal palette subtraction share the staged re
     try tmp.dir.createDirPath(plain, empty_root ++ "/themes");
     try Fixture.write(tmp.dir, empty_root ++ "/package.json", "{\"name\":\"unified-empty\",\"pi\":{}}");
     try Fixture.write(tmp.dir, empty_root ++ "/" ++ empty_palette, "{\"name\":\"unified-empty-color\",\"colors\":{\"accent\":51}}");
+    try tmp.dir.createDirPath(plain, unknown_root);
     try tmp.dir.createDirPath(plain, personal_root ++ "/palettes");
     try Fixture.write(tmp.dir, personal_root ++ "/package.json", "{\"name\":\"unified-personal\",\"pi\":{\"themes\":[\"" ++ keep ++ "\",\"" ++ drop ++ "\"]}}");
     try Fixture.write(tmp.dir, personal_root ++ "/" ++ keep, "{\"name\":\"unified-personal-keep\",\"colors\":{\"accent\":27}}");
@@ -1670,6 +1706,7 @@ test "held project identity and personal palette subtraction share the staged re
     const empty_row: packages.Package = .{ .name = "unified-empty", .path = try tmp.dir.realPathFileAlloc(plain, empty_root, a) };
     const personal_row: packages.Package = .{ .name = "unified-personal", .path = try tmp.dir.realPathFileAlloc(plain, personal_root, a) };
     const personal_key = try std.fmt.allocPrint(a, "path:{s}", .{personal_row.path});
+    const unknown = try tmp.dir.realPathFileAlloc(plain, unknown_root, a);
     const initial = [_]Selector{
         .{ .source = "./" ++ bundle, .prompts = &.{prompt}, .themes = &.{project_palette} },
         .{ .source = "./" ++ empty_bundle, .prompts = &.{} },
@@ -1684,19 +1721,21 @@ test "held project identity and personal palette subtraction share the staged re
 
     var table = plain.vtable.*;
     table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.openFile;
     table.dirOpenDir = Probe.openDir;
     const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
     Probe.reset(false);
     defer Probe.reset(false);
 
-    var snapshot = try resources.Snapshot.load(gpa, io, cwd, profile, .{
+    const resource_options: resources.Options = .{
         .trusted = true,
         .no_context_files = true,
         .no_skills = true,
         .project_package_member_filters = true,
         .project_package_palette_filters = true,
         .no_default_append_system_prompt = true,
-    });
+    };
+    var snapshot = try resources.Snapshot.load(gpa, io, cwd, profile, resource_options);
     defer snapshot.deinit();
     const options: theme.Snapshot.Options = .{
         .agent_dir = profile,
@@ -1717,6 +1756,25 @@ test "held project identity and personal palette subtraction share the staged re
     try t.expect(Probe.kept > 0);
     try t.expectEqual(@as(usize, 0), Probe.denied + Probe.empty_leaf);
     try t.expectEqualStrings("\x1b[38;5;27m", themes.registry.get().accent);
+
+    // Both genuine startup projections accept the raw absolute spelling
+    // without visiting the excluded personal palette.
+    var raw_initial = initial;
+    raw_initial[2].source = personal_row.path;
+    try Fixture.policy(a, tmp.dir, &raw_initial);
+    Probe.reset(false);
+    {
+        var raw_snapshot = try resources.Snapshot.load(gpa, io, cwd, profile, resource_options);
+        defer raw_snapshot.deinit();
+        var raw_themes = try theme.Snapshot.init(gpa, io, options);
+        defer raw_themes.deinit();
+        try Fixture.expectPrompt(a, &raw_snapshot, "First fictional unified prompt.");
+        try raw_themes.registry.select("unified-personal-keep");
+        try t.expectError(error.UnknownTheme, raw_themes.registry.select("unified-personal-drop"));
+        try t.expectEqualStrings("\x1b[38;5;27m", raw_themes.registry.get().accent);
+        try t.expect(Probe.kept > 0);
+        try t.expectEqual(@as(usize, 0), Probe.denied + Probe.empty_leaf);
+    }
 
     var presentation = try settings_mod.LocalPresentation.stage(gpa, io, profile);
     const binding_source: keys.Source = .{ .profile = key_path };
@@ -1798,7 +1856,51 @@ test "held project identity and personal palette subtraction share the staged re
         try t.expectEqualStrings("\x1b[38;5;27m", themes.registry.get().accent);
     }
 
-    var exhausted = initial;
+    // Refused raw aliases must not touch even the synthetic package root,
+    // manifest, or either member while preserving the prior live transaction.
+    var invalid = raw_initial;
+    invalid[2].source = unknown;
+    var duplicate: [4]Selector = undefined;
+    @memcpy(duplicate[0..3], &raw_initial);
+    duplicate[3] = .{ .source = personal_key, .autoload = false, .themes = &.{"-" ++ keep} };
+    var relative = raw_initial;
+    relative[2].source = "../" ++ personal_bundle;
+    var bang = raw_initial;
+    bang[2].themes = &.{"!" ++ drop};
+    for ([_]struct { entries: []const Selector, failure: anyerror }{
+        .{ .entries = &invalid, .failure = error.UnboundPersonalPackageDelta },
+        .{ .entries = &duplicate, .failure = error.DuplicateProjectPackageMemberSource },
+        .{ .entries = &relative, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .entries = &bang, .failure = error.InvalidPackagePaletteFilter },
+    }) |attempt| {
+        try Fixture.policy(a, tmp.dir, attempt.entries);
+        Probe.reset(true);
+        try t.expectError(attempt.failure, handle(ctx, "/reload"));
+        try t.expectEqual(@as(usize, 0), Probe.total);
+        try t.expect(snapshot.commands.ptr == old_commands and cfg.system_prompt.ptr == old_system and cfg.context_prompt.ptr == old_context);
+        try t.expect(themes.arena == old_arena and std.meta.eql(presentation, old_presentation) and std.meta.eql(bindings, old_bindings));
+        try Fixture.expectPrompt(a, &snapshot, "First fictional unified prompt.");
+        try t.expectEqualStrings("unified-personal-keep", themes.registry.get().name);
+        try t.expectEqualStrings("\x1b[38;5;27m", themes.registry.get().accent);
+    }
+    try Fixture.policy(a, tmp.dir, &raw_initial);
+    try Fixture.write(tmp.dir, owner_path, "{\"packages\":[]}");
+    Probe.reset(true);
+    try t.expectError(error.UnboundPersonalPackageDelta, handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 0), Probe.total);
+    try Fixture.owner(a, tmp.dir, 9);
+    var disabled = personal_row;
+    disabled.skills_enabled = false;
+    disabled.prompts_enabled = false;
+    try Fixture.registry(a, tmp.dir, "work/.pi/packages.json", &.{ held_row, empty_row, disabled });
+    Probe.reset(true);
+    try t.expectError(error.UnsupportedProjectPackageMemberField, handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 0), Probe.total);
+    try t.expect(snapshot.commands.ptr == old_commands and cfg.system_prompt.ptr == old_system and cfg.context_prompt.ptr == old_context);
+    try t.expect(themes.arena == old_arena and std.meta.eql(presentation, old_presentation) and std.meta.eql(bindings, old_bindings));
+    try Fixture.registry(a, tmp.dir, "work/.pi/packages.json", &.{ held_row, empty_row });
+
+    var exhausted = raw_initial;
     exhausted[2].themes = &.{ "-" ++ keep, "-" ++ drop };
     try Fixture.policy(a, tmp.dir, &exhausted);
     Probe.reset(false);
@@ -1822,6 +1924,7 @@ test "held project identity and personal palette subtraction share the staged re
     var inactive_options = options;
     inactive_options.project_package_palette_filters = false;
     Probe.reset(false);
+    Probe.block_drop = false;
     var inactive = try theme.Snapshot.init(gpa, io, inactive_options);
     defer inactive.deinit();
     try inactive.registry.select("unified-empty-color");
@@ -1829,6 +1932,24 @@ test "held project identity and personal palette subtraction share the staged re
     try inactive.registry.select("unified-personal-keep");
     try inactive.registry.select("unified-personal-drop");
     try t.expect(Probe.kept > 0 and Probe.denied > 0 and Probe.empty_leaf > 0);
+
+    try Fixture.policy(a, tmp.dir, &raw_initial);
+    const exact_policy = try tmp.dir.readFileAlloc(plain, policy_path, a, .limited(16 * 1024));
+    const exact_owner = try tmp.dir.readFileAlloc(plain, owner_path, a, .limited(16 * 1024));
+    const exact_project_registry = try tmp.dir.readFileAlloc(plain, "work/.pi/packages.json", a, .limited(16 * 1024));
+    const exact_personal_registry = try tmp.dir.readFileAlloc(plain, "profile/packages.json", a, .limited(16 * 1024));
+    Probe.reset(false);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try t.expect(Probe.kept > 0);
+    try t.expectEqual(@as(usize, 0), Probe.denied + Probe.empty_leaf);
+    try Fixture.expectPrompt(a, &snapshot, "Fresh fictional unified prompt.");
+    try t.expectEqualStrings("unified-personal-keep", themes.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;27m", themes.registry.get().accent);
+    try t.expectError(error.UnknownTheme, themes.registry.select("unified-personal-drop"));
+    try t.expectEqualStrings(exact_policy, try tmp.dir.readFileAlloc(plain, policy_path, a, .limited(16 * 1024)));
+    try t.expectEqualStrings(exact_owner, try tmp.dir.readFileAlloc(plain, owner_path, a, .limited(16 * 1024)));
+    try t.expectEqualStrings(exact_project_registry, try tmp.dir.readFileAlloc(plain, "work/.pi/packages.json", a, .limited(16 * 1024)));
+    try t.expectEqualStrings(exact_personal_registry, try tmp.dir.readFileAlloc(plain, "profile/packages.json", a, .limited(16 * 1024)));
 }
 
 test "installed project exact member subtraction precedes reads and reload commits atomically" {

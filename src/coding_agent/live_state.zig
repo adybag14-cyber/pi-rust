@@ -4784,7 +4784,7 @@ test "bare held package component refuses CWD fallback and preserves exact start
         fn refuses(path: []const u8) bool {
             const leaf = std.fs.path.basename(path);
             const reject = std.mem.eql(u8, leaf, "unregistered-single") or std.mem.eql(u8, leaf, "display-other") or
-                (block_packages and (std.mem.eql(u8, leaf, source) or std.mem.eql(u8, leaf, "package.json") or
+                (block_packages and (std.mem.eql(u8, leaf, source) or std.mem.eql(u8, leaf, "vendor") or std.mem.eql(u8, leaf, "package.json") or
                     std.mem.eql(u8, leaf, "single-first.md") or std.mem.eql(u8, leaf, "single-second.md")));
             if (reject) denied += 1;
             return reject;
@@ -4955,6 +4955,123 @@ test "bare held package component refuses CWD fallback and preserves exact start
     defer control.deinit();
     try t.expectEqual(@as(usize, 2), control.commands.len);
     try t.expectEqualStrings(recovered, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+
+    // Follow-on: Windows native unmarked nested child is the same exact
+    // settings-base identity, never the earlier CWD compatibility fallback.
+    // Keep the preceding single-component witnesses intact.
+    const windows = @import("builtin").os.tag == .windows;
+    const nested_held_root = "work/.pi/vendor/" ++ source;
+    const nested_cwd_root = "work/vendor/" ++ source;
+    try Fixture.write(tmp.dir, nested_held_root ++ "/package.json", "{\"name\":\"held-single-fixture\",\"pi\":{\"prompts\":[\"" ++ first ++ "\",\"" ++ second ++ "\"]}}");
+    try Fixture.write(tmp.dir, nested_held_root ++ "/" ++ first, "Nested held first.");
+    try Fixture.write(tmp.dir, nested_held_root ++ "/" ++ second, "Nested held second.");
+    try Fixture.write(tmp.dir, nested_cwd_root ++ "/package.json", "Nested CWD fallback must not be probed.");
+    try Fixture.write(tmp.dir, "work/.pi/vendor/unregistered-single/package.json", "Existing nested unknown root must not be probed.");
+    const nested_held_path = try tmp.dir.realPathFileAlloc(plain, nested_held_root, a);
+    const nested_cwd_path = try tmp.dir.realPathFileAlloc(plain, nested_cwd_root, a);
+    const nested_prompt_parent = try tmp.dir.realPathFileAlloc(plain, nested_held_root ++ "/prompts", a);
+    const nested_row: packages.Package = .{ .name = "held-single-fixture", .path = nested_held_path };
+    const nested_cwd_row: packages.Package = .{ .name = "cwd-nested-fixture", .path = nested_cwd_path, .skills_enabled = false, .prompts_enabled = false };
+    const nested_registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{nested_row}, .{ .emit_null_optional_fields = false });
+    const nested_cwd_registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{nested_cwd_row}, .{ .emit_null_optional_fields = false });
+    const nested_both_registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{ nested_row, nested_cwd_row }, .{ .emit_null_optional_fields = false });
+    try Fixture.write(tmp.dir, registry_path, nested_registry);
+    const native = "vendor\\" ++ source;
+    const portable = "vendor/" ++ source;
+    const active = if (windows) native else portable;
+    if (comptime !windows) {
+        Probe.reset(true);
+        _ = try Fixture.policy(a, tmp.dir, &.{try Fixture.typed(a, native, first)});
+        try t.expectError(error.UnsupportedProjectPackageMemberSource, resources.Snapshot.load(gpa, io, cwd, profile, opts));
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+        _ = try Fixture.policy(a, tmp.dir, &.{try Fixture.plainSource(a, native)});
+        try t.expectError(error.UnsupportedProjectPackageMemberSource, resources.Snapshot.load(gpa, io, cwd, profile, opts));
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+    }
+
+    const nested_plain_entry = try Fixture.plainSource(a, active);
+    const nested_typed_entry = try Fixture.typed(a, active, first);
+    Probe.reset(false);
+    {
+        const bytes = try Fixture.policy(a, tmp.dir, &.{nested_plain_entry});
+        var nested_plain = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+        defer nested_plain.deinit();
+        try t.expectEqual(@as(usize, 2), nested_plain.commands.len);
+        for (nested_plain.commands) |command| try t.expectEqualStrings(nested_row.name, command.sourceInfo.source);
+        try t.expectEqualStrings(bytes, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+    }
+    {
+        const bytes = try Fixture.policy(a, tmp.dir, &.{nested_typed_entry});
+        var nested_start = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+        defer nested_start.deinit();
+        try Fixture.check(a, &nested_start, "single-first", "Nested held first.", nested_prompt_parent);
+        try t.expectEqualStrings(bytes, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+    }
+    gpa.free(try applyReload(&live));
+    try Fixture.check(a, &snap, "single-first", "Nested held first.", nested_prompt_parent);
+    _ = try Fixture.policy(a, tmp.dir, &.{nested_plain_entry});
+    gpa.free(try applyReload(&live));
+    try t.expectEqual(@as(usize, 2), snap.commands.len);
+    const nested_selected = try Fixture.policy(a, tmp.dir, &.{try Fixture.typed(a, active, second)});
+    gpa.free(try applyReload(&live));
+    try Fixture.check(a, &snap, "single-second", "Nested held second.", nested_prompt_parent);
+    try t.expectEqualStrings(nested_selected, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+
+    if (comptime windows) {
+        // Both rows are registered, but the CWD row is disabled. The new
+        // native child selects the held row; the invalid CWD manifest is
+        // not made eligible by that setting.
+        try Fixture.write(tmp.dir, registry_path, nested_both_registry);
+        gpa.free(try applyReload(&live));
+        try Fixture.check(a, &snap, "single-second", "Nested held second.", nested_prompt_parent);
+    }
+    const nested_last = .{ .commands = snap.commands.ptr, .system = cfg.system_prompt.ptr, .context = cfg.context_prompt.ptr };
+    Probe.reset(true);
+    try Fixture.write(tmp.dir, registry_path, nested_cwd_registry);
+    _ = try Fixture.policy(a, tmp.dir, &.{try Fixture.typed(a, native, first)});
+    try t.expectError(if (windows) error.UnregisteredProjectPackageMemberSource else error.UnsupportedProjectPackageMemberSource, applyReload(&live));
+    try t.expectEqual(@as(usize, 0), Probe.denied);
+    try t.expect(snap.commands.ptr == nested_last.commands and cfg.system_prompt.ptr == nested_last.system and cfg.context_prompt.ptr == nested_last.context);
+    try Fixture.write(tmp.dir, registry_path, nested_both_registry);
+    for ([_][]const u8{ portable, "./" ++ portable }) |old_spelling| {
+        _ = try Fixture.policy(a, tmp.dir, &.{try Fixture.typed(a, old_spelling, first)});
+        try t.expectError(error.AmbiguousProjectPackageMemberSource, applyReload(&live));
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+        try t.expect(snap.commands.ptr == nested_last.commands and cfg.system_prompt.ptr == nested_last.system and cfg.context_prompt.ptr == nested_last.context);
+    }
+    try Fixture.write(tmp.dir, registry_path, nested_registry);
+    const nested_unknown = if (windows) "vendor\\unregistered-single" else "vendor/unregistered-single";
+    const nested_negatives = [_]struct { entries: []const []const u8, failure: anyerror }{
+        .{ .entries = &.{try Fixture.typed(a, nested_unknown, first)}, .failure = error.UnregisteredProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.plainSource(a, nested_unknown)}, .failure = error.UnregisteredProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.typed(a, "vendor\\single-bundle/other", first)}, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.typed(a, "vendor/single-bundle\\other", first)}, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.typed(a, "vendor\\..\\single-bundle", first)}, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.typed(a, ".\\vendor\\single-bundle", first)}, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .entries = &.{ nested_typed_entry, try Fixture.plainSource(a, nested_held_path) }, .failure = error.DuplicateProjectPackageMemberSource },
+        .{ .entries = &.{ try Fixture.typed(a, native, first), try Fixture.typed(a, portable, first) }, .failure = if (windows) error.DuplicateProjectPackageMemberSource else error.UnsupportedProjectPackageMemberSource },
+    };
+    for (nested_negatives) |negative| {
+        const bytes = try Fixture.policy(a, tmp.dir, negative.entries);
+        try t.expectError(negative.failure, applyReload(&live));
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+        try t.expect(snap.commands.ptr == nested_last.commands and cfg.system_prompt.ptr == nested_last.system and cfg.context_prompt.ptr == nested_last.context);
+        try Fixture.check(a, &snap, "single-second", "Nested held second.", nested_prompt_parent);
+        try t.expectEqualStrings(bytes, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+    }
+    try t.expectEqualStrings(nested_registry, try tmp.dir.readFileAlloc(plain, registry_path, a, .limited(4096)));
+    Probe.reset(false);
+    try Fixture.write(tmp.dir, nested_held_root ++ "/" ++ first, "Recovered nested held first.");
+    const nested_recovered = try Fixture.policy(a, tmp.dir, &.{nested_typed_entry});
+    gpa.free(try applyReload(&live));
+    try Fixture.check(a, &snap, "single-first", "Recovered nested held first.", nested_prompt_parent);
+    try t.expectEqualStrings(nested_recovered, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+    try t.expectEqualStrings(nested_registry, try tmp.dir.readFileAlloc(plain, registry_path, a, .limited(4096)));
+    Probe.reset(true);
+    var nested_untrusted = try resources.Snapshot.load(gpa, io, cwd, profile, untrusted_opts);
+    defer nested_untrusted.deinit();
+    try t.expectEqual(@as(usize, 0), nested_untrusted.commands.len);
+    try t.expectEqual(@as(usize, 0), Probe.denied);
 }
 
 test "native Windows single parent package migration preserves held CWD startup and rollback" {
@@ -5026,8 +5143,9 @@ test "native Windows single parent package migration preserves held CWD startup 
         fn refuses(path: []const u8) bool {
             const leaf = std.fs.path.basename(path);
             const reject = std.mem.eql(u8, leaf, "unknown-local-pkg") or (block_packages and
-                (std.mem.eql(u8, leaf, package) or std.mem.eql(u8, leaf, "package.json") or
-                    std.mem.eql(u8, leaf, "native-parent-first.md") or std.mem.eql(u8, leaf, "native-parent-second.md")));
+                (std.mem.eql(u8, leaf, package) or std.mem.eql(u8, leaf, "vendor") or
+                    std.mem.eql(u8, leaf, "package.json") or std.mem.eql(u8, leaf, "native-parent-first.md") or
+                    std.mem.eql(u8, leaf, "native-parent-second.md")));
             if (reject) denied += 1;
             return reject;
         }
@@ -5156,7 +5274,7 @@ test "native Windows single parent package migration preserves held CWD startup 
         .{ .entries = &.{try Fixture.typed(a, unknown, first)}, .failure = error.UnregisteredProjectPackageMemberSource },
         .{ .entries = &.{try Fixture.plainSource(a, unknown)}, .failure = error.UnregisteredProjectPackageMemberSource },
         .{ .entries = &.{try Fixture.typed(a, "..\\vendor/pkg", first)}, .failure = error.UnsupportedProjectPackageMemberSource },
-        .{ .entries = &.{try Fixture.typed(a, "..\\vendor\\pkg", first)}, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.typed(a, "..\\vendor\\pkg", first)}, .failure = if (windows) error.UnregisteredProjectPackageMemberSource else error.UnsupportedProjectPackageMemberSource },
         .{ .entries = &.{try Fixture.typed(a, "..\\..\\project-local-pkg", first)}, .failure = error.UnsupportedProjectPackageMemberSource },
         .{ .entries = &.{try Fixture.typed(a, "../vendor\\pkg", first)}, .failure = error.UnsupportedProjectPackageMemberSource },
         .{ .entries = &.{ typed_entry, try Fixture.plainSource(a, cwd_path) }, .failure = error.DuplicateProjectPackageMemberSource },
@@ -5184,5 +5302,101 @@ test "native Windows single parent package migration preserves held CWD startup 
     var untrusted = try resources.Snapshot.load(gpa, io, cwd, profile, untrusted_opts);
     defer untrusted.deinit();
     try t.expectEqual(@as(usize, 0), untrusted.commands.len);
+    try t.expectEqual(@as(usize, 0), Probe.denied);
+
+    // The approved follow-on uses the same native parent syntax with a
+    // validated nested tail. Retain all single-component witnesses above.
+    const nested_cwd_root = "work/vendor/" ++ package;
+    const nested_held_root = "work/.pi/vendor/" ++ package;
+    try Fixture.write(tmp.dir, nested_cwd_root ++ "/package.json", "{\"name\":\"native-parent-fixture\",\"pi\":{\"prompts\":[\"" ++ first ++ "\",\"" ++ second ++ "\"]}}");
+    try Fixture.write(tmp.dir, nested_cwd_root ++ "/" ++ first, "Nested native parent first.");
+    try Fixture.write(tmp.dir, nested_cwd_root ++ "/" ++ second, "Nested native parent second.");
+    try Fixture.write(tmp.dir, nested_held_root ++ "/package.json", "Nonmatching nested held root must not be probed.");
+    try Fixture.write(tmp.dir, "work/vendor/unknown-local-pkg/package.json", "Existing nested unregistered root must not be probed.");
+    const nested_path = try tmp.dir.realPathFileAlloc(plain, nested_cwd_root, a);
+    const nested_held_path = try tmp.dir.realPathFileAlloc(plain, nested_held_root, a);
+    const nested_prompt_parent = try tmp.dir.realPathFileAlloc(plain, nested_cwd_root ++ "/prompts", a);
+    const nested_row: packages.Package = .{ .name = "native-parent-fixture", .path = nested_path };
+    const nested_held_row: packages.Package = .{ .name = "wrong-nested-parent-fixture", .path = nested_held_path };
+    const nested_registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{nested_row}, .{ .emit_null_optional_fields = false });
+    const nested_wrong_registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{nested_held_row}, .{ .emit_null_optional_fields = false });
+    try Fixture.write(tmp.dir, registry_path, nested_registry);
+    const nested_native = "..\\vendor\\" ++ package;
+    const nested_portable = "../vendor/" ++ package;
+    const nested_active = if (windows) nested_native else nested_portable;
+    if (comptime !windows) {
+        Probe.reset(true);
+        _ = try Fixture.policy(a, tmp.dir, &.{try Fixture.typed(a, nested_native, first)});
+        try t.expectError(error.UnsupportedProjectPackageMemberSource, resources.Snapshot.load(gpa, io, cwd, profile, opts));
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+        _ = try Fixture.policy(a, tmp.dir, &.{try Fixture.plainSource(a, nested_native)});
+        try t.expectError(error.UnsupportedProjectPackageMemberSource, resources.Snapshot.load(gpa, io, cwd, profile, opts));
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+    }
+    const nested_plain_entry = try Fixture.plainSource(a, nested_active);
+    const nested_typed_entry = try Fixture.typed(a, nested_active, first);
+    Probe.reset(false);
+    {
+        const bytes = try Fixture.policy(a, tmp.dir, &.{nested_plain_entry});
+        var nested_plain_snap = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+        defer nested_plain_snap.deinit();
+        try t.expectEqual(@as(usize, 2), nested_plain_snap.commands.len);
+        for (nested_plain_snap.commands) |command| try t.expectEqualStrings(nested_row.name, command.sourceInfo.source);
+        try t.expectEqualStrings(bytes, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+    }
+    {
+        const bytes = try Fixture.policy(a, tmp.dir, &.{nested_typed_entry});
+        var nested_start = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+        defer nested_start.deinit();
+        try Fixture.check(a, &nested_start, "native-parent-first", "Nested native parent first.", nested_prompt_parent);
+        try t.expectEqualStrings(bytes, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+    }
+    gpa.free(try applyReload(&live));
+    try Fixture.check(a, &snap, "native-parent-first", "Nested native parent first.", nested_prompt_parent);
+    _ = try Fixture.policy(a, tmp.dir, &.{nested_plain_entry});
+    gpa.free(try applyReload(&live));
+    try t.expectEqual(@as(usize, 2), snap.commands.len);
+    const nested_second = try Fixture.policy(a, tmp.dir, &.{try Fixture.typed(a, nested_active, second)});
+    gpa.free(try applyReload(&live));
+    try Fixture.check(a, &snap, "native-parent-second", "Nested native parent second.", nested_prompt_parent);
+    try t.expectEqualStrings(nested_second, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+    const nested_last = .{ .commands = snap.commands.ptr, .system = cfg.system_prompt.ptr, .context = cfg.context_prompt.ptr };
+    Probe.reset(true);
+    try Fixture.write(tmp.dir, registry_path, nested_wrong_registry);
+    try t.expectError(error.UnregisteredProjectPackageMemberSource, applyReload(&live));
+    try t.expectEqual(@as(usize, 0), Probe.denied);
+    try t.expect(snap.commands.ptr == nested_last.commands and cfg.system_prompt.ptr == nested_last.system and cfg.context_prompt.ptr == nested_last.context);
+    try Fixture.write(tmp.dir, registry_path, nested_registry);
+    const nested_unknown = if (windows) "..\\vendor\\unknown-local-pkg" else "../vendor/unknown-local-pkg";
+    const nested_negatives = [_]struct { entries: []const []const u8, failure: anyerror }{
+        .{ .entries = &.{try Fixture.typed(a, nested_unknown, first)}, .failure = error.UnregisteredProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.plainSource(a, nested_unknown)}, .failure = error.UnregisteredProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.typed(a, "..\\vendor/project-local-pkg", first)}, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.typed(a, "../vendor\\project-local-pkg", first)}, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.typed(a, "..\\vendor\\..\\project-local-pkg", first)}, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.typed(a, "..\\vendor\\\\project-local-pkg", first)}, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .entries = &.{ nested_typed_entry, try Fixture.plainSource(a, nested_path) }, .failure = error.DuplicateProjectPackageMemberSource },
+        .{ .entries = &.{ try Fixture.typed(a, nested_native, first), try Fixture.typed(a, nested_portable, first) }, .failure = if (windows) error.DuplicateProjectPackageMemberSource else error.UnsupportedProjectPackageMemberSource },
+    };
+    for (nested_negatives) |negative| {
+        const bytes = try Fixture.policy(a, tmp.dir, negative.entries);
+        try t.expectError(negative.failure, applyReload(&live));
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+        try t.expect(snap.commands.ptr == nested_last.commands and cfg.system_prompt.ptr == nested_last.system and cfg.context_prompt.ptr == nested_last.context);
+        try Fixture.check(a, &snap, "native-parent-second", "Nested native parent second.", nested_prompt_parent);
+        try t.expectEqualStrings(bytes, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+    }
+    try t.expectEqualStrings(nested_registry, try tmp.dir.readFileAlloc(plain, registry_path, a, .limited(4096)));
+    Probe.reset(false);
+    try Fixture.write(tmp.dir, nested_cwd_root ++ "/" ++ first, "Recovered nested parent.");
+    const nested_recovered = try Fixture.policy(a, tmp.dir, &.{nested_typed_entry});
+    gpa.free(try applyReload(&live));
+    try Fixture.check(a, &snap, "native-parent-first", "Recovered nested parent.", nested_prompt_parent);
+    try t.expectEqualStrings(nested_recovered, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+    try t.expectEqualStrings(nested_registry, try tmp.dir.readFileAlloc(plain, registry_path, a, .limited(4096)));
+    Probe.reset(true);
+    var nested_untrusted = try resources.Snapshot.load(gpa, io, cwd, profile, untrusted_opts);
+    defer nested_untrusted.deinit();
+    try t.expectEqual(@as(usize, 0), nested_untrusted.commands.len);
     try t.expectEqual(@as(usize, 0), Probe.denied);
 }

@@ -350,6 +350,7 @@ fn generationRows(a: std.mem.Allocator, sess: *const session.Session, target_id:
 /// invalid result, stale archive, allocation error or save error cannot leave a
 /// new leaf or partial summary in memory. The caller owns the opt-in choice.
 pub fn generateAndSelect(store: *session.Store, io: std.Io, target_id: []const u8, options: GenerationOptions, provider: SummaryProvider) !void {
+    defer provider.finishAttempt();
     const sess = &store.session;
     if (!store.exists or store.path == null or sess.dirty or sess.foreign_source or sess.parent_session != null)
         return error.BranchSummaryRequiresNativeStore;
@@ -380,7 +381,11 @@ pub fn generateAndSelect(store: *session.Store, io: std.Io, target_id: []const u
     try store.ensureCurrent(io);
     const summary = try std.fmt.allocPrint(a, "{s}{s}", .{ prefix_text, generated_text });
     _ = try staged.append(.{ .id = "", .parent_id = target, .role = "user", .kind = .summary, .content = summary });
-    try provider.checkCancelled();
+    const protection = if (provider.attempt != null) io.swapCancelProtection(.blocked) else null;
+    defer if (protection) |previous| {
+        _ = io.swapCancelProtection(previous);
+    };
+    try provider.claimCommit();
     try store.commitProjection(io, staged);
 }
 
