@@ -840,15 +840,17 @@ fn isHeldPersonalDeltaBase(cwd: []const u8, settings_base: ?[]const u8) bool {
 }
 
 // A project delta retains the original path: grammar. Only the exact held
-// project settings base can additionally spell the same retained personal
-// registry key as a bare absolute path; relative aliases remain forbidden.
+// project settings base may also spell a retained personal key as a raw
+// absolute identity or the existing single-parent CWD-relative spelling.
+// All other relative spellings remain forbidden.
 fn isPersonalDeltaSource(cwd: []const u8, settings_base: ?[]const u8, source: []const u8) bool {
     if (std.mem.startsWith(u8, source, "path:")) return true;
-    return isHeldPersonalDeltaBase(cwd, settings_base) and packages.isLiteralLocalRegistryIdentity(source);
+    return isHeldPersonalDeltaBase(cwd, settings_base) and
+        (packages.isLiteralLocalRegistryIdentity(source) or std.mem.startsWith(u8, source, "../") or isWindowsProjectParentSource(source));
 }
 
-// A held settings base contributes only an exact key for rows already in the
-// trusted project registry. It is never another resource root or opening path.
+// A held settings base contributes only a lexical key for exact existing
+// registered identities. It is never another resource root or opening path.
 fn matchProjectMemberSource(
     a: Allocator,
     cwd: []const u8,
