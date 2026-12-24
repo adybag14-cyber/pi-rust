@@ -4305,6 +4305,17 @@ test "repeated exact marked prompt files and directories are admitted once per r
         "./m04-dedup-directory",
         "././m04-dedup-marked.md",
         "./m04-dedup-marked.md",
+        "././m04-dedup-directory",
+    };
+    const reversed = [_][]const u8{
+        "././m04-dedup-marked.md",
+        "././m04-dedup-directory",
+        "./m04-dedup-other.md",
+        "././m04-dedup-marked.md",
+        "././m04-dedup-directory",
+        "./m04-dedup-marked.md",
+        "./m04-dedup-directory",
+        "././m04-dedup-marked.md",
     };
     const opts: Options = .{
         .no_context_files = true,
@@ -4320,52 +4331,81 @@ test "repeated exact marked prompt files and directories are admitted once per r
     const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
     defer Probe.reset(false);
 
-    try Fixture.bodies(tmp.dir, "first marked body", "first directory body");
-    Probe.reset(true);
-    try t.expectError(error.AccessDenied, Snapshot.load(gpa, io, cwd, null, opts));
-    try t.expectEqualSlices(usize, &.{ 1, 0, 0, 0 }, &Probe.opens);
+    for ([_][]const []const u8{ &selectors, &reversed }) |order| {
+        var order_opts = opts;
+        order_opts.template_args = order;
+        try Fixture.bodies(tmp.dir, "first marked body", "first directory body");
+        Probe.reset(true);
+        try t.expectError(error.AccessDenied, Snapshot.load(gpa, io, cwd, null, order_opts));
+        try t.expectEqualSlices(usize, &.{ 1, 0, 0, 0 }, &Probe.opens);
 
-    Probe.reset(false);
-    var current = try Snapshot.load(gpa, io, cwd, null, opts);
-    defer current.deinit();
-    // The two different raw spellings still open separately. Identical
-    // nonadjacent file and directory arguments do not.
-    try t.expectEqualSlices(usize, &.{ 2, 1, 1, 1 }, &Probe.opens);
-    try Fixture.expectBodies(a, &current, "first marked body", "first directory body");
+        Probe.reset(false);
+        var current = try Snapshot.load(gpa, io, cwd, null, order_opts);
+        defer current.deinit();
+        // The approved pair and nonadjacent identical arguments share one
+        // successful open per snapshot, independently of argument order.
+        try t.expectEqualSlices(usize, &.{ 1, 1, 1, 1 }, &Probe.opens);
+        try Fixture.expectBodies(a, &current, "first marked body", "first directory body");
 
-    var owned_system: ?[]u8 = try current.systemPrompt(gpa, null);
-    defer if (owned_system) |bytes| gpa.free(bytes);
-    var owned_context: ?[]u8 = null;
-    defer if (owned_context) |bytes| gpa.free(bytes);
-    var cfg = @import("../agent/loop.zig").AgentConfig{ .system_prompt = owned_system.?, .context_prompt = current.context_prompt };
-    var model: ?[]const u8 = null;
-    var model_owned = false;
-    var live: live_state.LiveState = .{
-        .gpa = gpa,
-        .io = io,
-        .cwd = cwd,
-        .agent_dir = null,
-        .snapshot = &current,
-        .agent_cfg = &cfg,
-        .owned_system = &owned_system,
-        .owned_context = &owned_context,
-        .model_display = &model,
-        .model_display_owned = &model_owned,
+        var owned_system: ?[]u8 = try current.systemPrompt(gpa, null);
+        defer if (owned_system) |bytes| gpa.free(bytes);
+        var owned_context: ?[]u8 = null;
+        defer if (owned_context) |bytes| gpa.free(bytes);
+        var cfg = @import("../agent/loop.zig").AgentConfig{ .system_prompt = owned_system.?, .context_prompt = current.context_prompt };
+        var model: ?[]const u8 = null;
+        var model_owned = false;
+        var live: live_state.LiveState = .{
+            .gpa = gpa,
+            .io = io,
+            .cwd = cwd,
+            .agent_dir = null,
+            .snapshot = &current,
+            .agent_cfg = &cfg,
+            .owned_system = &owned_system,
+            .owned_context = &owned_context,
+            .model_display = &model,
+            .model_display_owned = &model_owned,
+        };
+
+        try Fixture.bodies(tmp.dir, "\xff", "withheld directory body");
+        Probe.reset(false);
+        try t.expectError(error.InvalidMarkdown, live_state.applyReload(&live));
+        try t.expectEqualSlices(usize, &.{ 1, 0, 0, 0 }, &Probe.opens);
+        try Fixture.expectBodies(a, &current, "first marked body", "first directory body");
+
+        try Fixture.bodies(tmp.dir, "fresh marked body", "fresh directory body");
+        Probe.reset(false);
+        const summary = try live_state.applyReload(&live);
+        defer gpa.free(summary);
+        try t.expectEqualStrings("Reloaded: 0 context file(s), 0 skill(s), 3 template(s)", summary);
+        try t.expectEqualSlices(usize, &.{ 1, 1, 1, 1 }, &Probe.opens);
+        try Fixture.expectBodies(a, &current, "fresh marked body", "fresh directory body");
+    }
+
+    // Neither a third dot prefix nor a bare marked FILE spelling belongs to
+    // the new key pair. A genuinely distinct same-name FILE is also read,
+    // and must not replace the first selected template.
+    try tmp.dir.createDirPath(plain, "work/m04-dedup-collision");
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/m04-dedup-collision/m04-dedup-marked.md", .data = "later colliding body" });
+    const distinct = [_][]const u8{
+        "././m04-dedup-marked.md",
+        "./m04-dedup-marked.md",
+        "./././m04-dedup-marked.md",
+        "m04-dedup-marked.md",
+        "./m04-dedup-directory",
+        "././m04-dedup-directory",
+        "./././m04-dedup-directory",
+        "./m04-dedup-other.md",
+        "./m04-dedup-collision/m04-dedup-marked.md",
+        "m04-dedup-marked",
     };
-
-    try Fixture.bodies(tmp.dir, "\xff", "withheld directory body");
+    var distinct_opts = opts;
+    distinct_opts.template_args = &distinct;
     Probe.reset(false);
-    try t.expectError(error.InvalidMarkdown, live_state.applyReload(&live));
-    try t.expectEqualSlices(usize, &.{ 1, 0, 0, 0 }, &Probe.opens);
-    try Fixture.expectBodies(a, &current, "first marked body", "first directory body");
-
-    try Fixture.bodies(tmp.dir, "fresh marked body", "fresh directory body");
-    Probe.reset(false);
-    const summary = try live_state.applyReload(&live);
-    defer gpa.free(summary);
-    try t.expectEqualStrings("Reloaded: 0 context file(s), 0 skill(s), 3 template(s)", summary);
-    try t.expectEqualSlices(usize, &.{ 2, 1, 1, 1 }, &Probe.opens);
-    try Fixture.expectBodies(a, &current, "fresh marked body", "fresh directory body");
+    var separate = try Snapshot.load(gpa, io, cwd, null, distinct_opts);
+    defer separate.deinit();
+    try t.expectEqualSlices(usize, &.{ 4, 2, 1, 2 }, &Probe.opens);
+    try Fixture.expectBodies(a, &separate, "fresh marked body", "fresh directory body");
 }
 
 test "snapshot resolves explicit path while automatic discovery is disabled" {
