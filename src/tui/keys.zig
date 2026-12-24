@@ -1231,6 +1231,12 @@ test "message-copy bindings do not reassign raw cancel, selection or tree action
     try t.expect(map.copiesMessage(.f6));
     try t.expect(map.copiesMessage(.@"ctrl+x"));
     try t.expectEqualStrings("/copy", map.lookup(.f6).?);
+    const disabled = try Bindings.parse(a, "{\"app.message.copy\":[]}");
+    try t.expect(!disabled.copiesMessage(.f6));
+    try t.expect(!disabled.copiesMessage(.@"ctrl+x"));
+    try t.expect(disabled.lookup(.f6) == null);
+    try t.expect(disabled.lookup(.@"ctrl+x") == null);
+    try t.expectEqualDeep(defaults_map, disabled);
     try t.expectError(error.UnknownMessageCopyKey, Bindings.parse(a, "{\"app.message.copy\":\"ctrl+p\"}"));
     try t.expectError(error.ConflictingMessageCopyKey, Bindings.parse(a, "{\"app.message.copy\":\"f8\",\"tui.select.confirm\":\"f8\"}"));
     try t.expectError(error.ConflictingMessageCopyKey, Bindings.parse(a, "{\"app.tree.editLabel\":\"f8\",\"app.message.copy\":\"f8\"}"));
