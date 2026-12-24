@@ -744,6 +744,9 @@ fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
     const label_escape = options.owned_tree_label_escape;
     if (label_escape and (proof != null or !driving.isOwnedTreeLabelEscapeFixture(options)))
         return error.InvalidOwnedTreeEscapeFixture;
+    const summary_keys = options.owned_tree_summary_keys;
+    if (summary_keys and (proof != null or !driving.isOwnedTreeSummaryKeysFixture(options)))
+        return error.InvalidOwnedTreeEscapeFixture;
     const transcript_motion = proof == null and driving.isTranscriptMotionFixture(options);
     if (transcript_motion) try driving.checkTranscriptMotionReadinessControls(ctx.io, options);
     const mapped_thinking_runtime = options.mapped_thinking_fixture == .runtime;
@@ -881,6 +884,7 @@ fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
                     (proc.expired(ctx.io, drive.deadline) or proc.expired(ctx.io, deadline))) return error.PtyStepTimeout;
                 if (mapped_thinking_runtime and drive.index == 10 and
                     (proc.expired(ctx.io, drive.deadline) or proc.expired(ctx.io, deadline))) return error.PtyStepTimeout;
+                const summary_split = if (summary_keys) driving.ownedTreeSummaryKeysSplit(options, drive.index) else null;
                 const count = if (fork_escape and drive.index == 1) split_fork: {
                     if (!std.mem.eql(u8, keys, "\x1b[A") or drive.offset != 0)
                         return error.InvalidWindowsForkEscapeFixture;
@@ -909,9 +913,9 @@ fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
                     if (second != 1) return error.InvalidWindowsForkEscapeFixture;
                     std.debug.print("ConPTY fork split CSI prefix held {d}ms before remainder\n", .{elapsed});
                     break :split_fork first + second;
-                } else if ((tree_escape and drive.index == 1) or (label_escape and drive.index == driving.owned_tree_label_split_stage)) split_tree: {
-                    const expected_keys: []const u8 = if (label_escape) driving.owned_tree_label_split_keys else "\x1b[A";
-                    const forbidden_frame: []const u8 = if (label_escape) driving.owned_tree_label_escape_focus else "[3/4] default Filter:";
+                } else if ((tree_escape and drive.index == 1) or (label_escape and drive.index == driving.owned_tree_label_split_stage) or summary_split != null) split_tree: {
+                    const expected_keys: []const u8 = if (summary_split) |split| split.keys else if (label_escape) driving.owned_tree_label_split_keys else "\x1b[A";
+                    const forbidden_frame: []const u8 = if (summary_split) |split| split.forbidden_frame else if (label_escape) driving.owned_tree_label_escape_focus else "[3/4] default Filter:";
                     if (!std.mem.eql(u8, keys, expected_keys) or drive.offset != 0)
                         return error.InvalidOwnedTreeEscapeFixture;
                     const cursor = capture.items.len;
@@ -924,6 +928,7 @@ fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
                         if (std.mem.indexOf(u8, capture.items[cursor..], "session entries") != null or
                             std.mem.indexOf(u8, capture.items[cursor..], forbidden_frame) != null or
                             (label_escape and std.mem.indexOf(u8, capture.items[cursor..], "Label saved.") != null) or
+                            (summary_split != null and (std.mem.indexOf(u8, capture.items[cursor..], "Select branch tip") != null or std.mem.indexOf(u8, capture.items[cursor..], "Branch summary saved.") != null)) or
                             std.mem.indexOf(u8, capture.items[cursor..], "Branch selected") != null)
                             return error.FixtureIncompleteTreeSequenceChangedView;
                         try Io.sleep(ctx.io, .fromMilliseconds(2), .awake);
@@ -935,7 +940,9 @@ fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
                     if (elapsed < 75) return error.FixtureIncompleteTreeSequenceChangedView;
                     const suffix = try writeComposerKeys(input.write.?, keys[2..]);
                     if (suffix != keys.len - 2) return error.InvalidOwnedTreeEscapeFixture;
-                    if (label_escape) std.debug.print("ConPTY owned tree label split CSI prefix held {d}ms before remainder\n", .{elapsed}) else std.debug.print("ConPTY tree split CSI prefix held {d}ms before remainder\n", .{elapsed});
+                    if (summary_split != null) {
+                        std.debug.print("ConPTY owned tree summary split CSI prefix held {d}ms before remainder\n", .{elapsed});
+                    } else if (label_escape) std.debug.print("ConPTY owned tree label split CSI prefix held {d}ms before remainder\n", .{elapsed}) else std.debug.print("ConPTY tree split CSI prefix held {d}ms before remainder\n", .{elapsed});
                     break :split_tree 2 + suffix;
                 } else if (proof != null and drive.index == 1) split: {
                     // Two real host writes, not a claim about whether the

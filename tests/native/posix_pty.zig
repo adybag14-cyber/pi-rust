@@ -340,6 +340,9 @@ fn runMode(ctx: *Case, options: Options, job: bool, idle: ?*IdleComposer) !Resul
     const label_escape = options.owned_tree_label_escape;
     if (label_escape and (job or idle != null or !driving.isOwnedTreeLabelEscapeFixture(options)))
         return error.InvalidOwnedTreeEscapeFixture;
+    const summary_keys = options.owned_tree_summary_keys;
+    if (summary_keys and (job or idle != null or !driving.isOwnedTreeSummaryKeysFixture(options)))
+        return error.InvalidOwnedTreeEscapeFixture;
     // XNU revokes the controlling tty when our session-leader supervisor
     // exits. The supervisor checks the exact saved settings while the tty is
     // still live, both at the real stop and after reaping Pi. Keep the outer
@@ -449,9 +452,10 @@ fn runMode(ctx: *Case, options: Options, job: bool, idle: ?*IdleComposer) !Resul
                 const dimensions: std.posix.winsize = .{ .row = next.rows, .col = next.columns, .xpixel = 0, .ypixel = 0 };
                 if (ioctl(pty.slave.handle, set_winsize, &dimensions) != 0) return error.PtyResizeFailed;
             }
-            if ((tree_escape and drive.index == 1) or (label_escape and drive.index == driving.owned_tree_label_split_stage)) {
-                const expected_keys: []const u8 = if (label_escape) driving.owned_tree_label_split_keys else "\x1b[A";
-                const forbidden_frame: []const u8 = if (label_escape) driving.owned_tree_label_escape_focus else "[3/4] default Filter:";
+            const summary_split = if (summary_keys) driving.ownedTreeSummaryKeysSplit(options, drive.index) else null;
+            if ((tree_escape and drive.index == 1) or (label_escape and drive.index == driving.owned_tree_label_split_stage) or summary_split != null) {
+                const expected_keys: []const u8 = if (summary_split) |split| split.keys else if (label_escape) driving.owned_tree_label_split_keys else "\x1b[A";
+                const forbidden_frame: []const u8 = if (summary_split) |split| split.forbidden_frame else if (label_escape) driving.owned_tree_label_escape_focus else "[3/4] default Filter:";
                 if (!std.mem.eql(u8, keys, expected_keys) or drive.offset != 0 or !raw)
                     return error.InvalidOwnedTreeEscapeFixture;
                 const cursor = output.items.len;
@@ -468,6 +472,7 @@ fn runMode(ctx: *Case, options: Options, job: bool, idle: ?*IdleComposer) !Resul
                         std.mem.indexOf(u8, output.items[cursor..], "session entries") != null or
                         std.mem.indexOf(u8, output.items[cursor..], forbidden_frame) != null or
                         (label_escape and std.mem.indexOf(u8, output.items[cursor..], "Label saved.") != null) or
+                        (summary_split != null and (std.mem.indexOf(u8, output.items[cursor..], "Select branch tip") != null or std.mem.indexOf(u8, output.items[cursor..], "Branch summary saved.") != null)) or
                         std.mem.indexOf(u8, output.items[cursor..], "Branch selected") != null)
                         return error.FixtureIncompleteTreeSequenceChangedView;
                     try Io.sleep(ctx.io, .fromMilliseconds(2), .awake);
@@ -477,7 +482,9 @@ fn runMode(ctx: *Case, options: Options, job: bool, idle: ?*IdleComposer) !Resul
                 const suffix_len = keys.len - 2;
                 if (elapsed < 75 or write(pty.master.handle, keys[2..].ptr, suffix_len) != @as(isize, @intCast(suffix_len)))
                     return error.InvalidOwnedTreeEscapeFixture;
-                if (label_escape) std.debug.print("PTY owned tree label split CSI prefix held {d}ms before remainder\n", .{elapsed}) else std.debug.print("PTY tree split CSI prefix held {d}ms before remainder\n", .{elapsed});
+                if (summary_split != null) {
+                    std.debug.print("PTY owned tree summary split CSI prefix held {d}ms before remainder\n", .{elapsed});
+                } else if (label_escape) std.debug.print("PTY owned tree label split CSI prefix held {d}ms before remainder\n", .{elapsed}) else std.debug.print("PTY tree split CSI prefix held {d}ms before remainder\n", .{elapsed});
                 try drive.written(ctx.io, keys.len, output.items.len);
                 continue;
             }

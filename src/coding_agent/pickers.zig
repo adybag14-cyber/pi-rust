@@ -1024,6 +1024,47 @@ test "tree custom summary field remains literal bounded and preserves the next i
     try t.expect((try readBranchSummaryInstructions(a, &eof, null, 80)) == .closed);
 }
 
+test "owned tree summary instruction aliases preserve literal refusal and next input" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const mapped = try keymap.Bindings.parse(arena.allocator(), "{\"tui.select.confirm\":\"f6\",\"tui.select.cancel\":\"f7\"}");
+    const disabled = try keymap.Bindings.parse(arena.allocator(), "{\"tui.select.confirm\":[],\"tui.select.cancel\":[]}");
+    const f6 = "\x1b[17~";
+    const f7 = "\x1b[18~";
+    for ([_]?u16{ null, 10, 35 }) |timeout| {
+        var accepted = Io.Reader.fixed("/quit literal focus" ++ f6 ++ "Z");
+        const value = try readOwnedBranchSummaryInstructions(t.allocator, &accepted, null, 80, &mapped.picker_moves, timeout);
+        try t.expect(value == .value);
+        defer t.allocator.free(value.value);
+        try t.expectEqualStrings("/quit literal focus", value.value);
+        try t.expectEqualStrings("Z", accepted.buffered());
+        for ([_][]const u8{
+            "discarded" ++ f7 ++ "Z",
+            "\x1b[200~/quit\r\x1b" ++ f6 ++ f7 ++ "\x03\x1b[201~" ++ f6 ++ "Z",
+            "x" ** 257 ++ f6 ++ "Z",
+            "/login fictional" ++ f6 ++ "Z",
+            f6 ++ "Z",
+        }) |bytes| {
+            var rejected = Io.Reader.fixed(bytes);
+            try t.expect((try readOwnedBranchSummaryInstructions(t.allocator, &rejected, null, 80, &mapped.picker_moves, timeout)) == .retry);
+            try t.expectEqualStrings("Z", rejected.buffered());
+        }
+        var raw = Io.Reader.fixed("literal raw" ++ f6 ++ f7 ++ "\rZ");
+        const raw_answer = try readOwnedBranchSummaryInstructions(t.allocator, &raw, null, 80, &disabled.picker_moves, timeout);
+        try t.expect(raw_answer == .value);
+        defer t.allocator.free(raw_answer.value);
+        try t.expectEqualStrings("literal raw", raw_answer.value);
+        try t.expectEqualStrings("Z", raw.buffered());
+        var raw_cancel = Io.Reader.fixed("discard\x03Z");
+        try t.expect((try readOwnedBranchSummaryInstructions(t.allocator, &raw_cancel, null, 80, &disabled.picker_moves, timeout)) == .retry);
+        try t.expectEqualStrings("Z", raw_cancel.buffered());
+        var incomplete = Io.Reader.fixed("\x1b");
+        // No real terminal/readiness witness: preserve decoder EOF.
+        try t.expect((try readOwnedBranchSummaryInstructions(t.allocator, &incomplete, null, 80, &mapped.picker_moves, timeout)) == .closed);
+    }
+}
+
 test "tree custom summary terminal restoration is attempted once and fatal takes precedence" {
     const t = std.testing;
     const Mode = enum { value, cancelled, rejected, closed, title_failed, field_paint_failed, read_failed };
