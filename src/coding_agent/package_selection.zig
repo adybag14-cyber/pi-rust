@@ -3875,7 +3875,7 @@ test "held personal parent delta selects only retained CWD identity in both proj
     try Fixture.refuse(a, wrong_mode, cwd, base, plan, error.UnsupportedProjectPackageAutoload);
 }
 
-test "held owner typed sibling identity requires all explicit categories and exact registered row" {
+test "held owner typed sibling identity requires explicit Markdown categories and exact registered row" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -3945,6 +3945,37 @@ test "held owner typed sibling identity requires all explicit categories and exa
             try Fixture.selected(a, policy, &rows, target.path);
             // The unheld pure parser never receives this new spelling.
             try t.expectError(error.UnsupportedPackageSelectionSource, parse(a, raw, fixture_base));
+
+            // Omitted themes are not a new explicit allowlist. Both
+            // Markdown categories remain typed and suppress conventional
+            // palette fallback even if both lists are explicitly empty.
+            for ([_]bool{ false, true }) |empty_markdown| {
+                const skill_list: []const []const u8 = if (empty_markdown) &.{} else &.{"skills/keep.md"};
+                const prompt_list: []const []const u8 = if (empty_markdown) &.{} else &.{"prompts/keep.md"};
+                const omitted_raw = try Fixture.raw(a, &.{.{ .source = identity, .skills = skill_list, .prompts = prompt_list, .themes = null }});
+                const omitted = try Fixture.held(a, omitted_raw, held, markdown);
+                defer omitted.deinit(a);
+                try t.expect(omitted == .only_with_members);
+                try t.expectEqual(@as(usize, 1), omitted.only_with_members.len);
+                try t.expect(omitted.only_with_members[0].exact_registry_path);
+                const plan = try selectRegistered(a, &.{}, &rows, omitted);
+                try t.expectEqual(@as(usize, 1), plan.user.len);
+                try t.expectEqualStrings(target.path, plan.user[0].path);
+                try t.expectEqual(skill_list.len, plan.personalSkillMembers(target.path).?.len);
+                try t.expectEqual(prompt_list.len, plan.personalPromptMembers(target.path).?.len);
+                try t.expect(plan.personalHasTypedMembers(target.path));
+                try t.expect(plan.personalPaletteMembers(target.path) == null);
+                try t.expectError(error.UnsupportedPackageSelectionSource, parse(a, omitted_raw, fixture_base));
+
+                // A project palette delta cannot treat the manifest-default
+                // category as an explicit inherited palette selection.
+                const work = fixture_base ++ sep ++ "work";
+                const scope = work ++ sep ++ ".pi";
+                const delta_json = try std.json.Stringify.valueAlloc(a, .{ .packages = .{.{ .source = target_prefixed, .autoload = false, .themes = [_][]const u8{"-themes/keep.json"} }} }, .{});
+                const delta = try std.json.parseFromSliceLeaky(std.json.Value, a, delta_json, .{});
+                try t.expectError(error.ProjectPackageDeltaRequiresTypedMembers, compileProjectPackagePolicyWithPlan(a, delta, work, plan.project, plan.user, true, scope, plan));
+                try t.expectError(error.ProjectPackageDeltaRequiresTypedMembers, projectPaletteFilterProjection(a, delta, work, scope, plan.project, plan));
+            }
         }
         const one = try Fixture.raw(a, &.{.{ .source = "../single" }});
         const one_policy = try Fixture.held(a, one, held, markdown);
@@ -3978,6 +4009,17 @@ test "held owner typed sibling identity requires all explicit categories and exa
         const absent = try selectRegistered(a, &.{}, &rows, unknown);
         try t.expectEqual(@as(usize, 0), absent.user.len);
     }
+    // Omitted-theme policy remains an exact registered intersection.
+    const omitted_raw = try Fixture.raw(a, &.{.{ .source = portable, .themes = null }});
+    const omitted = try Fixture.held(a, omitted_raw, held, false);
+    defer omitted.deinit(a);
+    const omitted_unknown = try selectRegistered(a, &.{}, &.{ withheld, inside }, omitted);
+    try t.expectEqual(@as(usize, 0), omitted_unknown.user.len);
+    const omitted_duplicate = try Fixture.raw(a, &.{ .{ .source = portable, .themes = null }, .{ .source = target_prefixed } });
+    try t.expectError(error.DuplicateFilteredPackageSelection, Fixture.held(a, omitted_duplicate, held, true));
+    const omitted_reverse = try Fixture.raw(a, &.{ .{ .source = target_prefixed }, .{ .source = portable, .themes = null } });
+    try t.expectError(error.DuplicateFilteredPackageSelection, Fixture.held(a, omitted_reverse, held, true));
+
     // An exact disabled project row still shadows the whole personal row.
     var disabled = target;
     disabled.skills_enabled = false;
@@ -3988,6 +4030,9 @@ test "held owner typed sibling identity requires all explicit categories and exa
     const shadowed = try selectRegistered(a, &.{disabled}, &rows, normal);
     try t.expectEqual(@as(usize, 1), shadowed.project.len);
     try t.expectEqual(@as(usize, 0), shadowed.user.len);
+    const omitted_shadow = try selectRegistered(a, &.{disabled}, &rows, omitted);
+    try t.expectEqual(@as(usize, 1), omitted_shadow.project.len);
+    try t.expectEqual(@as(usize, 0), omitted_shadow.user.len);
     const unregistered = try selectRegistered(a, &.{}, &.{ withheld, inside }, normal);
     try t.expectEqual(@as(usize, 0), unregistered.user.len);
     if (builtin.os.tag == .windows) {
@@ -4025,7 +4070,8 @@ test "held owner typed sibling identity requires all explicit categories and exa
     for ([_]Fixture.Entry{
         .{ .source = portable, .skills = null },
         .{ .source = portable, .prompts = null },
-        .{ .source = portable, .themes = null },
+        .{ .source = portable, .skills = null, .themes = null },
+        .{ .source = portable, .prompts = null, .themes = null },
         .{ .source = portable, .skills = null, .prompts = null, .themes = null },
     }) |incomplete| {
         try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, try Fixture.raw(a, &.{incomplete}), held, true));
