@@ -56,6 +56,7 @@ pub const cases = .{
     .{ "test_fullscreen_saved_resume_named_and_path_aliases_preserve_exact_selection", resumeNamedPathAliases },
     .{ "test_posix_explicit_wrapped_transcript_resize_keeps_current_original_and_anchor", wrappedTranscriptLeaseResize },
     .{ "test_posix_wrapped_transcript_reflows_while_idle_and_keeps_its_original_anchor", idleWrappedTranscript },
+    .{ "test_fullscreen_bare_tree_summary_is_structural_read_only_and_restores_choice", bareLocalBranchSummaryChoice },
     .{ "test_branch_summary_requires_local_fullscreen_and_affirmative_choice", localBranchSummaryChoice },
     .{ "test_stable_keymap_reassigns_native_editor_chords_with_exact_submitted_bytes", stableEditorRebind },
     .{ "test_fullscreen_search_shortcut_opens_only_active_transcript_excerpts", transcriptSearchEntry },
@@ -4817,6 +4818,115 @@ fn terminalUsageNotices(ctx: *Case) !void {
     try Case.contains(plain.stdout, "cache same witness");
     try Case.absent(plain.stdout, "Cache usage:");
     try Case.absent(plain.stdout, compacted);
+}
+
+fn bareLocalBranchSummaryChoice(ctx: *Case) !void {
+    const t = std.testing;
+    const Stage = @import("terminal_drive.zig").Stage;
+    const archive = "bare-local-tree-review.jsonl";
+    const title = "Select branch for local review";
+    const outgoing = "OUTGOING-LOCAL-TEXT-7A1B";
+    const excerpt = "Local outgoing excerpt: " ++ outgoing;
+    const source =
+        \\{ "type": "header", "id": "bare-local-review-owner", "cwd": ".", "tipId": "current-active", "next_seq": 5 }
+        \\{ "type": "message", "id": "root", "parentId": null, "role": "user", "content": "ROOT-PRIVATE-5B2C" }
+        \\{ "type": "message", "id": "target-other", "parentId": "root", "role": "assistant", "content": "INACTIVE-PRIVATE-5B2C", "label": "LABEL-PRIVATE-5B2C" }
+        \\{ "type": "message", "id": "current-active", "parentId": "root", "role": "assistant", "content": "OUTGOING-LOCAL-TEXT-7A1B" }
+        \\{ "type": "message", "id": "hidden-custom", "parentId": "target-other", "role": "custom", "content": "HIDDEN-PRIVATE-5B2C" }
+        \\
+    ;
+    const normal = "{\"compaction\":{\"contextWindow\":32768},\"branchSummary\":{\"reserveTokens\":16384,\"skipPrompt\":false}}";
+    const skipped = "{\"compaction\":{\"contextWindow\":32768},\"branchSummary\":{\"reserveTokens\":16384,\"skipPrompt\":true}}";
+    const no_budget = "{\"compaction\":{\"contextWindow\":32768},\"branchSummary\":{\"reserveTokens\":32768,\"skipPrompt\":false}}";
+    try ctx.write(archive, source);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+    var network: Endpoint = undefined;
+    const address = try network.create(ctx, &.{});
+    defer network.destroy();
+
+    const Arm = enum { decline, retry, cancel, skipped, no_budget, remote };
+    for (std.meta.tags(Arm)) |arm| {
+        const profile = switch (arm) {
+            .skipped => skipped,
+            .no_budget => no_budget,
+            else => normal,
+        };
+        try ctx.write("agent/settings.json", profile);
+        if (arm == .remote) try ctx.env.put("SSH_CONNECTION", "inert-bare-summary-remote");
+        defer if (arm == .remote) {
+            _ = ctx.env.swapRemove("SSH_CONNECTION");
+        };
+        var stages: std.ArrayList(Stage) = .empty;
+        defer stages.deinit(ctx.a);
+        try stages.append(ctx.a, .{ .keys = "/tree-summary\r" });
+        if (arm == .cancel) {
+            try stages.append(ctx.a, .{ .wait_for = .{ .saw = title }, .keys = "\x03" });
+        } else if (arm != .remote) {
+            try stages.appendSlice(ctx.a, &.{
+                .{ .wait_for = .{ .saw = title }, .keys = "target-other" },
+                .{ .wait_for = .{ .saw = "[1/1] all Filter: target-other" }, .keys = "\r" },
+            });
+            switch (arm) {
+                .decline => try stages.append(ctx.a, .{ .wait_for = .{ .saw = "Show one local excerpt?" }, .keys = "\r" }),
+                .retry => try stages.appendSlice(ctx.a, &.{
+                    .{ .wait_for = .{ .saw = "Show one local excerpt?" }, .keys = "\x03" },
+                    // The full unfiltered tree has root, active, target,
+                    // hidden. The selected target must be the third row;
+                    // do not search again before accepting that exact row.
+                    .{ .wait_for = .{ .saw = "[3/4] all Filter:" }, .keys = "\r" },
+                    .{ .wait_for = .{ .saw = "Show one local excerpt?" }, .keys = "\x1b[B\r" },
+                }),
+                else => {},
+            }
+        }
+        // After the read-only route, the ordinary composer must return
+        // without any prefill. A new draft can still be typed and discarded.
+        try stages.appendSlice(ctx.a, &.{
+            .{ .wait_for = .prompt, .keys = "\x1b[200~/tree-summary literal review draft 6D2A\x1b[201~" },
+            .{ .wait_for = .{ .saw = "literal review draft 6D2A" }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = "/session\r" },
+            .{ .wait_for = .{ .saw = "session id=bare-local-review-owner " }, .keys = "/quit\r" },
+        });
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .fixture_url = address,
+            .flags = &.{"--no-tools"},
+            .timeout_ms = 16000,
+            .report_timeout_state = true,
+            .stages = stages.items,
+        }));
+        switch (arm) {
+            .decline => try Case.contains(output, "No branch excerpt shown."),
+            .retry => {
+                const at = std.mem.indexOf(u8, output, excerpt) orelse return error.MissingLocalExcerpt;
+                try Case.absent(output[0..at], outgoing);
+                try t.expect(std.mem.indexOf(u8, output[0..at], "[3/4] all Filter:") != null);
+            },
+            .skipped => try Case.contains(output, "Branch summary skipped by settings."),
+            .no_budget => try Case.contains(output, "No eligible local excerpt is available."),
+            .cancel => try Case.absent(output, "Outgoing branch:"),
+            .remote => {
+                try Case.contains(output, "Branch summaries are available only in a local fullscreen terminal.");
+                try Case.absent(output, title);
+            },
+        }
+        if (arm != .retry) {
+            try Case.absent(output, "Local outgoing excerpt:");
+            try Case.absent(output, outgoing);
+        }
+        if (arm == .skipped or arm == .no_budget or arm == .cancel or arm == .remote)
+            try Case.absent(output, "Show one local excerpt?");
+        for ([_][]const u8{ "ROOT-PRIVATE-5B2C", "INACTIVE-PRIVATE-5B2C", "HIDDEN-PRIVATE-5B2C", "LABEL-PRIVATE-5B2C", "Edit the literal draft;" }) |private|
+            try Case.absent(output, private);
+        try Case.contains(output, "/tree-summary literal review draft 6D2A");
+        try Case.contains(output, "tip=current-active");
+        try t.expectEqualStrings(source, try ctx.read(archive));
+        try t.expectEqualStrings(profile, try ctx.read("agent/settings.json"));
+    }
+    try t.expectEqual(@as(usize, 0), (try network.finish()).len);
+    try t.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn localBranchSummaryChoice(ctx: *Case) !void {

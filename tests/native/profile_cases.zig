@@ -22,6 +22,7 @@ pub const cases = .{
     .{ "test_auth_commands_never_become_prompts_or_emit_secrets", authBoundary },
     .{ "test_local_auth_login_logout_change_only_the_explicit_profile_and_provider", authProfileMutations },
     .{ "test_agent_dir_subcommands_sessions_and_literal_double_dash", profileStorage },
+    .{ "test_package_project_local_remove_and_uninstall_preserve_registered_identity_and_rollback", projectLocalUnregisterIdentity },
     .{ "test_package_uninstall_unregisters_only_the_selected_local_source", uninstallLocalSource },
     .{ "test_max_thinking_guidance_is_available_and_cycles_back_to_off", thinking },
     .{ "test_settings_layers_and_tool_modifiers", settings },
@@ -1445,6 +1446,112 @@ fn packageIdentity(ctx: *Case) !void {
     try eql("project-twin", try text(final[0], "name"));
     try eql(personally, try ctx.read(personal_registry));
     try eql(disabled, try ctx.read(local_registry));
+}
+
+fn projectLocalUnregisterIdentity(ctx: *Case) !void {
+    const local_registry = ".pi/packages.json";
+    const personal_registry = "agent/packages.json";
+    const custom_registry = "custom-profile/packages.json";
+    const PackageRow = struct { name: []const u8, path: []const u8 };
+    const Fixture = struct {
+        fn refuse(case_ctx: *Case, argv: []const []const u8, diagnostic: []const u8) !void {
+            const result = try case_ctx.pi(argv, .{ .mock = false, .success = false });
+            try expect(result.term == .exited and result.term.exited == 1);
+            try eql("", result.stdout);
+            try eql(diagnostic, std.mem.trimEnd(u8, result.stderr, "\r\n"));
+        }
+        fn removed(case_ctx: *Case, argv: []const []const u8) !void {
+            const result = try case_ctx.pi(argv, .{ .mock = false });
+            try eql("Removed.\n", result.stdout);
+            try eql("", result.stderr);
+        }
+    };
+    const fixture_files = [_]struct { path: []const u8, data: []const u8 }{
+        .{ .path = "owned-project/package.json", .data = "Fictional non-manifest project bytes." },
+        .{ .path = "owned-project/keep.txt", .data = "Project package file stays." },
+        .{ .path = "owned-neighbor/package.json", .data = "Fictional non-manifest neighbor bytes." },
+        .{ .path = "owned-personal/package.json", .data = "Fictional non-manifest personal bytes." },
+    };
+    try ctx.env.put("PI_OFFLINE", "1");
+    for (fixture_files) |file| try ctx.write(file.path, file.data);
+    const primary: PackageRow = .{ .name = "@local/owned", .path = try ctx.path("owned-project") };
+    const personal: PackageRow = .{ .name = primary.name, .path = try ctx.path("owned-personal") };
+    const neighbor: PackageRow = .{ .name = "@local/neighbor", .path = try ctx.path("owned-neighbor") };
+    const personal_before = try std.json.Stringify.valueAlloc(ctx.a, [_]PackageRow{personal}, .{});
+    const local_before = try std.json.Stringify.valueAlloc(ctx.a, [_]PackageRow{ primary, neighbor }, .{});
+    const custom_before = try std.json.Stringify.valueAlloc(ctx.a, [_]PackageRow{primary}, .{});
+    try ctx.write(personal_registry, personal_before);
+    try ctx.write(custom_registry, custom_before);
+    for ([_][]const u8{ "remove", "uninstall" }) |command| {
+        try ctx.write(local_registry, local_before);
+        try Fixture.removed(ctx, &.{ command, "--local", "./owned-project" });
+        try ctx.expectJson(try std.json.Stringify.valueAlloc(ctx.a, [_]PackageRow{neighbor}, .{}), try ctx.parse(try ctx.read(local_registry)));
+        try eql(personal_before, try ctx.read(personal_registry));
+    }
+
+    // A literal registered name still wins before the portable relative fallback.
+    const exact_name: PackageRow = .{ .name = "./owned-project", .path = neighbor.path };
+    const priority_before = try std.json.Stringify.valueAlloc(ctx.a, [_]PackageRow{ primary, exact_name }, .{});
+    try ctx.write(local_registry, priority_before);
+    try Fixture.removed(ctx, &.{ "remove", "./owned-project", "-l" });
+    try ctx.expectJson(try std.json.Stringify.valueAlloc(ctx.a, [_]PackageRow{primary}, .{}), try ctx.parse(try ctx.read(local_registry)));
+    try Fixture.removed(ctx, &.{ "uninstall", "-l", "./owned-project" });
+    try ctx.expectJson("[]", try ctx.parse(try ctx.read(local_registry)));
+
+    const ambiguous = try std.json.Stringify.valueAlloc(ctx.a, [_]PackageRow{
+        primary,
+        .{ .name = primary.path, .path = neighbor.path },
+    }, .{});
+    try ctx.write(local_registry, ambiguous);
+    for ([_][]const u8{ "remove", "uninstall" }) |command| {
+        try Fixture.refuse(ctx, &.{ command, "-l", "./owned-project" }, "pi: AmbiguousPackageSelector");
+        try Fixture.refuse(ctx, &.{ command, "--local", primary.path }, "pi: AmbiguousPackageSelector");
+        try eql(ambiguous, try ctx.read(local_registry));
+    }
+
+    try ctx.write(local_registry, local_before);
+    for ([_][]const u8{ "./", "././owned-project", "./../owned-project", ".\\owned-project", "path:./owned-project", "./owned-project/", "./unregistered" }) |selector| {
+        try Fixture.refuse(ctx, &.{ "remove", "--local", selector }, "pi: PackageNotFound");
+        try eql(local_before, try ctx.read(local_registry));
+    }
+    const custom = try ctx.path("custom-profile");
+    for ([_][]const u8{ "remove", "uninstall" }) |command| {
+        try Fixture.refuse(ctx, &.{ command, "./owned-personal" }, "pi: PackageNotFound");
+        try Fixture.refuse(ctx, &.{ "--agent-dir", custom, command, "--local", "./owned-project" }, "pi: PackageNotFound");
+        try eql(local_before, try ctx.read(local_registry));
+        try eql(personal_before, try ctx.read(personal_registry));
+        try eql(custom_before, try ctx.read(custom_registry));
+    }
+
+    // A valid compact registry can fit the input limit while its rewritten
+    // remaining rows exceed the old pretty serializer limit. This forces the
+    // existing save refusal after successful selection, without a race or ACL.
+    const cap = 1024 * 1024;
+    var rows: [65]PackageRow = undefined;
+    rows[0] = primary;
+    for (rows[1..], 1..) |*row, i| {
+        row.* = .{
+            .name = try std.fmt.allocPrint(ctx.a, "rollback-neighbor-{d}", .{i}),
+            .path = try ctx.path(try std.fmt.allocPrint(ctx.a, "rollback-owned-{d}", .{i})),
+        };
+    }
+    const initial = try std.json.Stringify.valueAlloc(ctx.a, &rows, .{});
+    try expect(initial.len < cap - 1);
+    const padding = try ctx.a.alloc(u8, cap - 1 - initial.len + rows[1].name.len);
+    @memset(padding, 'z');
+    rows[1].name = padding;
+    const near_cap = try std.json.Stringify.valueAlloc(ctx.a, &rows, .{});
+    try expect(near_cap.len == cap - 1);
+    const rewritten = try std.json.Stringify.valueAlloc(ctx.a, rows[1..], .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
+    try expect(rewritten.len >= cap);
+    try ctx.write(local_registry, near_cap);
+    for ([_][]const u8{ "remove", "uninstall" }) |command| {
+        try Fixture.refuse(ctx, &.{ command, "--local", "./owned-project" }, "pi: TooManyPackages");
+        try eql(near_cap, try ctx.read(local_registry));
+    }
+    try eql(personal_before, try ctx.read(personal_registry));
+    try eql(custom_before, try ctx.read(custom_registry));
+    for (fixture_files) |file| try eql(file.data, try ctx.read(file.path));
 }
 
 fn uninstallLocalSource(ctx: *Case) !void {

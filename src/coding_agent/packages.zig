@@ -1696,11 +1696,23 @@ fn uniqueRegistrySelector(rows: []const Package, selector: []const u8) !?usize {
 }
 
 pub fn remove(gpa: Allocator, io: Io, agent_dir: []const u8, name: []const u8) !bool {
+    return removeRegistered(gpa, io, agent_dir, name, null);
+}
+
+pub fn removeFromCwd(gpa: Allocator, io: Io, agent_dir: []const u8, cwd: []const u8, selector: []const u8) !bool {
+    return removeRegistered(gpa, io, agent_dir, selector, cwd);
+}
+
+fn removeRegistered(gpa: Allocator, io: Io, agent_dir: []const u8, name: []const u8, cwd: ?[]const u8) !bool {
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
     var registry = try Registry.load(a, io, agent_dir);
-    const index = (try uniqueRegistrySelector(registry.items.items, name)) orelse return false;
+    const rows = registry.items.items;
+    const index = if (try uniqueRegistrySelector(rows, name)) |exact_index|
+        exact_index
+    else
+        (try directRegistrySelector(rows, cwd, name)) orelse return false;
     _ = registry.items.orderedRemove(index);
     try registry.save(a, io);
     return true;
