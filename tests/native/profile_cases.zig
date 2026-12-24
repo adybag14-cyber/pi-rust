@@ -24,6 +24,7 @@ pub const cases = .{
     .{ "test_agent_dir_subcommands_sessions_and_literal_double_dash", profileStorage },
     .{ "test_package_project_local_remove_and_uninstall_preserve_registered_identity_and_rollback", projectLocalUnregisterIdentity },
     .{ "test_package_remove_and_uninstall_match_only_portable_nested_registered_paths", nestedUnregisterIdentity },
+    .{ "test_package_remove_and_uninstall_accept_bare_portable_nested_registered_paths", bareNestedUnregisterIdentity },
     .{ "test_package_uninstall_unregisters_only_the_selected_local_source", uninstallLocalSource },
     .{ "test_max_thinking_guidance_is_available_and_cycles_back_to_off", thinking },
     .{ "test_settings_layers_and_tool_modifiers", settings },
@@ -1795,6 +1796,146 @@ fn nestedUnregisterIdentity(ctx: *Case) !void {
     try eql(project_before, try ctx.read(local_registry));
     try eql(personal_before, try ctx.read(personal_registry));
     try eql(custom_before, try ctx.read(custom_registry));
+    for (fixture_files) |file| try eql(file.bytes, try ctx.read(file.path));
+}
+
+fn bareNestedUnregisterIdentity(ctx: *Case) !void {
+    const project_registry = ".pi/packages.json";
+    const personal_registry = "agent/packages.json";
+    const explicit_registry = "bare-custom/packages.json";
+    const RegistryRow = struct { name: []const u8, path: []const u8 };
+    const Fixture = struct {
+        fn invoke(case_ctx: *Case, argv: []const []const u8, diagnostic: ?[]const u8) !void {
+            const outcome = try case_ctx.pi(argv, .{ .mock = false, .success = diagnostic == null });
+            if (diagnostic) |failure| {
+                try expect(outcome.term == .exited and outcome.term.exited == 1);
+                try eql("", outcome.stdout);
+                try eql(failure, std.mem.trimEnd(u8, outcome.stderr, "\r\n"));
+            } else {
+                try eql("Removed.\n", outcome.stdout);
+                try eql("", outcome.stderr);
+            }
+        }
+        fn selected(case_ctx: *Case, local: bool, command: []const u8, operand: []const u8, diagnostic: ?[]const u8) !void {
+            const argv: []const []const u8 = if (local) &.{ command, "--local", operand } else &.{ command, operand };
+            try invoke(case_ctx, argv, diagnostic);
+        }
+        fn nearCap(case_ctx: *Case, primary: RegistryRow) ![]const u8 {
+            const cap = 1024 * 1024;
+            var rows: [65]RegistryRow = undefined;
+            rows[0] = primary;
+            for (rows[1..], 1..) |*row, index| {
+                row.* = .{
+                    .name = try std.fmt.allocPrint(case_ctx.a, "bare-rollback-{d}", .{index}),
+                    .path = try case_ctx.path(try std.fmt.allocPrint(case_ctx.a, "bare-inert-{d}", .{index})),
+                };
+            }
+            const initial = try std.json.Stringify.valueAlloc(case_ctx.a, &rows, .{});
+            try expect(initial.len < cap - 1);
+            const padding = try case_ctx.a.alloc(u8, cap - 1 - initial.len + rows[1].name.len);
+            @memset(padding, 'z');
+            rows[1].name = padding;
+            const near_cap = try std.json.Stringify.valueAlloc(case_ctx.a, &rows, .{});
+            try expect(near_cap.len == cap - 1);
+            const rewritten = try std.json.Stringify.valueAlloc(case_ctx.a, rows[1..], .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
+            try expect(rewritten.len >= cap);
+            return near_cap;
+        }
+    };
+    const project_operand = "bare-folder/project-pkg";
+    const personal_operand = "bare-folder/personal-pkg";
+    const fixture_files = [_]struct { path: []const u8, bytes: []const u8 }{
+        .{ .path = project_operand ++ "/package.json", .bytes = "Fictional non-manifest project bytes." },
+        .{ .path = project_operand ++ "/keep.txt", .bytes = "Owned project file stays." },
+        .{ .path = personal_operand ++ "/package.json", .bytes = "Fictional non-manifest personal bytes." },
+        .{ .path = personal_operand ++ "/keep.txt", .bytes = "Owned personal file stays." },
+        .{ .path = "bare-leaf/package.json", .bytes = "Owned single-component package stays." },
+    };
+    try ctx.env.put("PI_OFFLINE", "1");
+    for (fixture_files) |file| try ctx.write(file.path, file.bytes);
+    const project: RegistryRow = .{ .name = "@local/bare-shared", .path = try std.fs.path.join(ctx.a, &.{ ctx.root, "bare-folder", "project-pkg" }) };
+    const personal: RegistryRow = .{ .name = project.name, .path = try std.fs.path.join(ctx.a, &.{ ctx.root, "bare-folder", "personal-pkg" }) };
+    const neighbor: RegistryRow = .{ .name = "bare-neighbor-name", .path = try ctx.path("bare-leaf") };
+    const project_before = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{ project, neighbor }, .{});
+    const personal_before = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{ personal, neighbor }, .{});
+    const neighbor_only = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{neighbor}, .{});
+    const explicit_before = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{project}, .{});
+    try ctx.write(explicit_registry, explicit_before);
+    const explicit_dir = try ctx.path("bare-custom");
+    const scopes = [_]struct {
+        local: bool,
+        registry: []const u8,
+        other: []const u8,
+        before: []const u8,
+        other_before: []const u8,
+        primary: RegistryRow,
+        operand: []const u8,
+        other_operand: []const u8,
+    }{
+        .{ .local = true, .registry = project_registry, .other = personal_registry, .before = project_before, .other_before = personal_before, .primary = project, .operand = project_operand, .other_operand = personal_operand },
+        .{ .local = false, .registry = personal_registry, .other = project_registry, .before = personal_before, .other_before = project_before, .primary = personal, .operand = personal_operand, .other_operand = project_operand },
+    };
+    for (scopes) |scope| {
+        try ctx.write(scope.other, scope.other_before);
+        const priority = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{ scope.primary, .{ .name = scope.operand, .path = neighbor.path } }, .{});
+        const primary_only = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{scope.primary}, .{});
+        const ambiguous = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{ scope.primary, .{ .name = scope.primary.path, .path = neighbor.path } }, .{});
+        const invalid_rows = [_]RegistryRow{
+            .{ .name = "bad-dot-pair", .path = try std.fs.path.join(ctx.a, &.{ ctx.root, "bare-folder", "with..dots" }) },
+            .{ .name = "bad-reserved", .path = try std.fs.path.join(ctx.a, &.{ ctx.root, "bare-folder", "con" }) },
+            .{ .name = "bad-depth", .path = try std.fs.path.join(ctx.a, &.{ ctx.root, "a", "b", "c", "d", "e", "f", "g", "h", "i" }) },
+        };
+        const held_invalid = try std.json.Stringify.valueAlloc(ctx.a, invalid_rows, .{});
+        const near_cap = try Fixture.nearCap(ctx, scope.primary);
+        const leaf = std.fs.path.basename(scope.primary.path);
+        const dotted = try std.fmt.allocPrint(ctx.a, "bare-folder/./{s}", .{leaf});
+        const repeated = try std.fmt.allocPrint(ctx.a, "bare-folder//{s}", .{leaf});
+        const trailing = try std.fmt.allocPrint(ctx.a, "{s}/", .{scope.operand});
+        const native_alias = try std.fmt.allocPrint(ctx.a, "path:{s}", .{scope.operand});
+        for ([_][]const u8{ "remove", "uninstall" }) |command| {
+            try ctx.write(scope.registry, scope.before);
+            for ([_][]const u8{ scope.other_operand, "bare-leaf", dotted, repeated, trailing, native_alias, "bare-folder/../bare-leaf", "bare-folder/missing" }) |invalid| {
+                try Fixture.selected(ctx, scope.local, command, invalid, "pi: PackageNotFound");
+                try eql(scope.before, try ctx.read(scope.registry));
+            }
+            try Fixture.selected(ctx, scope.local, "update", scope.operand, "pi: PackageNotFound");
+            try eql(scope.before, try ctx.read(scope.registry));
+            try Fixture.selected(ctx, scope.local, command, scope.operand, null);
+            try ctx.expectJson(neighbor_only, try ctx.parse(try ctx.read(scope.registry)));
+            try Fixture.selected(ctx, scope.local, command, neighbor.name, null);
+            try ctx.expectJson("[]", try ctx.parse(try ctx.read(scope.registry)));
+
+            try ctx.write(scope.registry, priority);
+            try Fixture.selected(ctx, scope.local, command, scope.operand, null);
+            try ctx.expectJson(primary_only, try ctx.parse(try ctx.read(scope.registry)));
+            try Fixture.selected(ctx, scope.local, command, scope.operand, null);
+            try ctx.expectJson("[]", try ctx.parse(try ctx.read(scope.registry)));
+
+            try ctx.write(scope.registry, ambiguous);
+            try Fixture.selected(ctx, scope.local, command, scope.operand, "pi: AmbiguousPackageSelector");
+            try eql(ambiguous, try ctx.read(scope.registry));
+
+            try ctx.write(scope.registry, held_invalid);
+            for ([_][]const u8{ "bare-folder/with..dots", "bare-folder/con", "a/b/c/d/e/f/g/h/i" }) |invalid| {
+                try Fixture.selected(ctx, scope.local, command, invalid, "pi: PackageNotFound");
+                try eql(held_invalid, try ctx.read(scope.registry));
+            }
+
+            try ctx.write(scope.registry, near_cap);
+            try Fixture.selected(ctx, scope.local, command, scope.operand, "pi: TooManyPackages");
+            try eql(near_cap, try ctx.read(scope.registry));
+            try eql(scope.other_before, try ctx.read(scope.other));
+            try eql(explicit_before, try ctx.read(explicit_registry));
+        }
+        try ctx.write(scope.registry, scope.before);
+    }
+    for ([_][]const u8{ "remove", "uninstall" }) |command| {
+        try Fixture.invoke(ctx, &.{ "--agent-dir", explicit_dir, command, project_operand }, "pi: PackageNotFound");
+        try Fixture.invoke(ctx, &.{ "--agent-dir", explicit_dir, command, "--local", project_operand }, "pi: PackageNotFound");
+    }
+    try eql(project_before, try ctx.read(project_registry));
+    try eql(personal_before, try ctx.read(personal_registry));
+    try eql(explicit_before, try ctx.read(explicit_registry));
     for (fixture_files) |file| try eql(file.bytes, try ctx.read(file.path));
 }
 
