@@ -5209,6 +5209,453 @@ test "embedding manual completion is delivered before terminal response without 
     }
 }
 
+test "typed RPC persistent selected summary binding reopens current physical model and refuses revoked or stale admission" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const selected_binding = @import("summary_binding.zig");
+    const dedicated = @import("../agent/summary_dedicated.zig");
+    const wire = @import("../agent/summary_decode.zig");
+    const receipts = @import("../agent/summary_receipt.zig");
+    const Drafts = struct {
+        inventory: agent.inbox.Inventory,
+        pending: agent.inbox.Snapshot,
+        bytes: usize,
+
+        fn seed(queue: *agent.inbox.Inbox, arena: Allocator, image: []const ai.images.Image) !Drafts {
+            try queue.push(.steer, "fictional binding steering", false);
+            try queue.pushInput(.followUp, "fictional binding attachment", image, false);
+            return .{ .inventory = queue.inspect(null).?, .pending = try queue.snapshot(arena, false), .bytes = queue.bytes };
+        }
+
+        fn unchanged(self: Drafts, queue: *agent.inbox.Inbox, arena: Allocator) !void {
+            try t.expectEqualDeep(self.inventory, queue.inspect(null).?);
+            try t.expectEqualDeep(self.pending, try queue.snapshot(arena, false));
+            try t.expectEqual(self.bytes, queue.bytes);
+        }
+
+        // Claim only test-owned fictional drafts, after proving exact
+        // preservation, so an actual typed model switch can follow the
+        // existing PendingMessages policy rather than bypassing it.
+        fn take(queue: *agent.inbox.Inbox, image: ai.images.Image) !void {
+            const steering = (try queue.pop(false)).?;
+            defer steering.deinit();
+            const follow = (try queue.pop(true)).?;
+            defer follow.deinit();
+            try t.expectEqual(@as(usize, 1), steering.items.len);
+            try t.expectEqual(@as(usize, 1), follow.items.len);
+            try t.expectEqualStrings("fictional binding steering", steering.items[0].text);
+            try t.expectEqualStrings("fictional binding attachment", follow.items[0].text);
+            try t.expectEqual(@as(usize, 0), steering.items[0].images.len);
+            try t.expectEqual(@as(usize, 1), follow.items[0].images.len);
+            try t.expectEqual(image.format, follow.items[0].images[0].format);
+            try t.expectEqualStrings(image.data, follow.items[0].images[0].data);
+            try t.expectEqual(@as(usize, 0), queue.count());
+        }
+    };
+    const Witness = struct {
+        const Report = struct {
+            id_matches: bool = false,
+            model_matches: bool = false,
+            close_matches: bool = false,
+            raw_joined: bool = false,
+            outcome: ?ManualSummaryCompletion.Outcome = null,
+            receipt: ?receipts.Receipt = null,
+            released: ?receipts.Receipt = null,
+        };
+        io: Io,
+        format: wire.Format,
+        index: usize = 0,
+        raw_calls: std.atomic.Value(usize) = .init(0),
+        raw_exits: std.atomic.Value(usize) = .init(0),
+        ordinary_calls: std.atomic.Value(usize) = .init(0),
+        completion_count: usize = 0,
+        close_count: usize = 0,
+        completion_ready: Io.Event = .unset,
+        release_completion: Io.Event = .unset,
+        timed_out: std.atomic.Value(bool) = .init(false),
+        reports: [3]Report = .{ .{}, .{}, .{} },
+
+        fn physical(self: *const @This()) []const u8 {
+            return if (self.index == 1) "fictional-b" else "fictional-a";
+        }
+
+        fn forbidden(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.ordinary_calls.fetchAdd(1, .release);
+            return error.UnexpectedOrdinaryOrFallbackCall;
+        }
+
+        fn respond(raw: ?*anyopaque, alloc: Allocator, _: Io, req: dedicated.RawRequest) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const prior = self.raw_calls.fetchAdd(1, .release);
+            defer _ = self.raw_exits.fetchAdd(1, .release);
+            try t.expectEqual(self.index, prior);
+            try t.expectEqual(self.format, req.format);
+            try t.expectEqual(@as(usize, 0), req.options.provider_retry.max_retries);
+            try t.expect(req.options.replay_admission == .deny and !req.control.cancelled());
+            try t.expect(req.body.len <= @as(usize, if (self.index == 1) 2000 else 2800));
+            const parsed = try std.json.parseFromSlice(Value, alloc, req.body, .{});
+            defer parsed.deinit();
+            try t.expectEqualStrings(self.physical(), try str(parsed.value, "model"));
+            try t.expectEqual(@as(i64, if (self.index == 1) 9 else 16), (try field(parsed.value, if (self.format == .chat) "max_completion_tokens" else "max_output_tokens")).integer);
+            try t.expect(std.mem.indexOf(u8, req.body, "fictional-display-alias") == null and std.mem.indexOf(u8, req.body, "fictional binding steering") == null and std.mem.indexOf(u8, req.body, "fictional binding attachment") == null);
+            const chat = self.format == .chat;
+            const response: []const u8 = switch (self.index) {
+                0 => if (chat)
+                    "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"fictional A withheld text\",\"refusal\":\"fictional refusal\"}}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":3}}}"
+                else
+                    "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional A withheld text\"},{\"type\":\"refusal\",\"refusal\":\"fictional refusal\"}]}],\"usage\":{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16,\"input_tokens_details\":{\"cached_tokens\":3}}}",
+                1 => if (chat)
+                    "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"fictional B withheld text\",\"refusal\":\"fictional refusal\"}}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0,\"prompt_tokens_details\":{\"cached_tokens\":0}}}"
+                else
+                    "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional B withheld text\"},{\"type\":\"refusal\",\"refusal\":\"fictional refusal\"}]}],\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"total_tokens\":0,\"input_tokens_details\":{\"cached_tokens\":0}}}",
+                2 => if (chat)
+                    "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"fictional selected A retry summary\"}}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5,\"total_tokens\":25,\"prompt_tokens_details\":{\"cached_tokens\":2}}}"
+                else
+                    "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional selected A retry summary\"}]}],\"usage\":{\"input_tokens\":20,\"output_tokens\":5,\"total_tokens\":25,\"input_tokens_details\":{\"cached_tokens\":2}}}",
+                else => return error.UnexpectedBindingRawOpen,
+            };
+            return alloc.dupe(u8, response);
+        }
+
+        fn complete(raw: ?*anyopaque, value: ManualSummaryCompletion) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.completion_count += 1;
+            const report = &self.reports[self.index];
+            if (value.request_id) |id| report.id_matches = switch (self.index) {
+                0 => id == .string and eq(id.string, "binding-a"),
+                1 => id == .integer and id.integer == 182,
+                2 => id == .string and eq(id.string, "binding-a-retry"),
+                else => false,
+            };
+            report.outcome = value.outcome;
+            report.raw_joined = self.raw_calls.load(.acquire) == self.raw_exits.load(.acquire);
+            if (value.receipt) |receipt| {
+                report.model_matches = receipt.format == self.format and receipt.raw_invoked and eq(receipt.physical_model_id, self.physical());
+                report.receipt = receipt.observation;
+            }
+            self.completion_ready.set(self.io);
+            const duration: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5000), .clock = .awake } };
+            const until = duration.toDeadline(self.io);
+            while (!self.release_completion.isSet()) {
+                self.release_completion.waitTimeout(self.io, until) catch |err| switch (err) {
+                    error.Timeout => {
+                        if (until.deadline.durationFromNow(self.io).raw.toNanoseconds() <= 0) {
+                            self.timed_out.store(true, .release);
+                            return;
+                        }
+                    },
+                    error.Canceled => {
+                        self.timed_out.store(true, .release);
+                        return;
+                    },
+                };
+            }
+        }
+
+        fn closed(raw: ?*anyopaque, value: dedicated.Receipt) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.close_count += 1;
+            const report = &self.reports[self.index];
+            report.close_matches = value.format == self.format and value.raw_invoked and eq(value.physical_model_id, self.physical());
+            report.released = value.observation;
+        }
+
+        fn actualAttempt(self: *@This(), server: *Server, command: []const u8, drafts: Drafts, arena: Allocator, captured: *Io.Writer.Allocating) !void {
+            if (self.index != 0) {
+                // Prior worker was exactly joined/released before reuse.
+                self.completion_ready.reset();
+                self.release_completion.reset();
+            }
+            const offset = captured.written().len;
+            try t.expect(try server.line(command));
+            // No next command or outer join is needed to observe the
+            // completion, and no receipt is read by the polling test.
+            const duration: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5000), .clock = .awake } };
+            const until = duration.toDeadline(self.io);
+            while (!self.completion_ready.isSet()) {
+                self.completion_ready.waitTimeout(self.io, until) catch |err| switch (err) {
+                    error.Timeout => if (until.deadline.durationFromNow(self.io).raw.toNanoseconds() <= 0) return error.FictionalBindingCompletionTimeout,
+                    error.Canceled => return err,
+                };
+            }
+            try t.expectEqual(self.index + 1, self.completion_count);
+            try t.expectEqual(self.index, self.close_count);
+            try t.expectEqual(self.index + 1, self.raw_calls.load(.acquire));
+            try t.expect(server.worker != null and server.current.?.manual != null and server.queue.busy());
+            const report = self.reports[self.index];
+            try t.expect(report.id_matches and report.model_matches and report.raw_joined);
+            try drafts.unchanged(&server.queue, arena);
+            output_lock.lockUncancelable(self.io);
+            {
+                defer output_lock.unlock(self.io);
+                const frames = captured.written()[offset..];
+                try t.expect(std.mem.indexOf(u8, frames, "compaction_start") != null);
+                try t.expect(std.mem.indexOf(u8, frames, "compaction_end") == null);
+            }
+            self.release_completion.set(self.io);
+            try server.join();
+            try server.join();
+            try t.expectEqual(self.index + 1, self.close_count);
+            try t.expect(self.reports[self.index].close_matches);
+            try t.expect(std.meta.eql(report.receipt.?, self.reports[self.index].released.?));
+            try t.expect(!self.timed_out.load(.acquire));
+            try drafts.unchanged(&server.queue, arena);
+        }
+    };
+
+    for ([_][]const u8{ "openai-completions", "openai-responses" }, [_]wire.Format{ .chat, .responses }) |api, format| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+        var store = try session.Store.open(a, io, dir, dir, .{});
+        defer store.deinit();
+        for (0..5) |_| {
+            const question = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional binding history question", null, null);
+            _ = try store.session.append(.{ .id = "", .parent_id = question, .role = "assistant", .content = "fictional binding history answer", .usage = .{ .input = 4, .output = 1 } });
+        }
+        try store.save(io);
+        const path = try a.dupe(u8, store.path.?);
+        defer a.free(path);
+        const memory_before = try store.session.toJsonl(a);
+        defer a.free(memory_before);
+        const bytes_before = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+        defer a.free(bytes_before);
+        const totals = store.session.usageTotals();
+        var catalogue = [_]@import("models.zig").Model{
+            .{ .provider = "openai", .api = api, .id = "fictional-a", .name = "Fictional A", .contextWindow = 4096, .maxTokens = 32, .inputLimits = .{ .maxRequestBytes = 4096 } },
+            .{ .provider = "openai", .api = api, .id = "fictional-b", .name = "Fictional B", .contextWindow = 2048, .maxTokens = 9, .inputLimits = .{ .maxRequestBytes = 2000 } },
+        };
+        var displayed: ?[]const u8 = "fictional-display-alias";
+        var physical: []const u8 = "fictional-a";
+        var display_owned = false;
+        defer if (display_owned) a.free(displayed.?);
+        var owned_system: ?[]u8 = null;
+        var owned_context: ?[]u8 = null;
+        var input_limits: ai.transport.InputLimits = .{};
+        var output_limit: ?usize = null;
+        var cfg: loop.AgentConfig = .{
+            .provider = "openai",
+            .api = api,
+            .model = physical,
+            .system_prompt = "",
+            .compaction = .{ .context_window = 3072 },
+            .tool_filter = .{ .no_tools = true },
+        };
+        var live: live_state.LiveState = .{
+            .gpa = a,
+            .io = io,
+            .cwd = dir,
+            .agent_dir = null,
+            .available = &catalogue,
+            .catalog = .{ .models = &catalogue },
+            .agent_cfg = &cfg,
+            .owned_system = &owned_system,
+            .owned_context = &owned_context,
+            .model_display = &displayed,
+            .active_model = &physical,
+            .model_display_owned = &display_owned,
+            .active_output_limit = &output_limit,
+            .requested_output_limit = 16,
+            .active_input_limits = &input_limits,
+            .requested_input_bytes = 3000,
+            .requested_context_window = 3072,
+        };
+        live.applyMetadata(physical);
+        var fake: Witness = .{ .io = io, .format = format };
+        var binding: selected_binding.Binding = .{ .live = &live, .receipt_sink = .{ .context = &fake, .observe = Witness.closed } };
+        try t.expect(binding.capability() == null);
+        const grant: selected_binding.OfflineGrant = .{
+            .route = format,
+            .raw = .{ .context = &fake, .response = Witness.respond },
+            .limits = .{ .request_bytes = 2800, .output_tokens = 20, .response_bytes = 4096, .timeout_ms = 5000 },
+        };
+        binding.grant = grant;
+        // Copy one capability ONCE; every later typed request must consult
+        // the same mutable binding rather than cache the first selection.
+        const capability = binding.capability().?;
+        var output: Io.Writer.Allocating = .init(a);
+        defer output.deinit();
+        const forbidden: ai.ModelClient = .{ .ptr = &fake, .completeFn = Witness.forbidden };
+        var server: Server = .{
+            .live = &live,
+            .store = &store,
+            .client = forbidden,
+            .provider = "openai",
+            .manual_summary_host = .{ .client = forbidden },
+            .manual_summary_factory = capability,
+            .manual_summary_completion = .{ .context = &fake, .complete = Witness.complete },
+            .test_request_output = &output.writer,
+            .concurrent = true,
+            .queue = .{ .gpa = a, .io = io },
+        };
+        defer server.deinit();
+        defer fake.release_completion.set(io);
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        var picture: ai.images.Builder = .{};
+        try picture.add(sa, "GIF89a0000");
+        var drafts = try Drafts.seed(&server.queue, sa, picture.items.items);
+        try t.expectEqual(@as(usize, 0), fake.raw_calls.load(.acquire));
+        try fake.actualAttempt(&server, "{\"id\":\"binding-a\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}", drafts, sa, &output);
+        try t.expectEqualStrings("fictional-display-alias", displayed.?);
+        try t.expect(fake.reports[0].outcome.? == .failed and fake.reports[0].outcome.?.failed == error.SummaryProviderRefused);
+        const after_a = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+        defer a.free(after_a);
+        try t.expectEqualStrings(bytes_before, after_a);
+        // Ordinary model-switch policy is unchanged: pending drafts cause
+        // rejection, not an implicit discard or early access expansion.
+        try t.expect(try server.line("{\"id\":\"binding-pending-switch\",\"type\":\"set_model\",\"provider\":\"openai\",\"modelId\":\"fictional-b\"}"));
+        try t.expectEqualStrings("fictional-a", physical);
+        try drafts.unchanged(&server.queue, sa);
+        try Drafts.take(&server.queue, picture.items.items[0]);
+        try t.expect(try server.line("{\"id\":\"binding-switch-b\",\"type\":\"set_model\",\"provider\":\"openai\",\"modelId\":\"fictional-b\"}"));
+        try t.expectEqualStrings("fictional-b", physical);
+        try t.expectEqualStrings(physical, cfg.model.?);
+        try t.expectEqual(@as(?usize, 2048), cfg.compaction.model_window);
+        try t.expectEqual(@as(?usize, 9), output_limit);
+        drafts = try Drafts.seed(&server.queue, sa, picture.items.items);
+        fake.index = 1;
+        try fake.actualAttempt(&server, "{\"id\":182,\"type\":\"compact\",\"summaryStrategy\":\"provider\"}", drafts, sa, &output);
+        try t.expect(fake.reports[1].outcome.? == .failed and fake.reports[1].outcome.?.failed == error.SummaryProviderRefused);
+        const after_b = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+        defer a.free(after_b);
+        try t.expectEqualStrings(bytes_before, after_b);
+
+        // All of these are attempted on the SAME copied capability. On
+        // open refusal there is no admitted lease, completion, receipt,
+        // model call or static-host fallback.
+        binding.grant = null;
+        try t.expect(binding.capability() == null);
+        try t.expect(try server.line("{\"id\":\"binding-revoked\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}"));
+        try drafts.unchanged(&server.queue, sa);
+        binding.grant = grant;
+        cfg.model = "fictional-stale";
+        try t.expect(try server.line("{\"id\":\"binding-stale-identity\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}"));
+        cfg.model = physical;
+        try drafts.unchanged(&server.queue, sa);
+        cfg.compaction.model_window = 4096;
+        try t.expect(try server.line("{\"id\":\"binding-stale-window\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}"));
+        live.applyMetadata(physical);
+        try drafts.unchanged(&server.queue, sa);
+        input_limits.maxRequestBytes = 0;
+        try t.expect(try server.line("{\"id\":\"binding-invalid-cap\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}"));
+        live.applyMetadata(physical);
+        try drafts.unchanged(&server.queue, sa);
+        try t.expect(server.worker == null and server.current == null);
+        try t.expectEqual(@as(usize, 2), fake.raw_calls.load(.acquire));
+        try t.expectEqual(@as(usize, 2), fake.completion_count);
+        try t.expectEqual(@as(usize, 2), fake.close_count);
+        try t.expectEqual(@as(usize, 0), fake.ordinary_calls.load(.acquire));
+        const memory_after_denials = try store.session.toJsonl(a);
+        defer a.free(memory_after_denials);
+        try t.expectEqualStrings(memory_before, memory_after_denials);
+        const bytes_after_denials = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+        defer a.free(bytes_after_denials);
+        try t.expectEqualStrings(bytes_before, bytes_after_denials);
+        try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+        // Re-select A again through the actual serialized input owner;
+        // only our fictional fixture claims/reseeds its already-verified
+        // drafts between switches. Product model-switch policy is intact.
+        try Drafts.take(&server.queue, picture.items.items[0]);
+        try t.expect(try server.line("{\"id\":\"binding-switch-a\",\"type\":\"set_model\",\"provider\":\"openai\",\"modelId\":\"fictional-a\"}"));
+        try t.expectEqualStrings("fictional-a", physical);
+        try t.expectEqualStrings(physical, cfg.model.?);
+        try t.expectEqual(@as(?usize, 4096), cfg.compaction.model_window);
+        try t.expectEqual(@as(?usize, 16), output_limit);
+        drafts = try Drafts.seed(&server.queue, sa, picture.items.items);
+        fake.index = 2;
+        try fake.actualAttempt(&server, "{\"id\":\"binding-a-retry\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}", drafts, sa, &output);
+        try t.expect(fake.reports[2].outcome.? == .applied);
+        try t.expectEqual(@as(usize, 3), fake.raw_calls.load(.acquire));
+        try t.expectEqual(@as(usize, 3), fake.raw_exits.load(.acquire));
+        try t.expectEqual(@as(usize, 3), fake.completion_count);
+        try t.expectEqual(@as(usize, 3), fake.close_count);
+        try t.expectEqual(@as(usize, 0), fake.ordinary_calls.load(.acquire));
+        for (fake.reports, 0..) |report, i| {
+            try t.expect(report.id_matches and report.model_matches and report.close_matches and report.raw_joined);
+            const observed = report.receipt.?;
+            try t.expect(std.meta.eql(observed, report.released.?));
+            try t.expectEqual(if (i == 2) receipts.ClientState.response_observed else .invoked_response_unknown, observed.client);
+            try t.expect(observed.numeric == .reported);
+            const expected_input = [_]u64{ 12, 0, 20 };
+            const expected_output = [_]u64{ 4, 0, 5 };
+            const expected_cache = [_]u64{ 3, 0, 2 };
+            const numeric = observed.numeric.reported;
+            try t.expectEqual(expected_input[i], numeric.input_total);
+            try t.expectEqual(expected_output[i], numeric.output_total);
+            try t.expectEqual(@as(?u64, expected_cache[i]), numeric.cached_tokens);
+            try t.expectEqual(@as(?u64, expected_input[i] + expected_output[i]), numeric.total_tokens);
+            try t.expectEqual(wire.TotalValidity.consistent, numeric.total_validity);
+            const normalized = numeric.normalized.?;
+            try t.expectEqual(expected_input[i] - expected_cache[i], normalized.input);
+            try t.expectEqual(expected_output[i], normalized.output);
+            try t.expectEqual(expected_cache[i], normalized.cacheRead);
+            try t.expectEqual(expected_input[i] + expected_output[i], normalized.totalTokens);
+            try t.expect(normalized.cost == null);
+        }
+        try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+        var reopened = try session.Session.load(a, io, path);
+        defer reopened.deinit();
+        try t.expectEqualStrings(store.session.lastEntryId().?, reopened.lastEntryId().?);
+        try t.expect(std.meta.eql(totals, reopened.usageTotals()));
+        const active = try reopened.branchEntries(a);
+        defer a.free(active);
+        try t.expectEqual(.summary, active[0].kind);
+        try t.expect(std.mem.endsWith(u8, active[0].content, "fictional selected A retry summary"));
+        try Drafts.take(&server.queue, picture.items.items[0]);
+        // Check the actual typed denial/switch frames in addition to the
+        // absence of raw invocations or completion publications.
+        var frames = std.mem.splitScalar(u8, output.written(), '\n');
+        var starts: usize = 0;
+        var ends: usize = 0;
+        var completions: usize = 0;
+        var denials: usize = 0;
+        var switches: usize = 0;
+        while (frames.next()) |frame| {
+            if (frame.len == 0) continue;
+            const row = try std.json.parseFromSliceLeaky(Value, sa, frame, .{});
+            const kind = try str(row, "type");
+            if (eq(kind, "compaction_start")) {
+                starts += 1;
+            } else if (eq(kind, "compaction_end")) {
+                ends += 1;
+            } else {
+                try t.expectEqualStrings("response", kind);
+                const id = try field(row, "id");
+                if (id == .integer) {
+                    try t.expectEqual(@as(i64, 182), id.integer);
+                    try t.expectEqualStrings("SummaryProviderRefused", try str(row, "error"));
+                    completions += 1;
+                    continue;
+                }
+                const name = id.string;
+                if (eq(name, "binding-a") or eq(name, "binding-a-retry")) {
+                    try t.expectEqual(eq(name, "binding-a-retry"), (try field(row, "success")).bool);
+                    if (eq(name, "binding-a")) try t.expectEqualStrings("SummaryProviderRefused", try str(row, "error"));
+                    completions += 1;
+                } else if (eq(name, "binding-switch-b") or eq(name, "binding-switch-a")) {
+                    try t.expect((try field(row, "success")).bool);
+                    try t.expectEqualStrings(if (eq(name, "binding-switch-b")) "fictional-b" else "fictional-a", try str(try field(row, "data"), "id"));
+                    switches += 1;
+                } else {
+                    const reason: []const u8 = if (eq(name, "binding-pending-switch")) "PendingMessages" else if (eq(name, "binding-revoked")) "SummaryProviderUnavailable" else if (eq(name, "binding-stale-identity") or eq(name, "binding-stale-window")) "SummarySelectionChanged" else if (eq(name, "binding-invalid-cap")) "InvalidRequestLimit" else return error.UnexpectedBindingFrame;
+                    try t.expectEqualStrings(reason, try str(row, "error"));
+                    denials += 1;
+                }
+            }
+        }
+        try t.expectEqual(@as(usize, 3), starts);
+        try t.expectEqual(@as(usize, 3), ends);
+        try t.expectEqual(@as(usize, 3), completions);
+        try t.expectEqual(@as(usize, 5), denials);
+        try t.expectEqual(@as(usize, 2), switches);
+    }
+}
+
 test "typed RPC line executes an injected fictional summary with exact success and cancellation frames" {
     const t = std.testing;
     const a = t.allocator;
