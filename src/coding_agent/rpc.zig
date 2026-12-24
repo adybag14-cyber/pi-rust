@@ -1877,7 +1877,10 @@ pub const Server = struct {
         const previous: []const u8 = if (self.state_events) try arena.dupe(u8, self.store.session.name) else "";
         const draft: ?[]const u8 = switch (operation) {
             .new => blk: {
-                const parent = if (obj.object.contains("parentSession")) try str(obj, "parentSession") else null;
+                const parent: ?[]const u8 = if (obj.object.get("parentSession")) |value| parent_value: {
+                    if (value == .string and value.string.len == 0 and !obj.object.contains("switchPolicy")) break :parent_value null;
+                    break :parent_value try str(obj, "parentSession");
+                } else null;
                 try self.store.newRpcSession(io, self.live.cwd, parent);
                 break :blk null;
             },
