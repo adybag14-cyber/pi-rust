@@ -3623,6 +3623,353 @@ test "held project skill marker parent subtraction denies only its listed leaf a
     try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Next fictional parent system.") != null);
 }
 
+test "held personal skill marker parent excludes only its exact leaf through startup and reload" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    const resources = @import("resources.zig");
+    const packages = @import("packages.zig");
+    tui_render.setSilent(true);
+    defer tui_render.setSilent(false);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    const bundle = "retained-personal-marker-root";
+    const root = "profile/" ++ bundle;
+    const marker = "skills/review/SKILL.md";
+    const sibling = "skills/review-extra/SKILL.md";
+    const descendant = "skills/review/examples/SKILL.md";
+    const ordinary = "skills/review/ordinary.md";
+    const hidden = "skills/hidden/SKILL.md";
+    const unknown_root = "unregistered-personal-marker";
+    const policy_path = "work/.pi/settings.json";
+    const owner_path = "profile/settings.json";
+    const owner_registry_path = "profile/packages.json";
+    const project_registry_path = "work/.pi/packages.json";
+    const Selector = struct { source: []const u8, autoload: bool = false, skills: []const []const u8 };
+    const Owner = struct { source: []const u8, skills: []const []const u8 };
+    const Fixture = struct {
+        fn write(dir: Io.Dir, path: []const u8, data: []const u8) !void {
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = data });
+        }
+
+        fn policy(alloc: std.mem.Allocator, dir: Io.Dir, source: []const u8, denied: []const []const u8) ![]const u8 {
+            const bytes = try std.json.Stringify.valueAlloc(alloc, .{ .packages = [_]Selector{.{ .source = source, .skills = denied }} }, .{});
+            try write(dir, policy_path, bytes);
+            return bytes;
+        }
+
+        fn hasBody(alloc: std.mem.Allocator, snap: *const resources.Snapshot, command: []const u8, expected: []const u8) !void {
+            const expanded = (try snap.expand(alloc, command, "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expect(std.mem.indexOf(u8, expanded, expected) != null);
+        }
+
+        fn absent(snap: *const resources.Snapshot, command: []const u8) !void {
+            try t.expectError(error.UnknownSkill, snap.expand(t.allocator, command, "offline", "fixture"));
+            for (snap.commands) |item| try t.expect(!std.mem.eql(u8, item.name, command[1..]));
+        }
+
+        fn surviving(alloc: std.mem.Allocator, snap: *const resources.Snapshot, review_present: bool) !void {
+            if (review_present)
+                try hasBody(alloc, snap, "/skill:retained-review", "Original fictional marker.")
+            else
+                try absent(snap, "/skill:retained-review");
+            try hasBody(alloc, snap, "/skill:retained-sibling", "Fictional sibling marker.");
+            try hasBody(alloc, snap, "/skill:retained-descendant", "Fictional descendant marker.");
+            try hasBody(alloc, snap, "/skill:retained-ordinary", "Fictional ordinary Markdown.");
+            try absent(snap, "/skill:retained-hidden");
+            try t.expectEqual(@as(usize, if (review_present) 4 else 3), snap.found.len);
+            try t.expectEqual(@as(usize, if (review_present) 4 else 3), snap.commands.len);
+            for (snap.commands) |command| {
+                try t.expectEqualStrings("user", command.sourceInfo.scope);
+                try t.expectEqualStrings("package", command.sourceInfo.origin);
+            }
+        }
+    };
+
+    const Probe = struct {
+        threadlocal var canonical_root: []const u8 = "";
+        threadlocal var canonical_marker: []const u8 = "";
+        threadlocal var canonical_hidden: []const u8 = "";
+        threadlocal var canonical_unknown: []const u8 = "";
+        threadlocal var marker_stats: usize = 0;
+        threadlocal var marker_opens: usize = 0;
+        threadlocal var hidden_ops: usize = 0;
+        threadlocal var total: usize = 0;
+        threadlocal var block_all = false;
+        threadlocal var block_marker = false;
+
+        fn reset(all: bool, deny_marker: bool) void {
+            marker_stats = 0;
+            marker_opens = 0;
+            hidden_ops = 0;
+            total = 0;
+            block_all = all;
+            block_marker = deny_marker;
+        }
+
+        fn beneath(path: []const u8, base: []const u8) bool {
+            return base.len != 0 and std.mem.startsWith(u8, path, base) and
+                (path.len == base.len or std.fs.path.isSep(path[base.len]));
+        }
+
+        fn observe(path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            if (beneath(path, canonical_root) or beneath(path, canonical_unknown) or
+                std.mem.eql(u8, leaf, "package.json") or std.mem.eql(u8, leaf, "SKILL.md") or std.mem.eql(u8, leaf, "ordinary.md"))
+            {
+                total += 1;
+                return block_all or beneath(path, canonical_unknown);
+            }
+            return false;
+        }
+
+        fn denyHidden(path: []const u8) bool {
+            if (std.mem.eql(u8, path, canonical_hidden)) {
+                hidden_ops += 1;
+                return true;
+            }
+            return false;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (observe(path) or denyHidden(path)) return error.AccessDenied;
+            if (std.mem.eql(u8, path, canonical_marker)) {
+                marker_stats += 1;
+                if (block_marker) return error.AccessDenied;
+            }
+            return t.io.vtable.dirStatFile(userdata, dir, path, flags);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (observe(path) or denyHidden(path)) return error.AccessDenied;
+            if (std.mem.eql(u8, path, canonical_marker)) {
+                marker_opens += 1;
+                if (block_marker) return error.AccessDenied;
+            }
+            return t.io.vtable.dirOpenFile(userdata, dir, path, flags);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (observe(path)) return error.AccessDenied;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, flags);
+        }
+
+        fn noMarker() !void {
+            try t.expectEqual(@as(usize, 0), marker_stats + marker_opens + hidden_ops);
+        }
+    };
+
+    try tmp.dir.createDirPath(plain, root ++ "/skills/review/examples");
+    try tmp.dir.createDirPath(plain, root ++ "/skills/review-extra");
+    try tmp.dir.createDirPath(plain, root ++ "/skills/hidden");
+    try tmp.dir.createDirPath(plain, "work/.pi");
+    try tmp.dir.createDirPath(plain, unknown_root);
+    const manifest_names = [_][]const u8{ marker, sibling, descendant, ordinary, hidden };
+    const manifest = try std.json.Stringify.valueAlloc(a, .{ .name = "retained-marker", .pi = .{ .skills = manifest_names } }, .{});
+    try Fixture.write(tmp.dir, root ++ "/package.json", manifest);
+    try Fixture.write(tmp.dir, root ++ "/" ++ marker, "---\nname: retained-review\ndescription: fictional review\n---\nOriginal fictional marker.");
+    try Fixture.write(tmp.dir, root ++ "/" ++ sibling, "---\nname: retained-sibling\ndescription: fictional sibling\n---\nFictional sibling marker.");
+    try Fixture.write(tmp.dir, root ++ "/" ++ descendant, "---\nname: retained-descendant\ndescription: fictional descendant\n---\nFictional descendant marker.");
+    try Fixture.write(tmp.dir, root ++ "/" ++ ordinary, "---\nname: retained-ordinary\ndescription: fictional ordinary\n---\nFictional ordinary Markdown.");
+    try Fixture.write(tmp.dir, root ++ "/" ++ hidden, "---\nname: retained-hidden\ndescription: not owner selected\n---\nNever selected fictional marker.");
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const row: packages.Package = .{ .name = "retained-marker", .path = try tmp.dir.realPathFileAlloc(plain, root, a) };
+    const source = try std.fmt.allocPrint(a, "path:{s}", .{row.path});
+    const unknown = try tmp.dir.realPathFileAlloc(plain, unknown_root, a);
+    const positives = [_][]const u8{ marker, sibling, descendant, ordinary };
+    const registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{row}, .{ .emit_null_optional_fields = false });
+    const owner = try std.json.Stringify.valueAlloc(a, .{ .packages = [_]Owner{.{ .source = source, .skills = &positives }} }, .{});
+    try Fixture.write(tmp.dir, owner_registry_path, registry);
+    try Fixture.write(tmp.dir, owner_path, owner);
+    try Fixture.write(tmp.dir, project_registry_path, "[]");
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "First fictional personal parent system.");
+    _ = try Fixture.policy(a, tmp.dir, source, &.{});
+
+    Probe.canonical_root = row.path;
+    Probe.canonical_marker = try tmp.dir.realPathFileAlloc(plain, root ++ "/" ++ marker, a);
+    Probe.canonical_hidden = try tmp.dir.realPathFileAlloc(plain, root ++ "/" ++ hidden, a);
+    Probe.canonical_unknown = unknown;
+    defer {
+        Probe.canonical_root = "";
+        Probe.canonical_marker = "";
+        Probe.canonical_hidden = "";
+        Probe.canonical_unknown = "";
+        Probe.reset(false, false);
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    table.dirOpenDir = Probe.openDir;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    var opts: resources.Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .no_prompt_templates = true,
+        .project_package_member_filters = true,
+        .no_default_append_system_prompt = true,
+    };
+    Probe.reset(false, false);
+    var snapshot = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+    defer snapshot.deinit();
+    try Fixture.surviving(a, &snapshot, true);
+    try t.expect(Probe.marker_stats > 0 and Probe.marker_opens > 0 and Probe.total > 0);
+    try t.expectEqual(@as(usize, 0), Probe.hidden_ops);
+
+    // A project parent delta has no effect without trust and the existing
+    // member-filter opt-in; a known safely retained marker is still loaded.
+    _ = try Fixture.policy(a, tmp.dir, row.path, &.{"-skills/review"});
+    for ([_]bool{ false, true }) |trusted| {
+        opts.trusted = trusted;
+        opts.project_package_member_filters = !trusted;
+        Probe.reset(false, false);
+        var inert = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+        defer inert.deinit();
+        try Fixture.surviving(a, &inert, true);
+        try t.expect(Probe.marker_stats > 0 and Probe.marker_opens > 0);
+        try t.expectEqual(@as(usize, 0), Probe.hidden_ops);
+    }
+    opts.project_package_member_filters = true;
+    // A hard-denied, invalid marker proves no stat/open can occur while a
+    // same-prefix sibling, immediate ordinary file and descendant survive.
+    try Fixture.write(tmp.dir, root ++ "/" ++ marker, "\xff");
+    for ([_][]const u8{ source, row.path }) |identity| {
+        for ([_][]const u8{ "-skills/review", "-./skills/review" }) |parent| {
+            _ = try Fixture.policy(a, tmp.dir, identity, &.{parent});
+            Probe.reset(false, true);
+            var startup = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+            defer startup.deinit();
+            try Fixture.surviving(a, &startup, false);
+            try Probe.noMarker();
+            try t.expect(Probe.total > 0);
+        }
+    }
+
+    var sess = try session_mod.Session.init(gpa, "retained-personal-marker-parent-reload", cwd);
+    defer sess.deinit();
+    var model: ?[]const u8 = null;
+    var provider: ?[]const u8 = null;
+    var model_owned = false;
+    var owned_system: ?[]u8 = try snapshot.systemPrompt(gpa, null);
+    defer if (owned_system) |value| gpa.free(value);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snapshot.context_prompt);
+    defer if (owned_context) |value| gpa.free(value);
+    var cfg = @import("../agent/loop.zig").AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var live: LiveState = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snapshot,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &model,
+        .model_display_owned = &model_owned,
+    };
+    const ctx: SlashContext = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .sess = &sess,
+        .session_dir = null,
+        .agent_dir = profile,
+        .model = &model,
+        .provider = &provider,
+        .settings_text = "",
+        .live = &live,
+    };
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "Fresh fictional personal parent system.");
+    for ([_][]const u8{ "-skills/review", "-./skills/review" }) |parent| {
+        _ = try Fixture.policy(a, tmp.dir, row.path, &.{parent});
+        Probe.reset(false, true);
+        try t.expectEqual(.handled, try handle(ctx, "/reload"));
+        try Fixture.surviving(a, &snapshot, false);
+        try Probe.noMarker();
+        try t.expect(Probe.total > 0);
+        try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Fresh fictional personal parent system.") != null);
+    }
+
+    const last = .{ .commands = snapshot.commands.ptr, .system = cfg.system_prompt.ptr, .context = cfg.context_prompt.ptr };
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "Next fictional personal parent system.");
+    for ([_]struct { denied: []const []const u8, failure: anyerror }{
+        .{ .denied = &.{"-skills/hidden"}, .failure = error.InvalidPackageSkillPath },
+        .{ .denied = &.{"-skills/missing"}, .failure = error.InvalidPackageSkillPath },
+        .{ .denied = &.{"-skills/REVIEW"}, .failure = error.InvalidPackageSkillPath },
+        .{ .denied = &.{"-review"}, .failure = error.InvalidPackageSkillPath },
+        .{ .denied = &.{"-skills/review/.."}, .failure = error.InvalidPackageSkillPath },
+        .{ .denied = &.{"!skills/review"}, .failure = error.InvalidPackageSkillPath },
+        .{ .denied = &.{"+skills/review"}, .failure = error.InvalidPackageSkillFilter },
+        .{ .denied = &.{ "-skills/review", "-./skills/review" }, .failure = error.DuplicatePackageSkillPath },
+        .{ .denied = &.{ "-skills/review", "-" ++ marker }, .failure = error.DuplicatePackageSkillPath },
+        .{ .denied = &.{ "-" ++ marker, "-./skills/review" }, .failure = error.DuplicatePackageSkillPath },
+        .{ .denied = &.{ "-skills/review", "!" ++ marker }, .failure = error.DuplicatePackageSkillPath },
+        .{ .denied = &.{ "!skills/review/*.md", "-skills/review" }, .failure = error.DuplicatePackageSkillPath },
+        .{ .denied = &.{ "-skills/review", "!./skills/review/*.md" }, .failure = error.DuplicatePackageSkillPath },
+    }) |attempt| {
+        _ = try Fixture.policy(a, tmp.dir, row.path, attempt.denied);
+        Probe.reset(true, true);
+        try t.expectError(attempt.failure, handle(ctx, "/reload"));
+        try t.expectEqual(@as(usize, 0), Probe.total);
+        try Probe.noMarker();
+        try t.expect(snapshot.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context);
+        try Fixture.surviving(a, &snapshot, false);
+    }
+
+    _ = try Fixture.policy(a, tmp.dir, unknown, &.{"-skills/review"});
+    Probe.reset(true, true);
+    try t.expectError(error.UnboundPersonalPackageDelta, handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 0), Probe.total);
+    _ = try Fixture.policy(a, tmp.dir, row.path, &.{"-skills/review"});
+    try Fixture.write(tmp.dir, owner_path, "{}");
+    Probe.reset(true, true);
+    try t.expectError(error.ProjectPackageDeltaRequiresTypedMembers, handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 0), Probe.total);
+    try Fixture.write(tmp.dir, owner_path, "{\"packages\":[]}");
+    Probe.reset(true, true);
+    try t.expectError(error.UnboundPersonalPackageDelta, handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 0), Probe.total);
+    try Fixture.write(tmp.dir, owner_path, owner);
+    var shadow = row;
+    shadow.skills_enabled = false;
+    shadow.prompts_enabled = false;
+    try Fixture.write(tmp.dir, project_registry_path, try std.json.Stringify.valueAlloc(a, [_]packages.Package{shadow}, .{ .emit_null_optional_fields = false }));
+    Probe.reset(true, true);
+    try t.expectError(error.UnsupportedProjectPackageMemberField, handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 0), Probe.total);
+    try Probe.noMarker();
+    try t.expect(snapshot.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context);
+    try Fixture.surviving(a, &snapshot, false);
+
+    try Fixture.write(tmp.dir, project_registry_path, "[]");
+    const valid = try Fixture.policy(a, tmp.dir, source, &.{"-./skills/review"});
+    Probe.reset(false, true);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try Fixture.surviving(a, &snapshot, false);
+    try Probe.noMarker();
+    try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Next fictional personal parent system.") != null);
+    try t.expectEqualStrings(valid, try tmp.dir.readFileAlloc(plain, policy_path, a, .limited(16 * 1024)));
+    try t.expectEqualStrings(owner, try tmp.dir.readFileAlloc(plain, owner_path, a, .limited(16 * 1024)));
+    try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, owner_registry_path, a, .limited(16 * 1024)));
+    try t.expectEqualStrings("[]", try tmp.dir.readFileAlloc(plain, project_registry_path, a, .limited(16 * 1024)));
+
+    // Removing only the project delta restores the unchanged owner baseline.
+    try Fixture.write(tmp.dir, root ++ "/" ++ marker, "---\nname: retained-review\ndescription: fictional review\n---\nOriginal fictional marker.");
+    _ = try Fixture.policy(a, tmp.dir, row.path, &.{});
+    Probe.reset(false, false);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try Fixture.surviving(a, &snapshot, true);
+    try t.expect(Probe.marker_stats > 0 and Probe.marker_opens > 0);
+    try t.expectEqual(@as(usize, 0), Probe.hidden_ops);
+    try t.expectEqualStrings(owner, try tmp.dir.readFileAlloc(plain, owner_path, a, .limited(16 * 1024)));
+    try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, owner_registry_path, a, .limited(16 * 1024)));
+}
+
 test "plain registered project identities validate before both reload routes and keep last good" {
     const t = std.testing;
     const gpa = t.allocator;

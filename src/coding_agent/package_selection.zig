@@ -3501,6 +3501,132 @@ test "held personal final filename wildcards expand only inherited typed members
     }
 }
 
+test "held personal skill parent minus maps only its retained immediate marker" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sep = std.fs.path.sep_str;
+    const cwd = fixture_base ++ sep ++ "work";
+    const base = cwd ++ sep ++ ".pi";
+    const personal: packages.Package = .{ .name = "marker-owner", .path = fixture_base ++ sep ++ "marker" };
+    const source = try std.fmt.allocPrint(a, "path:{s}", .{personal.path});
+    const marker = "skills/review/SKILL.md";
+    const positives = [_][]const u8{ marker, "skills/review-extra/SKILL.md", "skills/review/examples/SKILL.md", "skills/review/ordinary.md" };
+    const plan: RegisteredPlan = .{
+        .user = &.{personal},
+        .personal_filters = &.{.{ .path = personal.path, .skill_members = &positives, .prompt_members = &.{"prompts/keep.md"}, .members = &.{"themes/keep.json"}, .exact_registry_path = true }},
+    };
+    const Fixture = struct {
+        const Entry = struct {
+            source: []const u8,
+            autoload: bool = false,
+            skills: ?[]const []const u8 = null,
+            prompts: ?[]const []const u8 = null,
+            themes: ?[]const []const u8 = null,
+        };
+
+        fn settings(alloc: Allocator, entry: Entry) !std.json.Value {
+            const raw = try std.json.Stringify.valueAlloc(alloc, .{ .packages = [_]Entry{entry} }, .{ .emit_null_optional_fields = false });
+            return std.json.parseFromSliceLeaky(std.json.Value, alloc, raw, .{});
+        }
+
+        fn combined(alloc: Allocator, value: std.json.Value, work: []const u8, scope: ?[]const u8, selected: RegisteredPlan, palettes: bool) !ProjectPackagePolicies {
+            return compileProjectPackagePolicyWithPlan(alloc, value, work, selected.project, selected.user, palettes, scope, selected);
+        }
+    };
+
+    for ([_][]const u8{ source, personal.path }) |identity| {
+        for ([_][]const u8{ "-skills/review", "-./skills/review" }) |parent| {
+            const value = try Fixture.settings(a, .{ .source = identity, .skills = &.{parent} });
+            const policy = try Fixture.combined(a, value, cwd, base, plan, false);
+            try t.expectEqual(@as(usize, 0), policy.installed.len);
+            try t.expectEqual(@as(usize, 1), policy.personal.len);
+            try t.expectEqualStrings(personal.path, policy.personal[0].path);
+            const denied = policy.personalDenials(personal.path);
+            try t.expectEqual(@as(usize, 1), denied.skills.len);
+            try t.expectEqualStrings(marker, denied.skills[0]);
+            try t.expectEqual(@as(usize, 0), denied.prompts.len);
+            try t.expectEqual(positives.len, plan.personalSkillMembers(personal.path).?.len);
+            for (&positives, plan.personalSkillMembers(personal.path).?) |want, got| try t.expectEqualStrings(want, got);
+        }
+    }
+
+    // Exact file denials retain precedence, even with a synthetic lexical
+    // .md directory/file collision or a .md parent with no exact file row.
+    for ([_][]const []const u8{ &.{ "skills/review.md", "skills/review.md/SKILL.md" }, &.{"skills/review.md/SKILL.md"} }) |members| {
+        var collision = plan;
+        collision.personal_filters = &.{.{ .path = personal.path, .skill_members = members, .members = null, .exact_registry_path = true }};
+        const value = try Fixture.settings(a, .{ .source = source, .skills = &.{ "-./skills/review.md", "-skills/absent.md" } });
+        const denied = (try Fixture.combined(a, value, cwd, base, collision, false)).personalDenials(personal.path).skills;
+        try t.expectEqual(@as(usize, 2), denied.len);
+        try t.expectEqualStrings("skills/review.md", denied[0]);
+        try t.expectEqualStrings("skills/absent.md", denied[1]);
+    }
+
+    // Mapping a parent never bypasses the same normalized duplicate check.
+    for ([_][]const u8{ "-./skills/review", "-" ++ marker, "!./" ++ marker, "!skills/review/*.md" }) |overlap| {
+        for ([_]bool{ false, true }) |reverse| {
+            const pair: [2][]const u8 = if (reverse) .{ overlap, "-skills/review" } else .{ "-skills/review", overlap };
+            const value = try Fixture.settings(a, .{ .source = source, .skills = &pair });
+            try t.expectError(error.DuplicatePackageSkillPath, Fixture.combined(a, value, cwd, base, plan, false));
+        }
+    }
+    for ([_][]const u8{ "-skills/missing", "-skills/REVIEW", "-skills", "-review", "-../skills/review", "-././skills/review", "-skills/review/", "-skills/*/review", "-skills/review/**", "-skills\\review", "!skills/review" }) |parent| {
+        const value = try Fixture.settings(a, .{ .source = source, .skills = &.{parent} });
+        try t.expectError(error.InvalidPackageSkillPath, Fixture.combined(a, value, cwd, base, plan, false));
+    }
+    const positive = try Fixture.settings(a, .{ .source = source, .skills = &.{"+skills/review"} });
+    try t.expectError(error.InvalidPackageSkillFilter, Fixture.combined(a, positive, cwd, base, plan, false));
+    const parent_value = try Fixture.settings(a, .{ .source = source, .skills = &.{"-skills/review"} });
+    for ([_]?[]const u8{ null, cwd, base ++ "-other" }) |scope| {
+        try t.expectError(error.InvalidPackageSkillPath, Fixture.combined(a, parent_value, cwd, scope, plan, false));
+    }
+    const raw_parent = try Fixture.settings(a, .{ .source = personal.path, .skills = &.{"-skills/review"} });
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, Fixture.combined(a, raw_parent, cwd, null, plan, false));
+    const relative = try Fixture.settings(a, .{ .source = "../marker", .skills = &.{"-skills/review"} });
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, Fixture.combined(a, relative, cwd, base, plan, false));
+
+    // Descendants and ordinary files provide no immediate marker proof.
+    var no_marker = plan;
+    no_marker.personal_filters = &.{.{ .path = personal.path, .skill_members = positives[1..], .members = null, .exact_registry_path = true }};
+    try t.expectError(error.InvalidPackageSkillPath, Fixture.combined(a, parent_value, cwd, base, no_marker, false));
+    var bare = plan;
+    bare.personal_filters = &.{.{ .path = personal.path, .skill_members = &.{"review/SKILL.md"}, .members = null, .exact_registry_path = true }};
+    const bare_parent = try Fixture.settings(a, .{ .source = source, .skills = &.{"-review"} });
+    try t.expectError(error.InvalidPackageSkillPath, Fixture.combined(a, bare_parent, cwd, base, bare, false));
+    var ambiguous = plan;
+    ambiguous.personal_filters = &.{.{ .path = personal.path, .skill_members = &.{ marker, marker }, .members = null, .exact_registry_path = true }};
+    try t.expectError(error.InvalidPackageSkillFilter, Fixture.combined(a, parent_value, cwd, base, ambiguous, false));
+
+    var untyped = plan;
+    untyped.personal_filters = &.{};
+    var withheld = plan;
+    withheld.user = &.{};
+    var disabled = personal;
+    disabled.skills_enabled = false;
+    disabled.prompts_enabled = false;
+    var shadowed = withheld;
+    shadowed.project = &.{disabled};
+    var empty = plan;
+    empty.personal_filters = &.{.{ .path = personal.path, .skill_members = &.{}, .members = null, .exact_registry_path = true }};
+    for ([_]struct { selected: RegisteredPlan, failure: anyerror }{
+        .{ .selected = untyped, .failure = error.ProjectPackageDeltaRequiresTypedMembers },
+        .{ .selected = withheld, .failure = error.UnboundPersonalPackageDelta },
+        .{ .selected = shadowed, .failure = error.UnsupportedProjectPackageMemberField },
+        .{ .selected = empty, .failure = error.InvalidPackageSkillPath },
+    }) |attempt| {
+        try t.expectError(attempt.failure, Fixture.combined(a, parent_value, cwd, base, attempt.selected, false));
+    }
+
+    // No parent mapping for another category.
+    const prompt_parent = try Fixture.settings(a, .{ .source = source, .prompts = &.{"-skills/review"} });
+    try t.expectError(error.InvalidPackagePromptPath, Fixture.combined(a, prompt_parent, cwd, base, plan, false));
+    const palette_parent = try Fixture.settings(a, .{ .source = source, .themes = &.{"-skills/review"} });
+    try t.expectError(error.InvalidPackagePalettePath, Fixture.combined(a, palette_parent, cwd, base, plan, true));
+    try t.expectError(error.InvalidPackagePalettePath, projectPaletteFilterProjection(a, palette_parent, cwd, base, plan.project, plan));
+}
+
 test "registered local package plan keeps whole project winners and distinct same-name paths" {
     const t = std.testing;
     const shared = fixture_base ++ std.fs.path.sep_str ++ "shared";
