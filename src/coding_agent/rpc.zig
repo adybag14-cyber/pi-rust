@@ -9,6 +9,7 @@ const ai = @import("../ai/root.zig");
 const agent = @import("../agent/root.zig");
 const loop = @import("../agent/loop.zig");
 const summary_model = @import("../agent/summary_model.zig");
+const summary_attempt = @import("../agent/summary_attempt.zig");
 const session = agent.session;
 const live_state = @import("live_state.zig");
 const resources = @import("resources.zig");
@@ -713,19 +714,40 @@ const Running = struct {
 /// JSONL field installs this host; the ordinary prompt client is never used.
 /// The sink executes on the manual owner, must be bounded and not reenter
 /// this Server or the store. Host client allocations must be worker-safe.
-pub const ManualSummaryHost = struct {
-    client: ai.ModelClient,
-    timeout_ms: ?usize = null,
-    observation_sink: ?summary_model.ObservationSink = null,
+pub const ManualSummaryHost = summary_attempt.Host;
+pub const ManualSummaryAttempt = summary_attempt.Attempt;
+pub const ManualSummaryFactory = summary_attempt.Factory;
+pub const ManualSummaryControl = agent.compaction.summary_provider.AttemptControl;
+
+const ManualSource = union(enum) {
+    host: ManualSummaryHost,
+    factory: ManualSummaryFactory,
+
+    fn open(self: ManualSource, a: Allocator, io: Io, control: *ManualSummaryControl) !ManualSummaryAttempt {
+        return switch (self) {
+            .host => |host| .{ .host = host },
+            .factory => |factory| try factory.open(factory.context, a, io, control),
+        };
+    }
 };
 
 const ManualCompaction = struct {
-    const Control = agent.compaction.summary_provider.AttemptControl;
+    const Control = ManualSummaryControl;
     req: Request,
-    host: ManualSummaryHost,
+    attempt: ManualSummaryAttempt,
     before: u64,
     control: *Control,
     announced: bool = false,
+
+    fn adapter(self: ManualCompaction, a: Allocator, io: Io) summary_model.Adapter {
+        return .{
+            .allocator = a,
+            .client = self.attempt.host.client,
+            .attempt = self.control,
+            .observation_sink = self.attempt.host.observation_sink,
+            .manual_driver = .{ .io = io, .timeout_ms = self.attempt.host.timeout_ms },
+        };
+    }
 };
 /// Serialize notices from the input and agent threads without holding an
 /// inbox lock during stdout I/O. Intermediate rapid changes may coalesce;
@@ -799,6 +821,10 @@ pub const Server = struct {
     // executable can install one or use the main prompt's model implicitly.
     compaction_summary_provider: ?agent.compaction.summary_provider.Provider = null,
     manual_summary_host: ?ManualSummaryHost = null,
+    // Explicit per-attempt factory, preferred when both are installed. Open
+    // is non-invoking admission on the input owner; the returned client and
+    // receipt state are fresh and stay alive through the outer worker join.
+    manual_summary_factory: ?ManualSummaryFactory = null,
     test_request_output: TestRequestOutput = no_test_request_output,
 
     queue: agent.inbox.Inbox,
@@ -882,6 +908,7 @@ pub const Server = struct {
             defer {
                 self.worker = null;
                 self.shell_phase.store(.idle, .release);
+                if (self.current.?.manual) |manual| manual.attempt.release(self.live.gpa);
                 self.current.?.storage.deinit();
                 self.current = null;
             }
@@ -922,13 +949,7 @@ pub const Server = struct {
 
     fn runManualCompaction(self: *Server, manual: ManualCompaction, focus: []const u8) !void {
         const io = self.live.io;
-        var adapter: summary_model.Adapter = .{
-            .allocator = self.live.gpa,
-            .client = manual.host.client,
-            .attempt = manual.control,
-            .observation_sink = manual.host.observation_sink,
-            .manual_driver = .{ .io = io, .timeout_ms = manual.host.timeout_ms },
-        };
+        var adapter = manual.adapter(self.live.gpa, io);
         const summarizer = adapter.provider();
         defer summarizer.finishAttempt();
         // A failed start frame cannot admit a model invocation.
@@ -958,7 +979,7 @@ pub const Server = struct {
         }
     }
 
-    fn startManualCompaction(self: *Server, req: Request, focus: []const u8, before: u64, active: usize, host: ManualSummaryHost) !void {
+    fn startManualCompaction(self: *Server, req: Request, focus: []const u8, before: u64, active: usize, source: ManualSource) !void {
         const io = self.live.io;
         const sess = &self.store.session;
         std.debug.assert(self.concurrent and self.worker == null and self.current == null and !self.queue.busy());
@@ -974,8 +995,19 @@ pub const Server = struct {
             const name = try a.dupe(u8, sess.name);
             const path = if (self.store.path) |p| try a.dupe(u8, p) else null;
             const parent = if (sess.parent_session) |p| try a.dupe(u8, p) else null;
+            // Open only after the explicit request's cloned state fits. On
+            // open error no attempt is admitted, and no fallback is tried.
+            const attempt = try source.open(self.live.gpa, io, control);
+            const manual: ManualCompaction = .{ .req = owned_req, .attempt = attempt, .before = before, .control = control };
+            // If spawning fails, there is no worker to join. Finalize the
+            // not-invoked receipt and release before the guard is freed.
+            errdefer {
+                var adapter = manual.adapter(self.live.gpa, io);
+                adapter.provider().finishAttempt();
+                attempt.release(self.live.gpa);
+            }
             self.current = .{
-                .manual = .{ .req = owned_req, .host = host, .before = before, .control = control },
+                .manual = manual,
                 .storage = storage,
                 .prompt = owned_focus,
                 .images = &.{},
@@ -1767,8 +1799,11 @@ pub const Server = struct {
             // A valid explicit strategy and a trusted host callback are both
             // required; never silently fall back after a requested summary fails.
             const mode = try ManualCompactionMode.parse(obj);
-            const async_host = if (mode == .provider and self.concurrent) self.manual_summary_host else null;
-            const summarizer = if (async_host == null) try manualCompactionProvider(obj, self.compaction_summary_provider) else null;
+            const async_source: ?ManualSource = if (mode == .provider and self.concurrent)
+                if (self.manual_summary_factory) |factory| .{ .factory = factory } else if (self.manual_summary_host) |host| .{ .host = host } else null
+            else
+                null;
+            const summarizer = if (async_source == null) try manualCompactionProvider(obj, self.compaction_summary_provider) else null;
             const focus = if (obj.object.get("customInstructions")) |item| switch (item) {
                 .string => item.string,
                 else => return error.ExpectedString,
@@ -1776,7 +1811,7 @@ pub const Server = struct {
             const before = try sess.branchEntries(arena);
             if (before.len <= 7) return error.SessionTooShort;
             const usage = try self.live.agent_cfg.contextUsage(arena, sess);
-            if (async_host) |host| return self.startManualCompaction(req, focus, usage.tokens, before.len, host);
+            if (async_source) |source| return self.startManualCompaction(req, focus, usage.tokens, before.len, source);
             try req.emit(.{ .type = "compaction_start", .reason = "manual" });
             const result = blk: {
                 errdefer |err| req.emit(.{
