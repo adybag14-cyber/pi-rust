@@ -14,8 +14,10 @@ pub const cases = .{
     .{ "test_system_and_paired_terminal_palettes_preserve_explicit_overrides_and_plain_output", terminalAppearanceThemes },
     .{ "test_terminal_progress_is_only_for_opted_in_fullscreen_turns", terminalProgress },
     .{ "test_posix_fullscreen_terminal_progress_reload_preserves_startup_veto", reloadTerminalProgress },
+    .{ "test_posix_owned_new_session_resets_settled_program_status", newSessionProgramStatus },
     .{ "test_manual_terminal_program_status_is_structural_and_tty_only", manualProgramStatus },
     .{ "test_posix_owned_manual_compaction_reports_redacted_settled_status", manualCompactionProgramStatus },
+    .{ "test_posix_owned_resume_resets_status_only_for_original_native_session", resumeNativeOriginProgramStatus },
     .{ "test_picker_reports_only_opted_in_redacted_question_and_permission_states", pickerProgramStatus },
     .{ "test_usage_notices_report_known_cache_drop_and_local_compaction_only_in_opted_in_terminal", terminalUsageNotices },
     .{ "test_terminal_clipboard_copies_selected_visible_text_without_switching_branch", terminalClipboardCopy },
@@ -114,6 +116,7 @@ pub const cases = .{
     .{ "test_fullscreen_tree_filter_keys_are_scoped_to_the_view", treeFilterKeys },
     .{ "test_fullscreen_direct_tree_filters_toggle_back_to_default_without_selecting", directTreeFilterToggles },
     .{ "test_fullscreen_direct_tree_filters_replace_bindings_and_disable_cleanly", directTreeFilterBindings },
+    .{ "test_fullscreen_owned_tree_all_binding_toggles_default_without_switching", ownedTreeAllFilterToggle },
     .{ "test_posix_tree_default_and_user_toggles_preserve_query_and_focus", treeDefaultAndUserToggles },
     .{ "test_posix_owned_tree_query_restores_focus_without_selecting_or_copying", ownedTreeQueryRestoresFocus },
     .{ "test_fullscreen_tree_label_times_are_optional_and_not_searched", treeLabelTimes },
@@ -122,6 +125,7 @@ pub const cases = .{
     .{ "test_fullscreen_picker_motion_rebinds_in_tree_without_selecting", pickerMotionBindings },
     .{ "test_fullscreen_tree_label_edit_is_literal_and_keeps_the_branch", editableTreeLabels },
     .{ "test_fullscreen_tree_label_edit_rebinds_and_disables_on_filtered_rows", scopedTreeLabelEdit },
+    .{ "test_posix_owned_tree_current_assistant_selection_is_read_only", sameOwnedAssistantTreeTip },
     .{ "test_fullscreen_picker_commit_keys_require_a_visible_choice", pickerCommitKeys },
     .{ "test_fullscreen_tree_viewport_changes_page_distance_on_next_key", pickerResizes },
     .{ "test_fullscreen_literal_draft_reflows_at_real_viewport_changes", draftResizes },
@@ -1511,6 +1515,94 @@ fn directTreeFilterBindings(ctx: *Case) !void {
     try std.testing.expectEqual(@as(usize, 0), (try network.finish()).len);
 }
 
+fn ownedTreeAllFilterToggle(ctx: *Case) !void {
+    const Stage = @import("terminal_drive.zig").Stage;
+    const archive = "owned-tree-all-toggle.jsonl";
+    const profile_path = "agent/settings.json";
+    const source =
+        \\{"type":"header","id":"tree-all-toggle","cwd":".","tipId":"tip","next_seq":7}
+        \\{"type":"message","id":"root","parentId":null,"role":"user","content":"needle root question"}
+        \\{"type":"message","id":"peer","parentId":"root","role":"assistant","content":"needle side branch"}
+        \\{"type":"message","id":"parent","parentId":"root","role":"assistant","content":"needle active parent"}
+        \\{"type":"message","id":"needle-book","parentId":"parent","role":"custom","content":"UNPAINTED-TREE-ALL-FIXTURE","customType":"owned","display":false}
+        \\{"type":"message","id":"chosen","parentId":"parent","role":"user","content":"needle chosen question"}
+        \\{"type":"message","id":"tip","parentId":"chosen","role":"assistant","content":"active tail stays"}
+        \\
+    ;
+    const rebound_path = "tree-all-rebound.json";
+    const disabled_path = "tree-all-disabled.json";
+    const rebound_keys = "{\"app.tree.filter.all\":\"f7\"}";
+    const disabled_keys = "{\"app.tree.filter.all\":[]}";
+    try ctx.write(archive, source);
+    try ctx.write(rebound_path, rebound_keys);
+    try ctx.write(disabled_path, disabled_keys);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+    for ([_][]const u8{ "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "TMUX", "STY" }) |key| {
+        _ = ctx.env.swapRemove(key);
+    }
+
+    var network: Endpoint = undefined;
+    const address = try network.create(ctx, &.{});
+    defer network.destroy();
+    const ctrl_a = "\x01";
+    const f7 = "\x1b[18~";
+    const down = "\x1b[B";
+    const cancel = "\x03";
+    const finish = [_]Stage{
+        .{ .wait_for = .prompt, .keys = "/session\r" },
+        .{ .wait_for = .{ .saw = "session id=tree-all-toggle" }, .keys = "/quit\r" },
+    };
+    for ([_]struct { profile_bytes: []const u8, keys_path: ?[]const u8 = null, steps: []const Stage }{
+        .{ .profile_bytes = "{}", .steps = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[4/5] default Filter:" }, .keys = "needle" },
+            .{ .wait_for = .{ .saw = "[1/4] default Filter: needle" }, .keys = down },
+            .{ .wait_for = .{ .saw = "[2/4] default Filter: needle" }, .keys = ctrl_a },
+            .{ .wait_for = .{ .saw = "[2/5] all Filter: needle" }, .keys = ctrl_a },
+            .{ .wait_for = .{ .saw = "[2/4] default Filter: needle" }, .keys = cancel },
+        } },
+        .{ .profile_bytes = "{\"treeFilterMode\":\"all\"}", .keys_path = rebound_path, .steps = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[4/6] all Filter:" }, .keys = "needle" },
+            .{ .wait_for = .{ .saw = "[1/5] all Filter: needle" }, .keys = ctrl_a ++ down },
+            .{ .wait_for = .{ .saw = "[2/5] all Filter: needle" }, .keys = f7 },
+            .{ .wait_for = .{ .saw = "[2/4] default Filter: needle" }, .keys = f7 },
+            .{ .wait_for = .{ .saw = "[2/5] all Filter: needle" }, .keys = cancel },
+        } },
+        .{ .profile_bytes = "{\"treeFilterMode\":\"all\"}", .keys_path = disabled_path, .steps = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[4/6] all Filter:" }, .keys = "needle" },
+            .{ .wait_for = .{ .saw = "[1/5] all Filter: needle" }, .keys = ctrl_a ++ down },
+            .{ .wait_for = .{ .saw = "[2/5] all Filter: needle" }, .keys = f7 ++ down },
+            .{ .wait_for = .{ .saw = "[3/5] all Filter: needle" }, .keys = cancel },
+        } },
+    }) |scenario| {
+        try ctx.write(profile_path, scenario.profile_bytes);
+        const stages = try std.mem.concat(ctx.a, Stage, &.{ scenario.steps, &finish });
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .fixture_url = address,
+            .flags = if (scenario.keys_path) |map| &.{ "--no-tools", "--keybindings", map } else &.{"--no-tools"},
+            .timeout_ms = 16000,
+            .stages = stages,
+        }));
+        try Case.contains(output, "session id=tree-all-toggle");
+        try Case.contains(output, "tip=tip");
+        try Case.absent(output, "Branch selected.");
+        try Case.absent(output, "UNPAINTED-TREE-ALL-FIXTURE");
+        if (scenario.keys_path != null and Case.eql(scenario.keys_path.?, disabled_path))
+            try Case.absent(output, "default Filter:");
+        try std.testing.expectEqualStrings(source, try ctx.read(archive));
+        try std.testing.expectEqualStrings(scenario.profile_bytes, try ctx.read(profile_path));
+    }
+    try std.testing.expectEqualStrings(rebound_keys, try ctx.read(rebound_path));
+    try std.testing.expectEqualStrings(disabled_keys, try ctx.read(disabled_path));
+    try std.testing.expectEqual(@as(usize, 0), (try network.finish()).len);
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+}
+
 fn treeDefaultAndUserToggles(ctx: *Case) !void {
     // This case proves complete raw original rows and focus, not just a
     // filter heading. ConPTY may omit unchanged cells in a display delta.
@@ -2236,6 +2328,76 @@ fn scopedTreeLabelEdit(ctx: *Case) !void {
     try t.expectEqualStrings(aliases, try ctx.read("tree-label-aliases.json"));
     try t.expectEqualStrings(disabled, try ctx.read("tree-label-disabled.json"));
     try t.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+}
+
+fn sameOwnedAssistantTreeTip(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const archive = "tree-owned-current-tip.jsonl";
+    const profile = "agent/settings.json";
+    const profile_bytes = "{\"treeFilterMode\":\"all\",\"doubleEscapeAction\":\"tree\"}";
+    // The native writer compacts this legal spacing. Byte equality here
+    // distinguishes a genuine no-op from selecting and saving the same tip.
+    const spaced =
+        \\{ "type": "header", "id": "tree-same-tip-owner", "cwd": ".", "tipId": "current", "next_seq": 4 }
+        \\{ "type": "message", "id": "root", "parentId": null, "role": "user", "content": "fictional tree root" }
+        \\{ "type": "message", "id": "sibling", "parentId": "root", "role": "assistant", "content": "distinct sibling choice" }
+        \\{ "type": "message", "id": "current", "parentId": "root", "role": "assistant", "content": "current assistant choice" }
+        \\
+    ;
+    try ctx.write(archive, spaced);
+    try ctx.write(profile, profile_bytes);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+    try ctx.env.put("PI_TUI_ESC_TIMEOUT", "35");
+    var network: Endpoint = undefined;
+    const address = try network.create(ctx, &.{});
+    defer network.destroy();
+
+    const receipt = "session id=tree-same-tip-owner ";
+    for ([_][]const u8{ "/tree\r", "\x1b\x1b" }) |start| {
+        const unchanged = try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .fixture_url = address,
+            .flags = &.{"--no-tools"},
+            .timeout_ms = 16000,
+            .stages = &.{
+                .{ .keys = start },
+                .{ .wait_for = .{ .saw = "Select branch tip" }, .keys = "current assistant choice" },
+                .{ .wait_for = .{ .saw = "[1/1] all Filter: current assistant choice" }, .keys = "\r" },
+                .{ .wait_for = .{ .saw = "Already at this point" }, .keys = "/session\r" },
+                .{ .wait_for = .{ .saw = receipt }, .keys = "/quit\r" },
+            },
+        }));
+        try Case.contains(unchanged, "tip=current");
+        try Case.absent(unchanged, "Branch selected.");
+        try std.testing.expectEqualStrings(spaced, try ctx.read(archive));
+    }
+
+    const switched = try checkTerm(try terminal.run(ctx, .{
+        .session = archive,
+        .fixture_url = address,
+        .flags = &.{"--no-tools"},
+        .timeout_ms = 16000,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "Select branch tip" }, .keys = "distinct sibling choice" },
+            .{ .wait_for = .{ .saw = "[1/1] all Filter: distinct sibling choice" }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "Branch selected." }, .keys = "/session\r" },
+            .{ .wait_for = .{ .saw = receipt }, .keys = "/quit\r" },
+        },
+    }));
+    try Case.contains(switched, "tip=sibling");
+    try Case.absent(switched, "Already at this point");
+    const persisted = try ctx.read(archive);
+    try std.testing.expect(!Case.eql(spaced, persisted));
+    const records = try ctx.jsonLines(persisted);
+    try std.testing.expectEqualStrings("sibling", try Case.text(records[0], "tipId"));
+    try Case.contains(persisted, "current assistant choice");
+    try std.testing.expectEqualStrings(profile_bytes, try ctx.read(profile));
+    try std.testing.expectEqual(@as(usize, 0), (try network.finish()).len);
+    try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn pickerCommitKeys(ctx: *Case) !void {
@@ -3937,6 +4099,174 @@ fn reloadCollapseChangelog(ctx: *Case) !void {
     try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
+fn resumeNativeOriginProgramStatus(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const Stage = @import("terminal_drive.zig").Stage;
+    const NativeHeader = struct {
+        type: []const u8 = "header",
+        id: []const u8,
+        name: []const u8,
+        cwd: []const u8,
+        next_seq: usize = 1,
+    };
+    const ForeignHeader = struct {
+        type: []const u8 = "session",
+        version: usize = 3,
+        id: []const u8,
+        name: []const u8,
+        cwd: []const u8,
+    };
+    const native_path = "sessions/status-native-target.jsonl";
+    const native_id = "status-native-target";
+    const foreign_direct_path = "sessions/status-pi-direct.jsonl";
+    const foreign_direct_id = "status-pi-direct";
+    const foreign_picker_path = "sessions/status-pi-picker.jsonl";
+    const foreign_picker_id = "status-pi-picker";
+    const native_row =
+        \\{ "type": "message", "id": "native-tip", "parentId": null, "role": "user", "content": "native saved target" }
+    ;
+    const foreign_row =
+        \\{ "type": "message", "id": "foreign-tip", "parentId": null, "message": {"role": "user", "content": "original foreign saved target"} }
+    ;
+    const native_head = try std.json.Stringify.valueAlloc(ctx.a, NativeHeader{
+        .id = native_id,
+        .name = native_id,
+        .cwd = ctx.root,
+        .next_seq = 2,
+    }, .{});
+    const direct_head = try std.json.Stringify.valueAlloc(ctx.a, ForeignHeader{
+        .id = foreign_direct_id,
+        .name = foreign_direct_id,
+        .cwd = ctx.root,
+    }, .{});
+    const picker_head = try std.json.Stringify.valueAlloc(ctx.a, ForeignHeader{
+        .id = foreign_picker_id,
+        .name = foreign_picker_id,
+        .cwd = ctx.root,
+    }, .{});
+    const native_bytes = try std.fmt.allocPrint(ctx.a, "{s}\n{s}\n", .{ native_head, native_row });
+    const foreign_direct_bytes = try std.fmt.allocPrint(ctx.a, "{s}\n{s}\n", .{ direct_head, foreign_row });
+    const foreign_picker_bytes = try std.fmt.allocPrint(ctx.a, "{s}\n{s}\n", .{ picker_head, foreign_row });
+    try ctx.write(native_path, native_bytes);
+    try ctx.write(foreign_direct_path, foreign_direct_bytes);
+    try ctx.write(foreign_picker_path, foreign_picker_bytes);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const prefix = "\x1b]7501;";
+    const idle = "\x1b]7501;state=idle:app=pi\x1b\\";
+    const working = "\x1b]7501;state=working:app=pi\x1b\\";
+    const done = "\x1b]7501;state=done:app=pi\x1b\\";
+    const clear = "\x1b]7501;state=clear:app=pi\x1b\\";
+    const draft = "private settled resume source prompt";
+    const answer = "private settled resume source reply";
+    const Route = enum { direct_id, direct_path, picker_native, direct_foreign, picker_foreign, direct_same, picker_same, picker_cancel, missing, disabled };
+    for ([_]Route{ .direct_id, .direct_path, .picker_native, .direct_foreign, .picker_foreign, .direct_same, .picker_same, .picker_cancel, .missing, .disabled }, 0..) |route, i| {
+        const origin_id = try std.fmt.allocPrint(ctx.a, "status-resume-origin-{d}", .{i});
+        const origin_path = try std.fmt.allocPrint(ctx.a, "sessions/{s}.jsonl", .{origin_id});
+        const origin_header = try std.json.Stringify.valueAlloc(ctx.a, NativeHeader{
+            .id = origin_id,
+            .name = origin_id,
+            .cwd = ctx.root,
+        }, .{});
+        try ctx.write(origin_path, try std.fmt.allocPrint(ctx.a, "{s}\n", .{origin_header}));
+        const before_files = (try ctx.sessionFiles()).len;
+        try ctx.answers(&.{answer});
+        const enabled = route != .disabled;
+        try ctx.env.put("PI_PROGRAM_STATUS", if (enabled) "1" else "0");
+        var stages: [6]Stage = undefined;
+        stages[0] = .{ .keys = draft ++ "\r" };
+        const uses_picker = switch (route) {
+            .picker_native, .picker_foreign, .picker_same, .picker_cancel => true,
+            else => false,
+        };
+        const stage_count: usize = if (uses_picker) count: {
+            stages[1] = .{ .wait_for = .prompt, .keys = "/resume\r" };
+            if (route == .picker_cancel) {
+                stages[2] = .{ .wait_for = .{ .saw = "Resume a saved session" }, .keys = "\x03" };
+                stages[3] = .{ .wait_for = .prompt, .keys = "/session\r" };
+                stages[4] = .{ .wait_for = .{ .saw = "session id=" }, .keys = "/quit\r" };
+                break :count 5;
+            }
+            const query = switch (route) {
+                .picker_native => native_id,
+                .picker_foreign => foreign_picker_id,
+                .picker_same => origin_id,
+                else => unreachable,
+            };
+            stages[2] = .{ .wait_for = .{ .saw = "Resume a saved session" }, .keys = query };
+            stages[3] = .{ .wait_for = .{ .saw = try std.fmt.allocPrint(ctx.a, "Filter: {s}", .{query}) }, .keys = "\r" };
+            stages[4] = .{ .wait_for = .{ .saw = "Session resumed." }, .keys = "/session\r" };
+            stages[5] = .{ .wait_for = .{ .saw = "session id=" }, .keys = "/quit\r" };
+            break :count 6;
+        } else count: {
+            const command: []const u8 = switch (route) {
+                .direct_id, .disabled => "/resume " ++ native_id ++ "\r",
+                .direct_path => "/resume " ++ native_path ++ "\r",
+                .direct_foreign => "/resume " ++ foreign_direct_path ++ "\r",
+                .direct_same => try std.fmt.allocPrint(ctx.a, "/resume {s}\r", .{origin_id}),
+                .missing => "/resume missing-status-session.jsonl\r",
+                else => unreachable,
+            };
+            stages[1] = .{ .wait_for = .prompt, .keys = command };
+            stages[2] = .{ .wait_for = .{ .saw = if (route == .missing) "FileNotFound" else "Session resumed." }, .keys = "/session\r" };
+            stages[3] = .{ .wait_for = .{ .saw = "session id=" }, .keys = "/quit\r" };
+            break :count 4;
+        };
+        const output = try checkTerm(try terminal.run(ctx, .{ .session = origin_path, .flags = &.{"--no-tools"}, .stages = stages[0..stage_count] }));
+        try Case.contains(output, answer);
+        const native_target = route == .direct_id or route == .direct_path or route == .picker_native or route == .disabled;
+        const converted = route == .direct_foreign or route == .picker_foreign;
+        const info = std.mem.indexOf(u8, output, "session id=") orelse return error.MissingFixture;
+        const id_start = info + "session id=".len;
+        const id_end = id_start + (std.mem.indexOfScalar(u8, output[id_start..], ' ') orelse return error.MissingFixture);
+        const active_id = output[id_start..id_end];
+        if (native_target) {
+            try t.expectEqualStrings(native_id, active_id);
+            try Case.contains(output[info..], "messages=1 tip=native-tip");
+        } else if (converted) {
+            try t.expectEqual(@as(usize, 36), active_id.len);
+            try t.expect(!std.mem.eql(u8, active_id, origin_id) and !std.mem.eql(u8, active_id, foreign_direct_id) and !std.mem.eql(u8, active_id, foreign_picker_id));
+            for (active_id, 0..) |ch, j| {
+                if (j == 8 or j == 13 or j == 18 or j == 23) {
+                    try t.expectEqual(@as(u8, '-'), ch);
+                } else try t.expect((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'));
+            }
+            try Case.contains(output[info..], "messages=1 tip=foreign-tip");
+        } else {
+            try t.expectEqualStrings(origin_id, active_id);
+            try Case.contains(output[info..], "messages=2");
+        }
+        try ctx.expectUsers(origin_path, &.{draft});
+        try Case.contains(try ctx.read(origin_path), answer);
+        try t.expectEqualStrings(native_bytes, try ctx.read(native_path));
+        try t.expectEqualStrings(foreign_direct_bytes, try ctx.read(foreign_direct_path));
+        try t.expectEqualStrings(foreign_picker_bytes, try ctx.read(foreign_picker_path));
+        try t.expectEqual(before_files + @as(usize, @intFromBool(converted)), (try ctx.sessionFiles()).len);
+        if (!enabled) {
+            try Case.absent(output, prefix);
+        } else {
+            const opened = std.mem.indexOf(u8, output, idle) orelse return error.MissingFixture;
+            const began = std.mem.indexOfPos(u8, output, opened + idle.len, working) orelse return error.MissingFixture;
+            const settled = std.mem.indexOfPos(u8, output, began + working.len, done) orelse return error.MissingFixture;
+            const finished = std.mem.indexOfPos(u8, output, info, clear) orelse return error.MissingFixture;
+            try t.expect(opened < began and began < settled and settled < info and info < finished);
+            if (native_target) {
+                const notice = std.mem.indexOfPos(u8, output, settled + done.len, "Session resumed.") orelse return error.MissingFixture;
+                const reset = std.mem.indexOfPos(u8, output, notice, idle) orelse return error.MissingFixture;
+                try t.expect(settled < notice and notice < reset and reset < info);
+                try t.expectEqual(@as(usize, 5), std.mem.count(u8, output, prefix));
+            } else {
+                try t.expect(std.mem.indexOfPos(u8, output, settled + done.len, idle) == null);
+                try t.expectEqual(@as(usize, 4), std.mem.count(u8, output, prefix));
+            }
+            try Case.absent(output, ":msg=");
+            try Case.absent(output, ":title=");
+            try Case.absent(output, "\x1b]7501;?");
+        }
+    }
+}
+
 fn pickerProgramStatus(ctx: *Case) !void {
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
@@ -3971,6 +4301,100 @@ fn pickerProgramStatus(ctx: *Case) !void {
             try Case.absent(output, ":title=");
             try Case.absent(output, "\x1b]7501;?");
         }
+    }
+}
+
+fn newSessionProgramStatus(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const archive = "owned-status-new.jsonl";
+    const original_id = "owned-status-old";
+    const Header = struct {
+        type: []const u8 = "header",
+        id: []const u8 = original_id,
+        cwd: []const u8,
+        next_seq: usize = 1,
+    };
+    const header = try std.json.Stringify.valueAlloc(ctx.a, Header{ .cwd = ctx.root }, .{});
+    try ctx.write(archive, try std.fmt.allocPrint(ctx.a, "{s}\n", .{header}));
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_PROGRAM_STATUS", "1");
+    const prefix = "\x1b]7501;";
+    const idle = "\x1b]7501;state=idle:app=pi\x1b\\";
+    const working = "\x1b]7501;state=working:app=pi\x1b\\";
+    const done = "\x1b]7501;state=done:app=pi\x1b\\";
+    const clear = "\x1b]7501;state=clear:app=pi\x1b\\";
+    const draft = "private settled old session draft";
+    const answer = "private settled old session response";
+    const before_files = (try ctx.sessionFiles()).len;
+    try ctx.answers(&.{answer});
+    const stages: []const @import("terminal_drive.zig").Stage = &.{
+        .{ .keys = draft ++ "\r" },
+        .{ .wait_for = .prompt, .keys = "/new\r" },
+        .{ .wait_for = .{ .saw = "Started new session." }, .keys = "/session\r" },
+        .{ .wait_for = .{ .saw = "session id=" }, .keys = "/quit\r" },
+    };
+    const output = try checkTerm(try terminal.run(ctx, .{ .session = archive, .stages = stages, .flags = &.{"--no-tools"} }));
+    try Case.contains(output, answer);
+    const start = std.mem.indexOf(u8, output, idle) orelse return error.MissingFixture;
+    const began = std.mem.indexOfPos(u8, output, start + idle.len, working) orelse return error.MissingFixture;
+    const settled = std.mem.indexOfPos(u8, output, began + working.len, done) orelse return error.MissingFixture;
+    const navigation = std.mem.indexOfPos(u8, output, settled + done.len, "Started new session.") orelse return error.MissingFixture;
+    const reset = std.mem.indexOfPos(u8, output, navigation, idle) orelse return error.MissingFixture;
+    const info = std.mem.indexOfPos(u8, output, reset + idle.len, "session id=") orelse return error.MissingFixture;
+    const finished = std.mem.indexOfPos(u8, output, info, clear) orelse return error.MissingFixture;
+    try t.expect(start < began and began < settled and settled < navigation and navigation < reset and reset < info and info < finished);
+    try t.expectEqual(@as(usize, 5), std.mem.count(u8, output, prefix));
+    const Witness = struct {
+        fn fresh(text: []const u8) !void {
+            const report = std.mem.indexOf(u8, text, "session id=") orelse return error.MissingFixture;
+            const first = report + "session id=".len;
+            const last = first + (std.mem.indexOfScalar(u8, text[first..], ' ') orelse return error.MissingFixture);
+            const id = text[first..last];
+            // The existing native generator emits a UUID. No ID is sent in OSC.
+            try t.expectEqual(@as(usize, 36), id.len);
+            try t.expect(!std.mem.eql(u8, original_id, id));
+            for (id, 0..) |ch, i| {
+                if (i == 8 or i == 13 or i == 18 or i == 23) {
+                    try t.expectEqual(@as(u8, '-'), ch);
+                } else try t.expect((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'));
+            }
+            try Case.contains(text[report..], "messages=0 tip=none");
+            try Case.absent(text, ":msg=");
+            try Case.absent(text, ":title=");
+        }
+    };
+    try Witness.fresh(output);
+    try ctx.expectUsers(archive, &.{draft});
+    const committed = try ctx.read(archive);
+    try Case.contains(committed, answer);
+    try t.expectEqual(before_files, (try ctx.sessionFiles()).len);
+
+    // Independently prove a clean saved archive's exact bytes survive /new,
+    // including fresh navigation when no new provider turn was requested.
+    for ([_]bool{ true, false }) |enabled| {
+        try ctx.env.put("PI_PROGRAM_STATUS", if (enabled) "1" else "0");
+        const clean = try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .flags = &.{"--no-tools"},
+            .stages = &.{
+                .{ .keys = "/new\r" },
+                .{ .wait_for = .{ .saw = "Started new session." }, .keys = "/session\r" },
+                .{ .wait_for = .{ .saw = "session id=" }, .keys = "/quit\r" },
+            },
+        }));
+        try Witness.fresh(clean);
+        try t.expectEqualStrings(committed, try ctx.read(archive));
+        try t.expectEqual(before_files, (try ctx.sessionFiles()).len);
+        if (enabled) {
+            const notice = std.mem.indexOf(u8, clean, "Started new session.") orelse return error.MissingFixture;
+            const fresh_idle = std.mem.indexOfPos(u8, clean, notice, idle) orelse return error.MissingFixture;
+            const report = std.mem.indexOfPos(u8, clean, fresh_idle + idle.len, "session id=") orelse return error.MissingFixture;
+            const cleared = std.mem.indexOfPos(u8, clean, report, clear) orelse return error.MissingFixture;
+            try t.expect(notice < fresh_idle and fresh_idle < report and report < cleared);
+            try t.expectEqual(@as(usize, 3), std.mem.count(u8, clean, prefix));
+        } else try Case.absent(clean, prefix);
     }
 }
 

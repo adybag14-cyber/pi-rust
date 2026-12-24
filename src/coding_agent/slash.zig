@@ -388,6 +388,15 @@ test "local export consumes one literal path and refuses ambiguous syntax" {
 }
 
 pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
+    return handleImpl(ctx, line, null);
+}
+
+pub fn handleWithNativeResumeOrigin(ctx: SlashContext, line: []const u8, native_origin: *bool) !SlashResult {
+    native_origin.* = false;
+    return handleImpl(ctx, line, native_origin);
+}
+
+fn handleImpl(ctx: SlashContext, line: []const u8, native_origin: ?*bool) !SlashResult {
     if (line.len == 0 or line[0] != '/') return .not_command;
 
     if (treeReviewCommand(line)) |review| {
@@ -890,7 +899,8 @@ pub fn handle(ctx: SlashContext, line: []const u8) !SlashResult {
     if (std.mem.eql(u8, cmd, "resume")) {
         if (arg.len > 0) {
             const store = ctx.store orelse return error.NoSessionStore;
-            store.resumeSession(ctx.io, arg) catch |err| {
+            const resumed = if (native_origin) |receipt| store.resumeSessionWithNativeOrigin(ctx.io, arg, receipt) else store.resumeSession(ctx.io, arg);
+            resumed catch |err| {
                 try tui_render.printLine(ctx.io, @errorName(err));
                 return .handled;
             };
@@ -988,6 +998,95 @@ test "slash session new model quit drive real session state" {
     try std.testing.expectEqual(@as(usize, 0), sess.entries.items.len);
     try std.testing.expect((try handle(ctx, "/quit")) == .quit);
     try std.testing.expect((try handle(ctx, "not a slash")) == .not_command);
+}
+
+test "dirty stale source save refuses native resume and new without a navigation receipt" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    tui_render.setSilent(true);
+    defer tui_render.setSilent(false);
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &path_buf);
+    const tmp_path = path_buf[0..n];
+    const dir = std.Io.Dir.cwd();
+
+    var store = try session_mod.Store.open(gpa, io, tmp_path, tmp_path, .{ .session_id = "failed-save-origin" });
+    defer store.deinit();
+    _ = try store.session.appendMessage(null, "user", "owned source row", null, null);
+    try store.save(io);
+    const source_path = try gpa.dupe(u8, store.path.?);
+    defer gpa.free(source_path);
+    const source_tip = try gpa.dupe(u8, store.session.lastEntryId().?);
+    defer gpa.free(source_tip);
+    const source_digest = store.session.saved_hash;
+    try t.expect(source_digest != null);
+
+    var target = try session_mod.Store.open(gpa, io, tmp_path, tmp_path, .{ .session_id = "failed-save-target" });
+    defer target.deinit();
+    _ = try target.session.appendMessage(null, "assistant", "native target row", null, null);
+    try target.save(io);
+    const target_path = try gpa.dupe(u8, target.path.?);
+    defer gpa.free(target_path);
+    const target_bytes = try dir.readFileAlloc(io, target_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(target_bytes);
+    const source_bytes = try dir.readFileAlloc(io, source_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(source_bytes);
+
+    try store.session.setName("unsaved source title");
+    const changed = try std.mem.concat(gpa, u8, &.{ source_bytes, "\n" });
+    defer gpa.free(changed);
+    try dir.writeFile(io, .{ .sub_path = source_path, .data = changed });
+    try t.expectError(error.SessionChanged, store.ensureCurrent(io));
+
+    var model: ?[]const u8 = null;
+    var provider: ?[]const u8 = null;
+    const ctx = SlashContext{
+        .gpa = gpa,
+        .io = io,
+        .cwd = tmp_path,
+        .sess = &store.session,
+        .store = &store,
+        .session_dir = tmp_path,
+        .agent_dir = null,
+        .model = &model,
+        .provider = &provider,
+        .settings_text = "",
+        .local_fullscreen = true,
+        .local_transcript_viewport = true,
+        .program_status = .{ .io = io, .enabled = true },
+    };
+
+    var native_origin = true;
+    try t.expectEqual(SlashResult.handled, try handleWithNativeResumeOrigin(ctx, "/resume failed-save-target", &native_origin));
+    try t.expect(!native_origin);
+    try t.expectEqualStrings("failed-save-origin", store.session.id);
+
+    native_origin = true;
+    try t.expectError(error.SessionChanged, store.resumeListedWithNativeOrigin(io, target_path, tmp_path, &native_origin));
+    try t.expect(!native_origin);
+    try t.expectEqualStrings("failed-save-origin", store.session.id);
+
+    try t.expectError(error.SessionChanged, handle(ctx, "/new"));
+    try t.expectEqualStrings("failed-save-origin", store.session.id);
+    try t.expectEqualStrings(source_path, store.path.?);
+    try t.expectEqualStrings(source_tip, store.session.lastEntryId().?);
+    try t.expectEqualStrings("unsaved source title", store.session.name);
+    try t.expect(store.session.dirty and store.exists);
+    try t.expectEqualDeep(source_digest, store.session.saved_hash);
+
+    const source_after = try dir.readFileAlloc(io, source_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(source_after);
+    const target_after = try dir.readFileAlloc(io, target_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(target_after);
+    try t.expectEqualStrings(changed, source_after);
+    try t.expectEqualStrings(target_bytes, target_after);
+    const rows = try session_mod.listSessions(gpa, io, tmp_path);
+    defer session_mod.freeSessions(gpa, rows);
+    try t.expectEqual(@as(usize, 2), rows.len);
 }
 
 test "handle /reload applies AGENTS.md into live agent_cfg" {

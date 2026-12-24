@@ -437,6 +437,44 @@ test "terminal browse cannot reach beyond its active record budget" {
     try t.expect(view.partial and view.rows.len == 0 and view.labels.len == 0);
 }
 
+test "owned current assistant tree tip refuses an actual stale saved file" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(t.io, &dir_buf)];
+
+    var observed = try session.Store.open(a, t.io, dir, dir, .{ .session_id = "tree-current-tip" });
+    defer observed.deinit();
+    const root = try observed.session.appendMessage(null, "user", "fictional owned root", null, null);
+    const tip = try observed.session.appendMessage(root, "assistant", "fictional current assistant", null, null);
+    try observed.save(t.io);
+    const chosen = observed.session.entry(tip).?;
+    const selection = observed.session.original_usage.selected;
+    const saved_hash = observed.session.saved_hash;
+    try t.expect(try keepCurrentAssistantTreeTip(&observed, t.io, &observed.session, chosen));
+    try t.expect(!try keepCurrentAssistantTreeTip(&observed, t.io, &observed.session, observed.session.entry(root).?));
+
+    var second = try session.Store.open(a, t.io, dir, dir, .{ .session_id = "tree-current-tip" });
+    defer second.deinit();
+    const next = try second.session.appendMessage(tip, "user", "fictional separately saved replacement", null, null);
+    try second.save(t.io);
+    const name = std.fs.path.basename(observed.path.?);
+    const newer = try tmp.dir.readFileAlloc(t.io, name, a, .limited(64 * 1024));
+    defer a.free(newer);
+
+    try t.expectError(error.SessionChanged, keepCurrentAssistantTreeTip(&observed, t.io, &observed.session, chosen));
+    const after = try tmp.dir.readFileAlloc(t.io, name, a, .limited(64 * 1024));
+    defer a.free(after);
+    try t.expectEqualStrings(newer, after);
+    try t.expectEqualStrings(next, second.session.lastEntryId().?);
+    try t.expectEqualStrings(tip, observed.session.lastEntryId().?);
+    try t.expectEqualDeep(selection, observed.session.original_usage.selected);
+    try t.expectEqualDeep(saved_hash, observed.session.saved_hash);
+    try t.expect(!observed.session.dirty);
+}
+
 test "transcript browse paint caps graphemes without losing old search labels or row identities" {
     const t = std.testing;
     const gpa = t.allocator;
@@ -481,6 +519,15 @@ test "transcript browse paint caps graphemes without losing old search labels or
     const flattened_join = ("z" ** (browse_preview_bytes - 3)) ++ "\r\u{0301}\u{0301}";
     const flattened_label = try browsePreview(a, flattened_join);
     try t.expectEqual(flattened_label.len, browsePreviewPaintEnd(flattened_join, flattened_label));
+}
+
+fn keepCurrentAssistantTreeTip(store: *const session.Store, io: Io, sess: *const session.Session, chosen: *const session.SessionEntry) !bool {
+    if (sess != &store.session or !store.exists or store.path == null or sess.dirty or sess.foreign_source or
+        chosen.kind != .message or !eq(chosen.role, "assistant")) return false;
+    const tip = sess.lastEntryId() orelse return false;
+    if (!eq(tip, chosen.id)) return false;
+    try store.ensureCurrent(io);
+    return true;
 }
 
 fn treeRowText(a: std.mem.Allocator, row: tree_project.Row, e: session.SessionEntry, row_index: usize, selected: usize, label: ?[]const u8) ![]u8 {
@@ -756,7 +803,7 @@ pub fn dispatchOwnedChooser(ctx: slash.SlashContext, reader: *Io.Reader, action:
         .tree => "/tree",
         .fork => "/fork",
     };
-    const result = try dispatchImpl(ctx, reader, command, &cancelled);
+    const result = try dispatchImpl(ctx, reader, command, &cancelled, null);
     if (cancelled) {
         std.debug.assert(result == .handled);
         return .cancelled;
@@ -765,10 +812,15 @@ pub fn dispatchOwnedChooser(ctx: slash.SlashContext, reader: *Io.Reader, action:
 }
 
 pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8) !Result {
-    return dispatchImpl(ctx, reader, command, null);
+    return dispatchImpl(ctx, reader, command, null, null);
 }
 
-fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8, cancelled: ?*bool) !Result {
+pub fn dispatchWithNativeResumeOrigin(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8, native_origin: *bool) !Result {
+    native_origin.* = false;
+    return dispatchImpl(ctx, reader, command, null, native_origin);
+}
+
+fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8, cancelled: ?*bool, native_origin: ?*bool) !Result {
     if (slash.treeReviewCommand(command)) |request| {
         if (request.kind == .summary) return showLocalBranchSummary(ctx, reader, request.target);
         try slash.showTreePreview(ctx, request.target);
@@ -936,7 +988,9 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
         else
             null;
         const choice = try savedSessionWithTitles(ctx.gpa, ctx.io, reader, rows, &hints, keys, profileMoves(ctx), title_scope) orelse return .handled;
-        try store.resumeListed(ctx.io, rows[choice].path, ctx.cwd);
+        if (native_origin) |receipt| {
+            try store.resumeListedWithNativeOrigin(ctx.io, rows[choice].path, ctx.cwd, receipt);
+        } else try store.resumeListed(ctx.io, rows[choice].path, ctx.cwd);
         try render.printLine(ctx.io, "Session resumed.");
         return .{ .switched = null };
     }
@@ -991,6 +1045,7 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
         const chosen = try selectTracked(ctx, reader, "Select branch tip", labels, view.selected, layout, .{
             .tree = tree_keys,
             .direct_tree_filter_toggles = true,
+            .owned_tree_all_toggle = cancelled == null and ctx.local_fullscreen and ctx.local_transcript_viewport and ctx.sess == &store.session,
             .moves = profileMoves(ctx),
             .tree_copy = copy,
             .editable_tree = if (edit_enabled) .{
@@ -1008,8 +1063,14 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             try slash.requestTerminalCopy(ctx, if (visible_message) chosen_entry.content else "");
             return .handled;
         }
-        try store.selectLeaf(ctx.io, chosen_entry.id);
-        try render.printLine(ctx.io, "Branch selected.");
+        if (cancelled == null and ctx.local_fullscreen and ctx.local_transcript_viewport and
+            try keepCurrentAssistantTreeTip(store, ctx.io, ctx.sess, chosen_entry))
+        {
+            try render.printLine(ctx.io, "Already at this point");
+        } else {
+            try store.selectLeaf(ctx.io, chosen_entry.id);
+            try render.printLine(ctx.io, "Branch selected.");
+        }
         return .{ .switched = null };
     }
 

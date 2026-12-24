@@ -221,6 +221,47 @@ fn writeTightSummary(writer: *std.Io.Writer, older: []const *const Entry, limit:
             };
         }
     }
+    if (focus.count != 0 and (best == null or !best.?.keeps_term)) {
+        // A complete term at a row edge may need only one ellipsis. Keep
+        // every successful old excerpt and spend only the emitted framing.
+        for (older, 0..) |entry, i| {
+            if (!summaryEligible(entry)) continue;
+            const overhead = entry.role.len +| 8; // One ellipsis, role and line delimiters.
+            if (room <= overhead) continue;
+            const width = @min(200, room - overhead);
+            if (entry.content.len <= width) continue;
+            const hit = focus.match(entry.content, i);
+            if (hit.score == 0) continue;
+            if (best) |prior| {
+                if (prior.keeps_term and hit.score < prior.hit.score) continue;
+            }
+
+            var suffix_start = entry.content.len - width;
+            while (suffix_start < entry.content.len and entry.content[suffix_start] & 0xc0 == 0x80) suffix_start += 1;
+            const candidates = [_]struct { part: Excerpt, start: usize }{
+                .{ .part = snippet(entry.content, 0, width), .start = 0 },
+                .{ .part = .{ .content = entry.content[suffix_start..], .leading = true, .trailing = false }, .start = suffix_start },
+            };
+            var selected: ?Excerpt = null;
+            // Respect the original admitted focus term order and prefix,
+            // even when a long row has an attractive uncharged suffix.
+            terms: for (focus.terms[0..focus.count]) |term| {
+                for (candidates) |candidate| {
+                    const part = candidate.part;
+                    if (part.content.len == 0 or part.leading == part.trailing or !std.unicode.utf8ValidateSlice(part.content)) continue;
+                    const admitted = @min(part.content.len, 32768 -| candidate.start);
+                    if (std.ascii.findIgnoreCase(part.content[0..admitted], term) == null) continue;
+                    selected = part;
+                    break :terms;
+                }
+            }
+            if (selected) |part| best = .{
+                .excerpt = part,
+                .hit = hit,
+                .keeps_term = true,
+            };
+        }
+    }
     const chosen = best orelse return false;
     var bounded: SummaryWriter = .{ .sink = writer, .remaining = limit };
     try bounded.write(&.{ summary_header, tight_summary_notice });
@@ -1067,6 +1108,131 @@ test "public local compaction preserves an exactly fitting whole UTF-8 focus row
     try t.expectEqualStrings(keyword ++ "x", protected.entries.items[2].content);
     try t.expectEqualStrings(keyword ++ "y", protected.entries.items[3].content);
     try t.expectEqualStrings(keyword, protected.entries.items[4].content);
+}
+
+test "public local compaction retains one-sided UTF-8 focus at actual ellipsis cost" {
+    const t = std.testing;
+    const a = t.allocator;
+    const keyword = "東京";
+    const filler = "x" ** 200;
+    const Seed = struct { role: []const u8, content: []const u8 };
+
+    for ([_]bool{ false, true }) |suffix| {
+        const content = if (suffix) filler ++ keyword else keyword ++ filler;
+        const originals = [_]Seed{
+            .{ .role = "user", .content = content },
+            .{ .role = "system", .content = "ignored archived system fixture" },
+            .{ .role = "user", .content = "kept question" },
+            .{ .role = "assistant", .content = "kept answer" },
+        };
+        for (123..128) |cap| {
+            var sess = try session_mod.Session.init(a, "one-sided-focus", ".");
+            defer sess.deinit();
+            for (originals) |row| {
+                _ = try sess.appendMessage(sess.lastEntryId(), row.role, row.content, null, null);
+            }
+            const prior_tip = try a.dupe(u8, sess.lastEntryId().?);
+            defer a.free(prior_tip);
+            const opts: CompactOptions = .{ .keep_recent = 2, .focus = keyword, .max_summary_bytes = cap };
+            const plan = try preview(&sess, opts);
+            try t.expectEqual(@as(usize, originals.len), sess.entries.items.len);
+            try t.expectEqualStrings(prior_tip, sess.lastEntryId().?);
+            if (cap == 123) {
+                try t.expect(plan == null);
+                try t.expect((try compactWithResult(&sess, opts, 0)) == null);
+                try t.expectEqual(@as(usize, originals.len), sess.entries.items.len);
+                try t.expectEqualStrings(prior_tip, sess.lastEntryId().?);
+            } else {
+                // At 127 the old conservative complete excerpt already
+                // succeeds. It keeps its original bytes rather than widening.
+                const padding: []const u8 = if (cap == 127) "" else "xx"[0 .. cap - 124];
+                const expected = if (suffix)
+                    try std.fmt.allocPrint(a, "{s}{s}- user: ...{s}{s}\n", .{ summary_header, tight_summary_notice, padding, keyword })
+                else
+                    try std.fmt.allocPrint(a, "{s}{s}- user: {s}{s}...\n", .{ summary_header, tight_summary_notice, keyword, padding });
+                defer a.free(expected);
+                try t.expectEqual(@as(usize, if (cap == 127) 124 else cap), expected.len);
+                const prepared = plan orelse return error.TestMissingFocusedPlan;
+                try t.expectEqual(@as(usize, 2), prepared.replaced);
+                try t.expectEqual(@as(usize, 2), prepared.retained);
+                try t.expectEqual(expected.len, prepared.summary_bytes);
+                const result = (try compactWithResult(&sess, opts, 0)) orelse return error.TestMissingFocusedSummary;
+                try t.expectEqualStrings(expected, result.summary);
+                try t.expect(result.summary.len <= cap and std.unicode.utf8ValidateSlice(result.summary));
+                try t.expectEqualStrings("local-keyword-extractive", result.strategy);
+                try t.expectEqual(@as(usize, 3), result.activeMessages);
+                try t.expectEqual(@as(usize, originals.len + 3), sess.entries.items.len);
+                try t.expect(sess.entry(prior_tip) != null);
+                const active = try sess.branchEntries(a);
+                defer a.free(active);
+                try t.expectEqual(@as(usize, 3), active.len);
+                try t.expectEqual(session_mod.EntryKind.summary, active[0].kind);
+                try t.expectEqualStrings(expected, active[0].content);
+                try t.expectEqual(session_mod.EntryKind.replay, active[1].kind);
+                try t.expectEqualStrings("kept question", active[1].content);
+                try t.expectEqual(session_mod.EntryKind.replay, active[2].kind);
+                try t.expectEqualStrings("kept answer", active[2].content);
+            }
+            for (sess.entries.items[0..originals.len], originals) |entry, row| {
+                try t.expectEqual(session_mod.EntryKind.message, entry.kind);
+                try t.expectEqualStrings(row.role, entry.role);
+                try t.expectEqualStrings(row.content, entry.content);
+            }
+        }
+    }
+
+    // With room for a clipped assistant row, newer ignored, hidden, or
+    // diagnostic rows must still not outrank the original visible candidate.
+    var protected = try session_mod.Session.init(a, "one-sided-privacy", ".");
+    defer protected.deinit();
+    const visible = keyword ++ filler;
+    _ = try protected.appendMessage(null, "assistant", visible, null, null);
+    _ = try protected.appendMessage(protected.lastEntryId(), "system", keyword ++ ("i" ** 200), null, null);
+    _ = try protected.append(.{
+        .id = "",
+        .parent_id = protected.lastEntryId(),
+        .role = "custom",
+        .custom_type = "notice",
+        .display = false,
+        .content = keyword ++ ("c" ** 200),
+    });
+    _ = try protected.append(.{
+        .id = "",
+        .parent_id = protected.lastEntryId(),
+        .role = "assistant",
+        .stop_reason = .@"error",
+        .is_error = true,
+        .content = keyword ++ ("d" ** 200),
+    });
+    _ = try protected.appendMessage(protected.lastEntryId(), "user", "kept question", null, null);
+    _ = try protected.appendMessage(protected.lastEntryId(), "assistant", "kept answer", null, null);
+    const privacy_opts: CompactOptions = .{ .keep_recent = 2, .focus = keyword, .max_summary_bytes = 129 };
+    const plan = (try preview(&protected, privacy_opts)) orelse return error.TestMissingFocusedPlan;
+    const expected = summary_header ++ tight_summary_notice ++ "- assistant: " ++ keyword ++ "...\n";
+    try t.expectEqual(@as(usize, 129), expected.len);
+    try t.expectEqual(expected.len, plan.summary_bytes);
+    try t.expectEqual(@as(usize, 4), plan.replaced);
+    const result = (try compactWithResult(&protected, privacy_opts, 0)) orelse return error.TestMissingFocusedSummary;
+    try t.expectEqualStrings(expected, result.summary);
+    try t.expectEqualStrings(visible, protected.entries.items[0].content);
+    try t.expectEqualStrings(keyword ++ ("i" ** 200), protected.entries.items[1].content);
+    try t.expectEqualStrings(keyword ++ ("c" ** 200), protected.entries.items[2].content);
+    try t.expectEqualStrings(keyword ++ ("d" ** 200), protected.entries.items[3].content);
+
+    // A suffix outside Focus.match's original admitted prefix must not be
+    // promoted, even when the same focus word also occurs inside that prefix.
+    const late: Entry = .{
+        .id = "late",
+        .parent_id = null,
+        .role = "user",
+        .content = ("x" ** 100) ++ keyword ++ ("x" ** 32768) ++ keyword,
+    };
+    const focus = try Focus.parse(keyword);
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    try t.expect(try writeTightSummary(&output.writer, &.{&late}, 124, focus));
+    try t.expectEqualStrings(summary_header ++ tight_summary_notice ++ "- user: ...x...\n", output.written());
+    try t.expect(std.mem.indexOf(u8, output.written(), keyword) == null);
 }
 
 test "local compaction keeps a readable focused excerpt under a tight byte cap" {

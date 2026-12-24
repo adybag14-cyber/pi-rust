@@ -1642,8 +1642,31 @@ fn start(init: std.process.Init) !void {
         defer if (expanded) |msg| gpa.free(msg);
         if (!input.literal and expanded == null and trimmed[0] == '/') {
             if (try coding.slash.handleReadOnly(slash_ctx, trimmed)) continue;
+            const resume_picker = std.mem.eql(u8, trimmed, "/resume");
+            const resume_direct = std.mem.startsWith(u8, trimmed, "/resume ");
+            var native_resume_origin = false;
+            var status_resume_id_buffer: [128]u8 = undefined;
+            const status_resume_previous: ?[]const u8 = identity: {
+                if ((!resume_picker and !resume_direct) or !local_fullscreen_terminal or !screen_open or !paste_enabled or !program_status.enabled or sess.foreign_source)
+                    break :identity null;
+                agent.session.validateSessionId(sess.id) catch break :identity null;
+                @memcpy(status_resume_id_buffer[0..sess.id.len], sess.id);
+                break :identity status_resume_id_buffer[0..sess.id.len];
+            };
+            const ResumeStatus = struct {
+                fn report(status: tui.capabilities.ProgramStatus, before_id: ?[]const u8, selected_session: *const agent.session.Session) void {
+                    const old_id = before_id orelse return;
+                    if (selected_session.foreign_source) return;
+                    agent.session.validateSessionId(selected_session.id) catch return;
+                    if (!std.mem.eql(u8, old_id, selected_session.id)) status.report(.idle);
+                }
+            };
             if (fullscreen) {
-                const result = coding.pickers.dispatch(slash_ctx, prompt_reader, trimmed) catch |err| switch (err) {
+                const picker_result = if (resume_picker and status_resume_previous != null)
+                    coding.pickers.dispatchWithNativeResumeOrigin(slash_ctx, prompt_reader, trimmed, &native_resume_origin)
+                else
+                    coding.pickers.dispatch(slash_ctx, prompt_reader, trimmed);
+                const result = picker_result catch |err| switch (err) {
                     // Do not interpret trailing bytes of a malformed or oversized
                     // paste as commands after returning from a selector.
                     error.EndOfStream => break,
@@ -1660,6 +1683,7 @@ fn start(init: std.process.Init) !void {
                         next_draft = prefill;
                         history.clear(gpa);
                         try store.save(io);
+                        if (native_resume_origin) ResumeStatus.report(program_status, status_resume_previous, sess);
                         continue;
                     },
                 }
@@ -1671,7 +1695,19 @@ fn start(init: std.process.Init) !void {
                 try tui.render.printLine(io, "Session name not changed: submit /name on a complete line without embedded carriage returns.");
                 continue;
             }
-            const sr = coding.slash.handle(slash_ctx, trimmed) catch |err| {
+            var status_new_id_buffer: [128]u8 = undefined;
+            const status_new_previous: ?[]const u8 = identity: {
+                if (!local_fullscreen_terminal or !screen_open or !paste_enabled or !program_status.enabled or sess.foreign_source or !std.mem.eql(u8, trimmed, "/new"))
+                    break :identity null;
+                agent.session.validateSessionId(sess.id) catch break :identity null;
+                @memcpy(status_new_id_buffer[0..sess.id.len], sess.id);
+                break :identity status_new_id_buffer[0..sess.id.len];
+            };
+            const slash_result = if (resume_direct and status_resume_previous != null)
+                coding.slash.handleWithNativeResumeOrigin(slash_ctx, trimmed, &native_resume_origin)
+            else
+                coding.slash.handle(slash_ctx, trimmed);
+            const sr = slash_result catch |err| {
                 try tui.render.printLine(io, @errorName(err));
                 continue;
             };
@@ -1679,6 +1715,16 @@ fn start(init: std.process.Init) !void {
                 .quit => break,
                 .handled, .navigated => {
                     try store.save(io);
+                    if (sr == .navigated and native_resume_origin) ResumeStatus.report(program_status, status_resume_previous, sess);
+                    if (sr == .navigated) {
+                        if (status_new_previous) |prior_id| {
+                            if (!sess.foreign_source) {
+                                if (agent.session.validateSessionId(sess.id)) |_| {
+                                    if (!std.mem.eql(u8, prior_id, sess.id)) program_status.report(.idle);
+                                } else |_| {}
+                            }
+                        }
+                    }
                     // Recall belongs to this active session/branch. Keep it
                     // on failed navigation rather than guessing from command text.
                     if (fullscreen and sr == .navigated) history.clear(gpa);
@@ -1755,7 +1801,10 @@ fn runOne(
     defer progress.finish();
     const outcome = coding.modes.runVisible(gpa, io, cwd, client, store, prompt, agent_cfg, &emitter);
     progress.finish();
-    if (outcome) |_| {} else |_| try emitter.finishPresentation(false);
+    if (outcome) |_| {} else |err| {
+        if (err == error.Aborted or err == error.RetryCancelled) final_state = .idle;
+        try emitter.finishPresentation(false);
+    }
     var result = outcome catch |err| switch (err) {
         error.Aborted, error.RetryCancelled => {
             final_state = .idle;
@@ -1774,13 +1823,13 @@ fn runOne(
         else => return err,
     };
     defer result.deinit(gpa);
+    if (!result.hit_turn_limit) final_state = .done;
     try emitter.finishPresentation(true);
     if (result.hit_turn_limit) {
         try tui.render.printLine(io, "Turn limit reached without a final answer.");
         return;
     }
     if (!agent_cfg.stream and !verbose) try tui.render.renderAssistantWithDiagrams(io, result.final_text, code_indent, output_pad, terminal_links, terminal_diagrams);
-    final_state = .done;
 }
 
 fn runRpcMode(gpa: std.mem.Allocator, io: Io, server: *coding.rpc.Server) !void {
@@ -2287,6 +2336,149 @@ test "plain resume prefers a unique exact ID without changing numeric or ambiguo
     }
 }
 
+test "settled foreground mock keeps done when final terminal presentation fails" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    if (@import("builtin").os.tag == .windows and (Io.File.stdout().isTty(t.io) catch true)) return error.SkipZigTest;
+
+    const State = tui.capabilities.ProgramState;
+    const Capture = struct {
+        const reply = "fictional committed assistant response";
+        threadlocal var active: ?*@This() = null;
+
+        backing: Io,
+        reject_final: bool,
+        status: [2]State = undefined,
+        status_len: usize = 0,
+        presentation: [160]u8 = undefined,
+        presentation_len: usize = 0,
+        refused: usize = 0,
+        already_working: bool = false,
+        delivered_done_after_fault: bool = false,
+
+        fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
+            const self = active.?;
+            if (operation == .file_write_streaming) {
+                const stream = operation.file_write_streaming;
+                if (stream.file.handle == Io.File.stdout().handle)
+                    return .{ .file_write_streaming = self.write(stream) };
+            }
+            return self.backing.vtable.operate(userdata, operation);
+        }
+
+        fn write(self: *@This(), stream: Io.Operation.FileWriteStreaming) Io.Operation.FileWriteStreaming.Result {
+            var buffer: [160]u8 = undefined;
+            var writer: Io.Writer = .fixed(&buffer);
+            writer.writeAll(stream.header) catch return error.InputOutput;
+            if (stream.data.len != 0) {
+                const last = stream.data.len - 1;
+                for (stream.data[0..last]) |part| writer.writeAll(part) catch return error.InputOutput;
+                const repeated = stream.data[last];
+                if (repeated.len != 0) for (0..stream.splat) |_| writer.writeAll(repeated) catch return error.InputOutput;
+            }
+            const bytes = writer.buffered();
+            for (std.meta.tags(State)) |status| {
+                if (!std.mem.eql(u8, bytes, status.encode())) continue;
+                if (self.status_len == self.status.len) return error.InputOutput;
+                self.status[self.status_len] = status;
+                self.status_len += 1;
+                if (status == .done and self.refused == 1) self.delivered_done_after_fault = true;
+                return bytes.len;
+            }
+            if (self.reject_final and self.refused == 0 and std.mem.eql(u8, bytes, reply)) {
+                self.already_working = self.status_len == 1 and self.status[0] == .working;
+                self.refused += 1;
+                return error.BrokenPipe;
+            }
+            if (bytes.len > self.presentation.len - self.presentation_len) return error.InputOutput;
+            @memcpy(self.presentation[self.presentation_len..][0..bytes.len], bytes);
+            self.presentation_len += bytes.len;
+            return bytes.len;
+        }
+
+        fn cancelBeforeRequest(_: ?*anyopaque) anyerror!void {
+            return error.Aborted;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const directory = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+    const prompt_text = "fictional input for the status fixture";
+    const reply_script = "[{\"content\":\"" ++ Capture.reply ++ "\"}]";
+    var vtable = t.io.vtable.*;
+    vtable.operate = Capture.operate;
+    const io: Io = .{ .userdata = t.io.userdata, .vtable = &vtable };
+
+    for ([_]struct {
+        id: []const u8,
+        script: []const u8 = reply_script,
+        end_state: ?State = .done,
+        expected_text: []const u8 = Capture.reply ++ "\n",
+        rows: usize = 2,
+        requests: usize = 1,
+        reject_final: bool = false,
+        turn_limit: usize = 2,
+        cancel: bool = false,
+    }{
+        .{ .id = "status-late-refusal", .expected_text = "", .reject_final = true },
+        .{ .id = "status-ordinary-success" },
+        .{ .id = "status-disabled-success", .end_state = null },
+        .{ .id = "status-turn-limit", .end_state = .failed, .expected_text = "Turn limit reached without a final answer.\n", .rows = 1, .requests = 0, .turn_limit = 0 },
+        .{ .id = "status-model-failure", .script = "[{\"failure\":\"interrupted\"}]", .end_state = .failed, .expected_text = "Turn failed: IncompleteStream\n", .rows = 0 },
+        .{ .id = "status-cancelled", .end_state = .idle, .expected_text = "Model request cancelled.\n", .rows = 0, .requests = 0, .cancel = true },
+    }) |scenario| {
+        var capture: Capture = .{ .backing = t.io, .reject_final = scenario.reject_final };
+        try t.expect(Capture.active == null);
+        Capture.active = &capture;
+        defer Capture.active = null;
+
+        var store = try agent.session.Store.open(gpa, t.io, directory, directory, .{ .session_id = scenario.id });
+        defer store.deinit();
+        var scripted = try ai.mock.MockModel.loadFromJson(gpa, scenario.script);
+        defer scripted.deinit(gpa);
+        const cfg: agent.AgentConfig = .{
+            .max_turns = scenario.turn_limit,
+            .before_request = if (scenario.cancel) Capture.cancelBeforeRequest else null,
+            .tool_filter = .{ .no_tools = true },
+        };
+        const result = runOne(gpa, io, directory, scripted.client(), &store, prompt_text, cfg, false, false, .{}, false, false, false, false, .{
+            .io = io,
+            .enabled = scenario.end_state != null,
+        }, .{});
+        if (scenario.reject_final) {
+            try t.expectError(error.WriteFailed, result);
+            try t.expectEqual(@as(usize, 1), capture.refused);
+            try t.expect(capture.already_working and capture.delivered_done_after_fault);
+        } else {
+            try result;
+            try t.expectEqual(@as(usize, 0), capture.refused);
+        }
+        try t.expectEqualStrings(scenario.expected_text, capture.presentation[0..capture.presentation_len]);
+        if (scenario.end_state) |end_state| {
+            try t.expectEqualSlices(State, &.{ .working, end_state }, capture.status[0..capture.status_len]);
+        } else try t.expectEqual(@as(usize, 0), capture.status_len);
+        try t.expectEqual(scenario.requests, scripted.index);
+        try t.expectEqual(scenario.rows != 0, store.exists);
+        try store.ensureCurrent(t.io);
+        if (scenario.rows != 0) {
+            try t.expect(!store.session.dirty);
+            var loaded = try agent.session.Session.load(gpa, t.io, store.path.?);
+            defer loaded.deinit();
+            try t.expectEqual(scenario.rows, loaded.entries.items.len);
+            try t.expectEqualStrings(prompt_text, loaded.entries.items[0].content);
+            try t.expectEqualStrings(loaded.entries.items[scenario.rows - 1].id, loaded.lastEntryId().?);
+            if (scenario.rows == 2) {
+                try t.expectEqualStrings("assistant", loaded.entries.items[1].role);
+                try t.expectEqualStrings(Capture.reply, loaded.entries.items[1].content);
+                try t.expectEqualStrings(loaded.entries.items[0].id, loaded.entries.items[1].parent_id.?);
+            }
+        } else {
+            try t.expectEqual(@as(usize, 0), store.session.entries.items.len);
+        }
+    }
+}
+
 test "print mode respects either redirected stream without reading a terminal" {
     const t = std.testing;
     try t.expectEqual(Redirect.none, redirectMode(true, true, false));
@@ -2491,6 +2683,162 @@ fn retainRefusedFollowUpDraft(next_draft: *?[]u8, input_text: *?[]u8) void {
     std.debug.assert(next_draft.* == null);
     next_draft.* = input_text.* orelse unreachable;
     input_text.* = null;
+}
+
+test "interrupted foreground stream keeps idle when pending literal tail cannot be printed" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    if (@import("builtin").os.tag == .windows and (Io.File.stdout().isTty(t.io) catch true)) return error.SkipZigTest;
+
+    const State = tui.capabilities.ProgramState;
+    const StreamFixture = struct {
+        const wire = "before\n~~~text\nbody\n~~";
+        const projected_prefix = "before\n~~~text\n|> body\n";
+
+        final_error: ?anyerror,
+        requests: usize = 0,
+        part_accepted: bool = false,
+
+        fn client(self: *@This()) ai.ModelClient {
+            return .{ .ptr = self, .completeFn = complete, .streamFn = stream };
+        }
+
+        fn complete(_: *anyopaque, _: std.mem.Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            return error.ExpectedStreamingFixture;
+        }
+
+        fn stream(ptr: *anyopaque, a: std.mem.Allocator, _: []const ai.ChatMessage, _: []const u8, sink: ai.sse.Sink) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.requests += 1;
+            try sink.emit(wire);
+            self.part_accepted = true;
+            if (self.final_error) |err| return err;
+            return .{ .content = try a.dupe(u8, wire), .tool_calls = &.{} };
+        }
+    };
+    const Capture = struct {
+        threadlocal var active: ?*@This() = null;
+
+        backing: Io,
+        script: *const StreamFixture,
+        reject_tail: bool,
+        states: [2]State = undefined,
+        state_len: usize = 0,
+        presentation: [192]u8 = undefined,
+        presentation_len: usize = 0,
+        refusals: usize = 0,
+        fault_after_part: bool = false,
+        terminal_status_after_fault: bool = false,
+
+        fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
+            const self = active.?;
+            if (operation == .file_write_streaming) {
+                const part = operation.file_write_streaming;
+                if (part.file.handle == Io.File.stdout().handle)
+                    return .{ .file_write_streaming = self.write(part) };
+            }
+            return self.backing.vtable.operate(userdata, operation);
+        }
+
+        fn write(self: *@This(), part: Io.Operation.FileWriteStreaming) Io.Operation.FileWriteStreaming.Result {
+            var buffer: [192]u8 = undefined;
+            var writer: Io.Writer = .fixed(&buffer);
+            writer.writeAll(part.header) catch return error.InputOutput;
+            if (part.data.len != 0) {
+                const last = part.data.len - 1;
+                for (part.data[0..last]) |bytes| writer.writeAll(bytes) catch return error.InputOutput;
+                const repeated = part.data[last];
+                if (repeated.len != 0) for (0..part.splat) |_| writer.writeAll(repeated) catch return error.InputOutput;
+            }
+            const bytes = writer.buffered();
+            for (std.meta.tags(State)) |value| {
+                if (!std.mem.eql(u8, bytes, value.encode())) continue;
+                if (self.state_len == self.states.len) return error.InputOutput;
+                self.states[self.state_len] = value;
+                self.state_len += 1;
+                if (self.refusals == 1 and (value == .idle or value == .failed))
+                    self.terminal_status_after_fault = true;
+                return bytes.len;
+            }
+            if (self.reject_tail and self.refusals == 0 and std.mem.eql(u8, bytes, "~~")) {
+                self.fault_after_part = self.script.part_accepted and self.state_len == 1 and self.states[0] == .working and
+                    std.mem.eql(u8, self.presentation[0..self.presentation_len], StreamFixture.projected_prefix);
+                self.refusals += 1;
+                return error.BrokenPipe;
+            }
+            if (bytes.len > self.presentation.len - self.presentation_len) return error.InputOutput;
+            @memcpy(self.presentation[self.presentation_len..][0..bytes.len], bytes);
+            self.presentation_len += bytes.len;
+            return bytes.len;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const directory = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+    const prompt_text = "fictional interrupted stream fixture";
+    var vtable = t.io.vtable.*;
+    vtable.operate = Capture.operate;
+    const io: Io = .{ .userdata = t.io.userdata, .vtable = &vtable };
+
+    for ([_]struct {
+        id: []const u8,
+        final_error: ?anyerror,
+        end_state: State,
+        refuse_tail: bool = false,
+        expected_suffix: []const u8,
+    }{
+        .{ .id = "status-cancel-tail-refused", .final_error = error.Aborted, .end_state = .idle, .refuse_tail = true, .expected_suffix = "" },
+        .{ .id = "status-cancel-tail-delivered", .final_error = error.Aborted, .end_state = .idle, .expected_suffix = "~~\nModel request cancelled.\n" },
+        .{ .id = "status-interrupted-tail-refused", .final_error = error.IncompleteStream, .end_state = .failed, .refuse_tail = true, .expected_suffix = "" },
+        .{ .id = "status-interrupted-tail-delivered", .final_error = error.IncompleteStream, .end_state = .failed, .expected_suffix = "~~\nTurn failed: IncompleteStream\n" },
+        .{ .id = "status-stream-success", .final_error = null, .end_state = .done, .expected_suffix = "|> ~~\n" },
+    }) |scenario| {
+        var scripted: StreamFixture = .{ .final_error = scenario.final_error };
+        var capture: Capture = .{ .backing = t.io, .script = &scripted, .reject_tail = scenario.refuse_tail };
+        try t.expect(Capture.active == null);
+        Capture.active = &capture;
+        defer Capture.active = null;
+        var store = try agent.session.Store.open(gpa, t.io, directory, directory, .{ .session_id = scenario.id });
+        defer store.deinit();
+        const cfg: agent.AgentConfig = .{
+            .stream = true,
+            .max_turns = 2,
+            .tool_filter = .{ .no_tools = true },
+        };
+        const completion = runOne(gpa, io, directory, scripted.client(), &store, prompt_text, cfg, false, false, tui.markdown.CodeIndent.parse("|> ").?, false, false, false, false, .{
+            .io = io,
+            .enabled = true,
+        }, .{});
+        if (scenario.refuse_tail) {
+            try t.expectError(error.WriteFailed, completion);
+            try t.expectEqual(@as(usize, 1), capture.refusals);
+            try t.expect(capture.fault_after_part and capture.terminal_status_after_fault);
+        } else {
+            try completion;
+            try t.expectEqual(@as(usize, 0), capture.refusals);
+        }
+        const delivered = capture.presentation[0..capture.presentation_len];
+        try t.expect(std.mem.startsWith(u8, delivered, StreamFixture.projected_prefix));
+        try t.expectEqualStrings(scenario.expected_suffix, delivered[StreamFixture.projected_prefix.len..]);
+        try t.expectEqualSlices(State, &.{ .working, scenario.end_state }, capture.states[0..capture.state_len]);
+        try t.expectEqual(@as(usize, 1), scripted.requests);
+        try t.expect(scripted.part_accepted);
+        try store.ensureCurrent(t.io);
+        if (scenario.final_error == null) {
+            try t.expect(store.exists and !store.session.dirty);
+            var loaded = try agent.session.Session.load(gpa, t.io, store.path.?);
+            defer loaded.deinit();
+            try t.expectEqual(@as(usize, 2), loaded.entries.items.len);
+            try t.expectEqualStrings(prompt_text, loaded.entries.items[0].content);
+            try t.expectEqualStrings("assistant", loaded.entries.items[1].role);
+            try t.expectEqualStrings(StreamFixture.wire, loaded.entries.items[1].content);
+            try t.expectEqualStrings(loaded.entries.items[1].id, loaded.lastEntryId().?);
+        } else {
+            try t.expect(!store.exists);
+            try t.expectEqual(@as(usize, 0), store.session.entries.items.len);
+        }
+    }
 }
 
 test "parked composer owner refuses another store or a changed exact leaf" {

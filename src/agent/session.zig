@@ -2339,7 +2339,7 @@ pub const Store = struct {
                 const expected = if (opts.latest or opts.project_only) cwd else null;
                 const expected_id = if (opts.source != null) opts.expected_source_id else null;
                 const expected_prefix = if (used_basename) opts.source else null;
-                if (try state.loadIfPresentWithSourceId(io, p, opts.persist, opts.leaf_id, false, expected, expected_id, expected_prefix)) {
+                if (try state.loadIfPresentWithSourceId(io, p, opts.persist, opts.leaf_id, false, expected, expected_id, expected_prefix, null)) {
                     if (opts.selected_input) |out| out.* = try gpa.dupe(u8, p);
                     return state;
                 }
@@ -2364,8 +2364,8 @@ pub const Store = struct {
         return state;
     }
 
-    fn loadIfPresent(self: *Store, io: Io, path: []const u8, persist: bool, leaf: ?[]const u8, save_derived: bool, expected_cwd: ?[]const u8) !bool {
-        return self.loadIfPresentWithSourceId(io, path, persist, leaf, save_derived, expected_cwd, null, null);
+    fn loadIfPresent(self: *Store, io: Io, path: []const u8, persist: bool, leaf: ?[]const u8, save_derived: bool, expected_cwd: ?[]const u8, native_origin: ?*bool) !bool {
+        return self.loadIfPresentWithSourceId(io, path, persist, leaf, save_derived, expected_cwd, null, null, native_origin);
     }
 
     fn loadIfPresentWithSourceId(
@@ -2378,6 +2378,7 @@ pub const Store = struct {
         expected_cwd: ?[]const u8,
         expected_id: ?[]const u8,
         expected_prefix: ?[]const u8,
+        native_origin: ?*bool,
     ) !bool {
         const gpa = self.session.gpa;
         var loaded = Session.loadAt(gpa, io, path, leaf) catch |err| switch (err) {
@@ -2388,6 +2389,7 @@ pub const Store = struct {
         if (expected_cwd) |base| if (!sameProject(loaded.cwd, base)) return error.SessionChanged;
         if (expected_id) |id| if (!std.mem.eql(u8, loaded.id, id)) return error.SessionChanged;
         if (expected_prefix) |prefix| if (!std.mem.startsWith(u8, loaded.id, prefix)) return error.SessionChanged;
+        const original_native = !loaded.foreign_source;
         if (loaded.foreign_source and persist) {
             // Never rewrite an upstream extension-rich session as a flat native file.
             const id = try generateSessionId(gpa, io);
@@ -2401,10 +2403,12 @@ pub const Store = struct {
             if (save_derived) try candidate.save(io);
             loaded.deinit();
             self.swap(candidate.session, new_path, candidate.exists);
+            if (native_origin) |receipt| receipt.* = original_native;
             return true;
         }
         const new_path = if (persist) try gpa.dupe(u8, path) else null;
         self.swap(loaded, new_path, true);
+        if (native_origin) |receipt| receipt.* = original_native;
         return true;
     }
 
@@ -2413,11 +2417,20 @@ pub const Store = struct {
     }
 
     pub fn resumeAt(self: *Store, io: Io, name: []const u8, leaf: ?[]const u8) !void {
+        return self.resumeAtImpl(io, name, leaf, null);
+    }
+
+    pub fn resumeSessionWithNativeOrigin(self: *Store, io: Io, name: []const u8, native_origin: *bool) !void {
+        native_origin.* = false;
+        return self.resumeAtImpl(io, name, null, native_origin);
+    }
+
+    fn resumeAtImpl(self: *Store, io: Io, name: []const u8, leaf: ?[]const u8, native_origin: ?*bool) !void {
         const gpa = self.session.gpa;
         const path = try resolvePath(gpa, io, self.dir, name);
         defer gpa.free(path);
         try self.save(io);
-        if (!try self.loadIfPresent(io, path, self.path != null, leaf, true, null)) return error.FileNotFound;
+        if (!try self.loadIfPresent(io, path, self.path != null, leaf, true, null, native_origin)) return error.FileNotFound;
     }
 
     /// Stage a native file for an explicit RPC switch without saving either
@@ -2480,8 +2493,17 @@ pub const Store = struct {
 
     /// Use the exact selected file without re-resolving its name as an ID.
     pub fn resumeListed(self: *Store, io: Io, path: []const u8, cwd: []const u8) !void {
+        return self.resumeListedImpl(io, path, cwd, null);
+    }
+
+    pub fn resumeListedWithNativeOrigin(self: *Store, io: Io, path: []const u8, cwd: []const u8, native_origin: *bool) !void {
+        native_origin.* = false;
+        return self.resumeListedImpl(io, path, cwd, native_origin);
+    }
+
+    fn resumeListedImpl(self: *Store, io: Io, path: []const u8, cwd: []const u8, native_origin: ?*bool) !void {
         try self.save(io);
-        if (!try self.loadIfPresent(io, path, self.path != null, null, true, cwd)) return error.FileNotFound;
+        if (!try self.loadIfPresent(io, path, self.path != null, null, true, cwd, native_origin)) return error.FileNotFound;
     }
 
     fn swap(self: *Store, session: Session, path: ?[]u8, exists: bool) void {
