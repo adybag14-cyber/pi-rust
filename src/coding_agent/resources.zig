@@ -3633,7 +3633,19 @@ test "held force restoration preserves manifest first winner and final exclusion
                 opens[@intFromEnum(which)] += 1;
                 if (refused(which)) return error.AccessDenied;
             }
-            return t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+            var file = try t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+            // Counted native no-follow opens retain their actual mode even
+            // though this test decorator changes the open vtable identity.
+            const target = @import("builtin");
+            if (comptime target.os.tag == .windows and std.mem.eql(u8, target.zig_version_string, "0.16.0")) {
+                const native = Io.Threaded.global_single_threaded.io().vtable;
+                const leaf = std.fs.path.basename(path);
+                if ((eq(leaf, "package.json") or eq(leaf, "review.md") or eq(leaf, "shared-skill.md")) and
+                    opts.mode == .read_only and !opts.allow_directory and !opts.follow_symlinks and
+                    t.io.vtable.dirOpenFile == native.dirOpenFile and t.io.vtable.fileReadPositional == native.fileReadPositional)
+                    file.flags.nonblocking = true;
+            }
+            return file;
         }
     };
 

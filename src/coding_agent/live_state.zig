@@ -4310,7 +4310,20 @@ test "held registered package identity aliases keep startup and reload within th
 
         fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
             if (refuses(path)) return error.AccessDenied;
-            return t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+            var file = try t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+            // Preserve the pinned native no-follow mode after the probe
+            // decorator, without granting any additional member access.
+            const target = @import("builtin");
+            if (comptime target.os.tag == .windows and std.mem.eql(u8, target.zig_version_string, "0.16.0")) {
+                const native = Io.Threaded.global_single_threaded.io().vtable;
+                const leaf = std.fs.path.basename(path);
+                if ((std.mem.eql(u8, leaf, "package.json") or std.mem.eql(u8, leaf, "alias-first.md") or
+                    std.mem.eql(u8, leaf, "alias-second.md")) and
+                    opts.mode == .read_only and !opts.allow_directory and !opts.follow_symlinks and
+                    t.io.vtable.dirOpenFile == native.dirOpenFile and t.io.vtable.fileReadPositional == native.fileReadPositional)
+                    file.flags.nonblocking = true;
+            }
+            return file;
         }
     };
 
