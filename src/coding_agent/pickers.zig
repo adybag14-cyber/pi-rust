@@ -970,6 +970,119 @@ test "tree custom summary field remains literal bounded and preserves the next i
     try t.expect((try readBranchSummaryInstructions(a, &eof, null, 80)) == .closed);
 }
 
+test "tree custom summary terminal restoration is attempted once and fatal takes precedence" {
+    const t = std.testing;
+    const Mode = enum { value, cancelled, rejected, closed, title_failed, field_paint_failed, read_failed };
+    const Event = enum { choose, enter, title, read, restore };
+    const Trace = struct {
+        events: [8]Event = undefined,
+        len: usize = 0,
+
+        fn record(self: *@This(), event: Event) void {
+            self.events[self.len] = event;
+            self.len += 1;
+        }
+    };
+    const Keyboard = struct {
+        trace: *Trace,
+        fail: bool,
+        columns: usize = 80,
+
+        fn restore(self: @This()) !void {
+            self.trace.record(.restore);
+            if (self.fail) return error.FictionalRestoreFailed;
+        }
+    };
+    const Fixture = struct {
+        allocator: Allocator,
+        reader: *Io.Reader,
+        trace: *Trace,
+        mode: Mode,
+        restore_fails: bool,
+        choices: usize = 0,
+
+        fn choose(self: *@This()) !BranchSummarySelection {
+            self.trace.record(.choose);
+            self.choices += 1;
+            return switch (self.choices) {
+                1 => .custom,
+                2 => .back,
+                else => error.UnexpectedFixtureChoice,
+            };
+        }
+
+        fn custom(self: *@This()) !BranchSummaryInstructions {
+            self.trace.record(.enter);
+            return collectCustomBranchInstructions(self.allocator, Keyboard{ .trace = self.trace, .fail = self.restore_fails }, self);
+        }
+
+        fn paintCustom(self: *@This()) !void {
+            self.trace.record(.title);
+            if (self.mode == .title_failed) return error.WriteFailed;
+        }
+
+        fn readCustom(self: *@This(), width: usize) !BranchSummaryInstructions {
+            self.trace.record(.read);
+            try t.expectEqual(@as(usize, 80), width);
+            if (self.mode == .field_paint_failed) return error.WriteFailed;
+            // All ordinary outcomes use the real bounded field, including
+            // an actual read error through the standard failing Reader.
+            return readBranchSummaryInstructions(self.allocator, self.reader, null, width);
+        }
+    };
+    const scenarios = [_]struct { mode: Mode, keys: []const u8 }{
+        .{ .mode = .value, .keys = "/quit literal fictional focus\rZ" },
+        .{ .mode = .cancelled, .keys = "discarded draft\x03Z" },
+        .{ .mode = .rejected, .keys = "\x1b[200~discarded paste\r\x1b[201~\rZ" },
+        .{ .mode = .closed, .keys = "" },
+        .{ .mode = .title_failed, .keys = "Z" },
+        .{ .mode = .field_paint_failed, .keys = "Z" },
+        .{ .mode = .read_failed, .keys = "" },
+    };
+    for (scenarios) |scenario| {
+        for ([_]bool{ false, true }) |restore_fails| {
+            var reader = if (scenario.mode == .read_failed) Io.Reader.failing else Io.Reader.fixed(scenario.keys);
+            var trace: Trace = .{};
+            var fixture: Fixture = .{
+                .allocator = t.allocator,
+                .reader = &reader,
+                .trace = &trace,
+                .mode = scenario.mode,
+                .restore_fails = restore_fails,
+            };
+            // Enter through the actual selector state machine so a lost
+            // terminal cannot be mistaken for a retry or generation choice.
+            const outcome = chooseBranchSummary(&fixture);
+            if (restore_fails) {
+                try t.expectError(error.TerminalRestoreFailed, outcome);
+            } else switch (scenario.mode) {
+                .value => {
+                    const choice = try outcome;
+                    try t.expect(choice == .generate);
+                    defer t.allocator.free(choice.generate);
+                    try t.expectEqualStrings("/quit literal fictional focus", choice.generate);
+                },
+                .cancelled, .rejected => try t.expect((try outcome) == .back),
+                .closed => try t.expect((try outcome) == .closed),
+                .title_failed, .field_paint_failed => try t.expectError(error.WriteFailed, outcome),
+                .read_failed => try t.expectError(error.ReadFailed, outcome),
+            }
+            // Every fatal path ends at a single restore, even when the
+            // pending result was a successful allocation or cancellation.
+            const retried = !restore_fails and (scenario.mode == .cancelled or scenario.mode == .rejected);
+            const expected: []const Event = if (scenario.mode == .title_failed)
+                &.{ .choose, .enter, .title, .restore }
+            else if (retried)
+                &.{ .choose, .enter, .title, .read, .restore, .choose }
+            else
+                &.{ .choose, .enter, .title, .read, .restore };
+            try t.expectEqualSlices(Event, expected, trace.events[0..trace.len]);
+            try t.expectEqual(@as(usize, if (retried) 2 else 1), fixture.choices);
+            try t.expectEqualStrings(if (scenario.mode == .closed or scenario.mode == .read_failed) "" else "Z", reader.buffered());
+        }
+    }
+}
+
 test "tree generated summary navigates before a selected native user draft and preserves literal text" {
     const t = std.testing;
     const a = t.allocator;
