@@ -1966,7 +1966,7 @@ fn runPackageCommand(
         }
     } else if (std.mem.eql(u8, cmd, "remove") or std.mem.eql(u8, cmd, "uninstall")) {
         const selector = source.?;
-        const removed = if (local and allow_direct_local and std.mem.startsWith(u8, selector, "./"))
+        const removed = if (allow_direct_local and std.mem.startsWith(u8, selector, "./"))
             try coding.packages.removeFromCwd(gpa, io, agent_dir, cwd, selector)
         else
             try coding.packages.remove(gpa, io, agent_dir, selector);

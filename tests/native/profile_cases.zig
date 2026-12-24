@@ -1515,11 +1515,67 @@ fn projectLocalUnregisterIdentity(ctx: *Case) !void {
         try eql(local_before, try ctx.read(local_registry));
     }
     const custom = try ctx.path("custom-profile");
+    const upstream_registry = "upstream-profile/packages.json";
+    const default_registry = ".pi/agent/packages.json";
+    try ctx.write(upstream_registry, personal_before);
+    try ctx.write(default_registry, personal_before);
+    // The harness owns both agent profiles and HOME/USERPROFILE. Existing
+    // PI_AGENT_DIR must win even when the upstream spelling is also present.
+    try ctx.env.put("PI_CODING_AGENT_DIR", try ctx.path("upstream-profile"));
     for ([_][]const u8{ "remove", "uninstall" }) |command| {
-        try Fixture.refuse(ctx, &.{ command, "./owned-personal" }, "pi: PackageNotFound");
+        try Fixture.refuse(ctx, &.{ command, "./owned-project" }, "pi: PackageNotFound");
+        try Fixture.refuse(ctx, &.{ command, "--local", "./owned-personal" }, "pi: PackageNotFound");
+        try Fixture.removed(ctx, &.{ command, "./owned-personal" });
+        try ctx.expectJson("[]", try ctx.parse(try ctx.read(personal_registry)));
+        try eql(personal_before, try ctx.read(upstream_registry));
+        try eql(personal_before, try ctx.read(default_registry));
+        try ctx.write(personal_registry, personal_before);
         try Fixture.refuse(ctx, &.{ "--agent-dir", custom, command, "--local", "./owned-project" }, "pi: PackageNotFound");
+        try Fixture.refuse(ctx, &.{ "--agent-dir", custom, command, "./owned-project" }, "pi: PackageNotFound");
         try eql(local_before, try ctx.read(local_registry));
         try eql(personal_before, try ctx.read(personal_registry));
+        try eql(custom_before, try ctx.read(custom_registry));
+    }
+
+    // Exercise the other upstream environment spelling and then the true
+    // default home profile, each with the same registered fixture identity.
+    try expect(ctx.env.orderedRemove("PI_AGENT_DIR"));
+    for ([_][]const u8{ upstream_registry, default_registry }, 0..) |selected_registry, profile_index| {
+        if (profile_index == 1) try expect(ctx.env.orderedRemove("PI_CODING_AGENT_DIR"));
+        for ([_][]const u8{ "remove", "uninstall" }) |command| {
+            try Fixture.refuse(ctx, &.{ command, "./owned-project" }, "pi: PackageNotFound");
+            try Fixture.removed(ctx, &.{ command, "./owned-personal" });
+            for ([_][]const u8{ personal_registry, upstream_registry, default_registry }) |registry| {
+                if (Case.eql(registry, selected_registry))
+                    try ctx.expectJson("[]", try ctx.parse(try ctx.read(registry)))
+                else
+                    try eql(personal_before, try ctx.read(registry));
+            }
+            try eql(local_before, try ctx.read(local_registry));
+            try eql(custom_before, try ctx.read(custom_registry));
+            try ctx.write(selected_registry, personal_before);
+        }
+    }
+    try ctx.env.put("PI_AGENT_DIR", try ctx.path("agent"));
+
+    for ([_][]const u8{ "remove", "uninstall" }) |command| {
+        try ctx.write(personal_registry, priority_before);
+        try Fixture.removed(ctx, &.{ command, "./owned-project" });
+        try ctx.expectJson(try std.json.Stringify.valueAlloc(ctx.a, [_]PackageRow{primary}, .{}), try ctx.parse(try ctx.read(personal_registry)));
+        try Fixture.removed(ctx, &.{ command, "./owned-project" });
+        try ctx.expectJson("[]", try ctx.parse(try ctx.read(personal_registry)));
+
+        try ctx.write(personal_registry, ambiguous);
+        try Fixture.refuse(ctx, &.{ command, "./owned-project" }, "pi: AmbiguousPackageSelector");
+        try Fixture.refuse(ctx, &.{ command, primary.path }, "pi: AmbiguousPackageSelector");
+        try eql(ambiguous, try ctx.read(personal_registry));
+
+        try ctx.write(personal_registry, personal_before);
+        for ([_][]const u8{ "./", "././owned-personal", "./../owned-personal", ".\\owned-personal", "path:./owned-personal", "./owned-personal/", "./unregistered" }) |selector| {
+            try Fixture.refuse(ctx, &.{ command, selector }, "pi: PackageNotFound");
+            try eql(personal_before, try ctx.read(personal_registry));
+        }
+        try eql(local_before, try ctx.read(local_registry));
         try eql(custom_before, try ctx.read(custom_registry));
     }
 
@@ -1549,7 +1605,16 @@ fn projectLocalUnregisterIdentity(ctx: *Case) !void {
         try Fixture.refuse(ctx, &.{ command, "--local", "./owned-project" }, "pi: TooManyPackages");
         try eql(near_cap, try ctx.read(local_registry));
     }
+    try ctx.write(personal_registry, near_cap);
+    for ([_][]const u8{ "remove", "uninstall" }) |command| {
+        try Fixture.refuse(ctx, &.{ command, "./owned-project" }, "pi: TooManyPackages");
+        try eql(near_cap, try ctx.read(personal_registry));
+        try eql(near_cap, try ctx.read(local_registry));
+    }
+    try ctx.write(personal_registry, personal_before);
     try eql(personal_before, try ctx.read(personal_registry));
+    try eql(personal_before, try ctx.read(upstream_registry));
+    try eql(personal_before, try ctx.read(default_registry));
     try eql(custom_before, try ctx.read(custom_registry));
     for (fixture_files) |file| try eql(file.data, try ctx.read(file.path));
 }
