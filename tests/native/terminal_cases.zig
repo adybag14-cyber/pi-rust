@@ -4958,10 +4958,10 @@ fn treeCopyDistinctShortcut(ctx: *Case) !void {
         \\{"type":"message","id":"m3","parentId":"m1","role":"assistant","content":"fictional inactive branch λ","stopReason":"stop"}
         \\
     ;
-    const settings = "{\"treeFilterMode\":\"all\"}";
+    const profile_settings = "{\"treeFilterMode\":\"all\"}";
     const bindings = "{\"app.message.copy\":\"f6\"}";
     try ctx.write(archive, source);
-    try ctx.write("agent/settings.json", settings);
+    try ctx.write("agent/settings.json", profile_settings);
     try ctx.write("agent/keybindings.json", bindings);
     try ctx.answers(&.{});
     try ctx.env.put("TERM", "xterm-256color");
@@ -4994,7 +4994,7 @@ fn treeCopyDistinctShortcut(ctx: *Case) !void {
     try Case.contains(output, "f6 copy selected message");
     try Case.absent(output, "Branch selected.");
     try t.expectEqualStrings(source, try ctx.read(archive));
-    try t.expectEqualStrings(settings, try ctx.read("agent/settings.json"));
+    try t.expectEqualStrings(profile_settings, try ctx.read("agent/settings.json"));
     try t.expectEqualStrings(bindings, try ctx.read("agent/keybindings.json"));
     try Case.expectStringList(before, try ctx.sessionFiles());
 }
