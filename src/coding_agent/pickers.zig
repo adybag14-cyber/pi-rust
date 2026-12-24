@@ -772,15 +772,37 @@ const BranchSummaryUI = struct {
         // Reuse a literal, bounded picker field; no prompt history, slash
         // dispatch, external editor, clipboard or hidden paste admission.
         const keyboard = @import("../tui/terminal.zig").Keyboard.enter(self.ctx.io) orelse return error.PickerUnavailable;
-        var restore = true;
-        defer if (restore) keyboard.restore() catch {};
+        return collectCustomBranchInstructions(self.a, keyboard, self);
+    }
+
+    fn paintCustom(self: BranchSummaryUI) !void {
         try render.printLine(self.ctx.io, "Custom summarization instructions (256 bytes max; Ctrl+C cancels)");
-        const answer = try readBranchSummaryInstructions(self.a, self.reader, self.ctx.io, keyboard.columns);
-        keyboard.restore() catch return error.TerminalRestoreFailed;
-        restore = false;
-        return answer;
+    }
+
+    fn readCustom(self: BranchSummaryUI, width: usize) !BranchSummaryInstructions {
+        return readBranchSummaryInstructions(self.a, self.reader, self.ctx.io, width);
     }
 };
+
+fn editCustomBranchInstructions(ui: anytype, width: usize) !BranchSummaryInstructions {
+    try ui.paintCustom();
+    return ui.readCustom(width);
+}
+
+// After a successful raw-mode entry, restoration has exactly one owner. Keep
+// even an early paint/read error pending until restoration has been attempted.
+fn collectCustomBranchInstructions(a: Allocator, keyboard: anytype, ui: anytype) !BranchSummaryInstructions {
+    const answer = editCustomBranchInstructions(ui, keyboard.columns);
+    keyboard.restore() catch {
+        // A successful field allocation must not escape as instructions after
+        // ownership has been lost. No second restore or terminal write follows.
+        if (answer) |instructions| {
+            if (instructions == .value) a.free(instructions.value);
+        } else |_| {}
+        return error.TerminalRestoreFailed;
+    };
+    return answer;
+}
 
 const summary_attempt = @import("../agent/summary_attempt.zig");
 const summary_model = @import("../agent/summary_model.zig");
