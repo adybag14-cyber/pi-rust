@@ -2995,7 +2995,7 @@ test "concurrent injected manual RPC summary joins its real blocked client and p
             defer _ = self.exits.fetchAdd(1, .release);
             try t.expectEqualStrings("[]", tools);
             try t.expectEqual(@as(usize, 2), messages.len);
-            var wire = try std.json.parseFromSlice(Value, alloc, messages[1].content, .{});
+            const wire = try std.json.parseFromSlice(Value, alloc, messages[1].content, .{});
             defer wire.deinit();
             try t.expectEqualStrings("compaction", try str(wire.value, "purpose"));
             try t.expectEqualStrings("fictional owned focus", try str(wire.value, "customInstructions"));
