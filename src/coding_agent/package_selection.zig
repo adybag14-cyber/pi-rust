@@ -445,6 +445,38 @@ fn installedSkillMarkerParent(positives: []const []const u8, path: []const u8) !
     return selected;
 }
 
+const InstalledProjectWildcard = struct {
+    parent: []const u8,
+    before: []const u8,
+    after: []const u8,
+
+    fn parse(raw: []const u8, comptime kind: InstalledProjectMemberKind) ?InstalledProjectWildcard {
+        const extension = if (kind == .palette) ".json" else ".md";
+        // Borrow the existing bounded portable pattern grammar for syntax
+        // only. This lane admits exactly one star in the final filename
+        // beneath a literal parent and never matches a basename/ancestor.
+        if (!std.mem.endsWith(u8, raw, extension) or std.mem.count(u8, raw, "*") != 1 or
+            std.mem.indexOfScalar(u8, raw, '?') != null or grammar.FilterMetadata.compile(raw) == null)
+            return null;
+        const slash = std.mem.lastIndexOfScalar(u8, raw, '/') orelse return null;
+        const star = std.mem.indexOfScalar(u8, raw, '*').?;
+        if (star <= slash or !grammar.isPortableRelativePath(raw[0..slash])) return null;
+        return .{ .parent = raw[0 .. slash + 1], .before = raw[slash + 1 .. star], .after = raw[star + 1 ..] };
+    }
+
+    fn matches(self: InstalledProjectWildcard, positive: []const u8) bool {
+        // The positive is already a category-validated portable literal.
+        // Keep the registry identity byte-exact even on Windows; '*' can
+        // consume zero or more bytes of this one leaf, never a separator.
+        if (!std.mem.startsWith(u8, positive, self.parent)) return false;
+        const leaf = positive[self.parent.len..];
+        return std.mem.indexOfScalar(u8, leaf, '/') == null and
+            leaf.len >= self.before.len + self.after.len and
+            std.mem.startsWith(u8, leaf, self.before) and
+            std.mem.endsWith(u8, leaf, self.after);
+    }
+};
+
 // Negative entries can only subtract from the same held registered row's
 // explicit literal positives. They cannot introduce a filesystem candidate.
 fn parseInstalledProjectMembers(a: Allocator, value: std.json.Value, comptime kind: InstalledProjectMemberKind, held_registered: bool) ![]const []const u8 {
@@ -483,16 +515,25 @@ fn parseInstalledProjectMembers(a: Allocator, value: std.json.Value, comptime ki
     var positives: [max][]const u8 = undefined;
     var exclusions: [max][]const u8 = undefined;
     var restorations: [max][]const u8 = undefined;
+    var wildcards: [max]InstalledProjectWildcard = undefined;
     var forced_exclusion: [max]bool = undefined;
     var positive_count: usize = 0;
     var exclusion_count: usize = 0;
     var restoration_count: usize = 0;
+    var wildcard_count: usize = 0;
     for (value.array.items) |item| {
         if (item != .string) return invalid;
         const literal_only = std.mem.startsWith(u8, item.string, "!");
         const subtract = literal_only or std.mem.startsWith(u8, item.string, "-");
         const restore = std.mem.startsWith(u8, item.string, "+");
         const raw = if (subtract or restore) item.string[1..] else item.string;
+        if (literal_only and std.mem.indexOfScalar(u8, raw, '*') != null) {
+            // No pattern carries into a loader. This representation will
+            // be intersected with the explicit positive list below.
+            wildcards[wildcard_count] = InstalledProjectWildcard.parse(raw, kind) orelse return invalid_path;
+            wildcard_count += 1;
+            continue;
+        }
         const member = switch (kind) {
             .skill => if (subtract and !literal_only) try literalInstalledSkillExclusion(raw) else try packages.literalSkillMember(raw),
             .prompt => try packages.literalPromptMember(raw),
@@ -514,7 +555,18 @@ fn parseInstalledProjectMembers(a: Allocator, value: std.json.Value, comptime ki
     // prior path refusal for a '+' that has no explicit positive member.
     if (positive_count == 0) return if (restoration_count != 0) invalid_path else invalid;
 
-    var soft_removed = [_]bool{false} ** max;
+    var wildcard_removed = [_]bool{false} ** max;
+    for (wildcards[0..wildcard_count]) |pattern| {
+        var matched = false;
+        for (positives[0..positive_count], 0..) |member, i| {
+            if (!pattern.matches(member)) continue;
+            if (wildcard_removed[i]) return duplicate;
+            wildcard_removed[i] = true;
+            matched = true;
+        }
+        if (!matched) return invalid;
+    }
+    var soft_removed = wildcard_removed;
     var forced_removed = [_]bool{false} ** max;
     for (exclusions[0..exclusion_count], forced_exclusion[0..exclusion_count]) |member, forced| {
         // Preserve byte-exact normalized identity; no case or path aliases
@@ -529,9 +581,13 @@ fn parseInstalledProjectMembers(a: Allocator, value: std.json.Value, comptime ki
             (try installedSkillMarkerParent(positives[0..positive_count], member)) orelse return invalid
         else
             return invalid;
-        // The incumbent mixed-negative collision refusal is unchanged,
-        // including when '-' reaches the same listed marker by its parent.
-        if (soft_removed[index] or forced_removed[index]) return duplicate;
+        // A wildcard cannot overlap another wildcard or a literal soft
+        // exclusion. Preserve all former literal/mapped collisions; only
+        // one exact forced file exclusion may also cover a wildcard match,
+        // so it remains final even when '+' restores that matched member.
+        if (forced_removed[index] or
+            (soft_removed[index] and !(wildcard_removed[index] and forced and exact != null)))
+            return duplicate;
         if (forced) forced_removed[index] = true else soft_removed[index] = true;
     }
 
@@ -1863,7 +1919,7 @@ test "held registered project literal bang file exclusions only subtract exact p
         const basename = try std.fmt.allocPrint(a, "!{s}", .{std.fs.path.basename(drop)});
         const alias = try std.fmt.allocPrint(a, "!./{s}", .{drop});
         const unsafe = try std.fmt.allocPrint(a, "!../{s}", .{drop});
-        const wildcard = try std.fmt.allocPrint(a, "!{s}/*{s}", .{ std.fs.path.dirname(drop).?, std.fs.path.extension(drop) });
+        const wildcard = try std.fmt.allocPrint(a, "!{s}/**/*{s}", .{ std.fs.path.dirname(drop).?, std.fs.path.extension(drop) });
         const parent = try std.fmt.allocPrint(a, "!{s}", .{std.fs.path.dirname(drop).?});
         const plus = try std.fmt.allocPrint(a, "+{s}", .{last});
 
@@ -1995,6 +2051,108 @@ test "held project exact force restores only listed positives with stable exclus
             try t.expectEqual(@as(usize, 0), empty.len);
             try t.expectError(duplicate, parseInstalledProjectMembers(a, try Fixture.parseList(a, &.{ marker, "+" ++ marker, "-" ++ "skills/example", "!" ++ marker }), kind, true));
             try t.expectError(invalid_path, parseInstalledProjectMembers(a, try Fixture.parseList(a, &.{ marker, "+skills/example" }), kind, true));
+        }
+    }
+}
+test "held project leaf wildcard narrows only explicit positive members with exact final precedence" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Fixture = struct {
+        fn list(alloc: Allocator, terms: []const []const u8) !std.json.Value {
+            return std.json.parseFromSliceLeaky(std.json.Value, alloc, try std.json.Stringify.valueAlloc(alloc, terms, .{}), .{});
+        }
+    };
+    inline for ([_]InstalledProjectMemberKind{ .skill, .prompt, .palette }) |kind| {
+        const parent = switch (kind) {
+            .skill => "skills/",
+            .prompt => "prompts/",
+            .palette => "palettes/",
+        };
+        const ext = if (kind == .palette) ".json" else ".md";
+        const restore_first = parent ++ "wild-r1" ++ ext;
+        const forced = parent ++ "wild-force" ++ ext;
+        const restore_second = parent ++ "wild-r2" ++ ext;
+        const dropped = parent ++ "wild-drop" ++ ext;
+        const zero = parent ++ "wild-" ++ ext;
+        const keep = parent ++ "keep" ++ ext;
+        const nested = parent ++ "nested/wild-child" ++ ext;
+        const sibling = "other/wild-child" ++ ext;
+        const different_case = parent ++ "WILD-case" ++ ext;
+        const wildcard = "!" ++ parent ++ "wild-*" ++ ext;
+        const plus_first = "+" ++ restore_first;
+        const plus_second = "+" ++ restore_second;
+        const plus_forced = "+" ++ forced;
+        const minus_forced = "-" ++ forced;
+        const invalid = switch (kind) {
+            .skill => error.InvalidPackageSkillFilter,
+            .prompt => error.InvalidPackagePromptFilter,
+            .palette => error.InvalidPackagePaletteFilter,
+        };
+        const invalid_path = switch (kind) {
+            .skill => error.InvalidPackageSkillPath,
+            .prompt => error.InvalidPackagePromptPath,
+            .palette => error.InvalidPackagePalettePath,
+        };
+        const duplicate = switch (kind) {
+            .skill => error.DuplicatePackageSkillPath,
+            .prompt => error.DuplicatePackagePromptPath,
+            .palette => error.DuplicatePackagePalettePath,
+        };
+        for ([_][]const []const u8{
+            &.{ restore_first, keep, forced, restore_second, nested, sibling, different_case, dropped, zero, wildcard, plus_second, plus_first, plus_forced, minus_forced },
+            &.{ minus_forced, plus_second, wildcard, restore_first, keep, plus_first, forced, restore_second, nested, plus_forced, sibling, different_case, dropped, zero },
+        }) |terms| {
+            const value = try Fixture.list(a, terms);
+            const kept = try parseInstalledProjectMembers(a, value, kind, true);
+            // Only one leaf under the byte-exact parent is matched. The
+            // star may match zero bytes; nested, sibling and case variants
+            // remain unaffected. Restorations append in positive order.
+            const expected = [_][]const u8{ keep, nested, sibling, different_case, restore_first, restore_second };
+            try t.expectEqual(expected.len, kept.len);
+            for (expected, kept) |want, actual| try t.expectEqualStrings(want, actual);
+            try t.expectError(invalid_path, parseInstalledProjectMembers(a, value, kind, false));
+        }
+        const disjoint = try parseInstalledProjectMembers(a, try Fixture.list(a, &.{ dropped, sibling, keep, wildcard, "!other/wild-*" ++ ext }), kind, true);
+        try t.expectEqual(@as(usize, 1), disjoint.len);
+        try t.expectEqualStrings(keep, disjoint[0]);
+        const without_plus = try parseInstalledProjectMembers(a, try Fixture.list(a, &.{ forced, wildcard, minus_forced }), kind, true);
+        try t.expectEqual(@as(usize, 0), without_plus.len);
+        const exhausted = try parseInstalledProjectMembers(a, try Fixture.list(a, &.{ restore_first, forced, wildcard, plus_forced, minus_forced }), kind, true);
+        try t.expectEqual(@as(usize, 0), exhausted.len);
+
+        const refusals = [_]struct { terms: []const []const u8, failure: anyerror }{
+            .{ .terms = &.{wildcard}, .failure = invalid },
+            .{ .terms = &.{ keep, wildcard }, .failure = invalid },
+            .{ .terms = &.{ dropped, "!" ++ parent ++ "WILD-*" ++ ext }, .failure = invalid },
+            .{ .terms = &.{ dropped, wildcard, wildcard }, .failure = duplicate },
+            .{ .terms = &.{ dropped, wildcard, "!" ++ parent ++ "*" ++ ext }, .failure = duplicate },
+            .{ .terms = &.{ dropped, wildcard, "!" ++ dropped }, .failure = duplicate },
+            .{ .terms = &.{ forced, wildcard, minus_forced, minus_forced }, .failure = duplicate },
+            .{ .terms = &.{ forced, "!" ++ forced, minus_forced }, .failure = duplicate },
+            .{ .terms = &.{ forced, wildcard, "+" ++ keep }, .failure = invalid_path },
+            .{ .terms = &.{ dropped, "!*" ++ ext }, .failure = invalid_path },
+            .{ .terms = &.{ dropped, "!" ++ parent ++ "**/*" ++ ext }, .failure = invalid_path },
+            .{ .terms = &.{ dropped, "!" ++ parent ++ "*/*" ++ ext }, .failure = invalid_path },
+            .{ .terms = &.{ dropped, "!" ++ parent ++ "wild?*" ++ ext }, .failure = invalid_path },
+            .{ .terms = &.{ dropped, "!" ++ parent ++ "wild-*x*" ++ ext }, .failure = invalid_path },
+            .{ .terms = &.{ dropped, "!./" ++ parent ++ "*" ++ ext }, .failure = invalid_path },
+            .{ .terms = &.{ dropped, "!../" ++ parent ++ "*" ++ ext }, .failure = invalid_path },
+            .{ .terms = &.{ dropped, "!" ++ parent ++ "*/" }, .failure = invalid_path },
+            .{ .terms = &.{ dropped, "!" ++ parent ++ "*[abc]" ++ ext }, .failure = invalid_path },
+            .{ .terms = &.{ dropped, "!" ++ parent ++ "*" }, .failure = invalid_path },
+            .{ .terms = &.{ dropped, "!" ++ parent ++ "*" ++ (if (kind == .palette) ".md" else ".json") }, .failure = invalid_path },
+            .{ .terms = &.{ dropped, "+" ++ parent ++ "*" ++ ext }, .failure = invalid_path },
+        };
+        for (refusals) |example| try t.expectError(example.failure, parseInstalledProjectMembers(a, try Fixture.list(a, example.terms), kind, true));
+        if (kind == .skill) {
+            const marker = "skills/example/SKILL.md";
+            const marker_pattern = "!skills/example/*" ++ ".md";
+            try t.expectError(duplicate, parseInstalledProjectMembers(a, try Fixture.list(a, &.{ marker, marker_pattern, "-skills/example" }), .skill, true));
+            try t.expectError(duplicate, parseInstalledProjectMembers(a, try Fixture.list(a, &.{ marker, marker_pattern, "!" ++ marker }), .skill, true));
+            const empty_marker = try parseInstalledProjectMembers(a, try Fixture.list(a, &.{ marker, marker_pattern, "+" ++ marker, "-" ++ marker }), .skill, true);
+            try t.expectEqual(@as(usize, 0), empty_marker.len);
         }
     }
 }
