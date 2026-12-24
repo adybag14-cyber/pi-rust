@@ -204,6 +204,7 @@ const Menu = struct {
     model_scope_keys: keymap.ModelScopeBindings = .{},
     startup_save: ?StartupSaveGesture = null,
     owned_tree_all_toggle: bool = false,
+    tree_editor_pages: ?TreeEditorPages = null,
     owned_cancelled: ?*bool = null,
     fork_newest_matching: bool = false,
     fork_escape_timeout_ms: ?u16 = null,
@@ -479,6 +480,19 @@ const Menu = struct {
             .@"tui.select.confirm", .@"tui.select.cancel" => unreachable,
         }
         self.rememberTreeQueryMove(previous);
+        return true;
+    }
+
+    fn treeEditorPageShortcut(self: *Menu, key: Key) bool {
+        const pages = self.tree_editor_pages orelse return false;
+        if (self.tree == null or (key != .@"ctrl+b" and key != .@"ctrl+f")) return false;
+        const previous = self.pos;
+        if (pages.get(key)) |direction| switch (direction) {
+            .up => self.pos -|= self.page,
+            .down => self.pos = @min(self.pos +| self.page, self.count -| 1),
+        };
+        self.rememberTreeQueryMove(previous);
+        // A displaced or explicitly unbound chord must not fall through.
         return true;
     }
 
@@ -1500,6 +1514,9 @@ const Menu = struct {
                     // EOF or query clearing in this scoped picker.
                     if (self.direct_tree_filter_toggles and (key == .@"ctrl+d" or key == .@"ctrl+u")) continue;
                 }
+                if (b == 0x02 or b == 0x06) if (Key.editorControl(b)) |key| {
+                    if (self.treeEditorPageShortcut(key)) continue;
+                };
             }
             switch (b) {
                 3 => return self.reportCancellation(),
@@ -1563,6 +1580,7 @@ const Menu = struct {
                             else => {},
                         };
                         if (self.pickerMoveShortcut(key)) continue;
+                        if (self.treeEditorPageShortcut(key)) continue;
                         if (self.wrappedExcerptMotion(key, wrapped_geometry)) continue;
                         // A removed modified chord does not fall back to the
                         // ordinary arrow behavior. Other surfaces stay unchanged.
@@ -1740,6 +1758,7 @@ pub const PickerKeys = struct {
     tree: keymap.TreeBindings = .{},
     direct_tree_filter_toggles: bool = false,
     owned_tree_all_toggle: bool = false,
+    tree_editor_pages: ?TreeEditorPages = null,
     moves: keymap.PickerMoveBindings = .{},
     transcript: ?keymap.TranscriptBindings = null,
     transcript_prompts: []const bool = &.{},
@@ -1755,6 +1774,42 @@ pub const PickerKeys = struct {
     transcript_wheel: ?@import("wheel.zig").Preference = null,
     transcript_wheel_accelerate: bool = true,
     editable_tree: ?TreeLabelEditor = null,
+};
+
+/// The two ordinary owned tree control chords follow their effective
+/// horizontal editor actions. Deliberately do not generalize this to arrows
+/// (native hierarchy navigation) or arbitrary remapped editor shortcuts.
+pub const TreeEditorPages = struct {
+    const Direction = enum { up, down };
+    backward: ?Direction,
+    forward: ?Direction,
+
+    pub fn fromBindings(bindings: ?*const keymap.Bindings) TreeEditorPages {
+        return .{ .backward = resolve(bindings, .@"ctrl+b"), .forward = resolve(bindings, .@"ctrl+f") };
+    }
+
+    fn resolve(bindings: ?*const keymap.Bindings, key: Key) ?Direction {
+        const normal = key.nativeEdit() orelse return null;
+        const effective = if (bindings) |map| map.gesture(key) orelse unchanged: {
+            // Match the existing editor's profile replacement and legacy
+            // alias boundary; do not invent a page action for another binding.
+            if (map.lookup(key) != null or map.replaces(normal)) return null;
+            break :unchanged normal;
+        } else normal;
+        return switch (effective) {
+            .@"tui.editor.cursorLeft" => .up,
+            .@"tui.editor.cursorRight" => .down,
+            else => null,
+        };
+    }
+
+    fn get(self: TreeEditorPages, key: Key) ?Direction {
+        return switch (key) {
+            .@"ctrl+b" => self.backward,
+            .@"ctrl+f" => self.forward,
+            else => null,
+        };
+    }
 };
 
 pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys) !?usize {
@@ -1896,6 +1951,7 @@ fn selectMenuImpl(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
         .tree_keys = bindings.tree,
         .direct_tree_filter_toggles = bindings.direct_tree_filter_toggles,
         .owned_tree_all_toggle = bindings.owned_tree_all_toggle and bindings.direct_tree_filter_toggles and cancelled == null,
+        .tree_editor_pages = if (bindings.owned_tree_all_toggle and bindings.direct_tree_filter_toggles and cancelled == null) bindings.tree_editor_pages else null,
         .editable_tree = bindings.editable_tree,
         .picker_moves = bindings.moves,
         .transcript_moves = bindings.transcript,

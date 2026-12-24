@@ -1502,13 +1502,15 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             if (ctx.bindings) |bindings| .{ .bindings = bindings, .selected = &copy_requested } else null
         else
             null;
+        const owned_tree = cancelled == null and ctx.local_fullscreen and ctx.local_transcript_viewport and ctx.sess == &store.session;
         var initial = view.selected;
         while (true) {
             copy_requested = false;
             const chosen = try selectTracked(ctx, reader, "Select branch tip", labels, initial, layout, .{
                 .tree = tree_keys,
                 .direct_tree_filter_toggles = true,
-                .owned_tree_all_toggle = cancelled == null and ctx.local_fullscreen and ctx.local_transcript_viewport and ctx.sess == &store.session,
+                .owned_tree_all_toggle = owned_tree,
+                .tree_editor_pages = if (owned_tree) picker.TreeEditorPages.fromBindings(ctx.bindings) else null,
                 .moves = profileMoves(ctx),
                 .tree_copy = copy,
                 .editable_tree = if (edit_enabled) .{
