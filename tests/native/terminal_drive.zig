@@ -134,6 +134,9 @@ pub const Drive = struct {
             if (stage.confirm_windows_resize and stage.resize == null) return error.MissingConsoleSizeConfirmationTarget;
             if (stage.resize) |s| if (s.columns == 0 or s.columns > 200 or s.rows == 0 or s.rows > 80) return error.UnboundedConsoleSize;
         }
+        if (comptime @import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) {
+            if (isFollowUpChordFixture(options)) try checkFollowUpPromptReadinessControls(io, options);
+        }
         return .{ .options = options, .deadline = proc.now(io, options.timeout_ms) };
     }
 
@@ -162,29 +165,17 @@ pub const Drive = struct {
                 if (!raw) break :blk false;
                 if (stage.wait_for == .initial and self.options.resume_mode)
                     break :blk std.mem.indexOf(u8, view, "Filter:") != null;
-                if (std.mem.indexOf(u8, view, "session entries") == null) break :blk false;
-                // Truecolor wraps the rendered prompt in start and reset SGR.
-                // Wait for the complete prompt, not just a marker earlier in
-                // the status screen or an incomplete escape sequence.
-                const software_caret = "\x1b7\x1b[7m \x1b[27m\x1b8";
-                break :blk if (windows)
-                    std.mem.indexOfScalar(u8, view, '>') != null
-                else posix: {
-                    if (std.mem.endsWith(u8, view, "> " ++ software_caret) or
-                        std.mem.endsWith(u8, view, "> \x1b[0m" ++ software_caret))
-                        break :posix true;
-
-                    // The owned software composer hides the real cursor before
-                    // its bare prompt and restores it when it leaves. A read
-                    // can stop between this prompt and the complete caret.
-                    const hidden = std.mem.lastIndexOf(u8, view, "\x1b[?25l");
-                    const shown = std.mem.lastIndexOf(u8, view, "\x1b[?25h");
-                    const software = if (hidden) |at| shown == null or at > shown.? else false;
-                    break :posix !software and (std.mem.endsWith(u8, view, "> ") or
-                        std.mem.endsWith(u8, view, "> \x1b[0m"));
-                };
+                break :blk completePrompt(view, raw, windows);
             },
-            .saw => |pattern| std.mem.indexOf(u8, view, pattern) != null,
+            .saw => |pattern| blk: {
+                if (std.mem.indexOf(u8, view, pattern) == null) break :blk false;
+                // Only this fixed POSIX fixture's second hold sends Ctrl+Q
+                // after a reply. Do not send it until the next composer owns
+                // raw input and has painted the complete fresh prompt.
+                if (!windows and self.index == 3 and isFollowUpChordFixture(self.options))
+                    break :blk completePrompt(view, raw, false);
+                break :blk true;
+            },
         };
         if (!ready) return null;
         self.started = true;
@@ -217,6 +208,122 @@ pub const Drive = struct {
         self.deadline = proc.now(io, self.options.stage_timeout_ms);
     }
 };
+
+// The ordinary prompt receipt is unchanged. The fixed follow-up fixture
+// can require the same receipt in addition to its original reply marker.
+fn completePrompt(view: []const u8, raw: bool, windows: bool) bool {
+    if (!raw or std.mem.indexOf(u8, view, "session entries") == null) return false;
+    // Truecolor wraps the rendered prompt in start and reset SGR.
+    // Wait for the complete prompt, not just a marker earlier in
+    // the status screen or an incomplete escape sequence.
+    const software_caret = "\x1b7\x1b[7m \x1b[27m\x1b8";
+    if (windows) return std.mem.indexOfScalar(u8, view, '>') != null;
+    if (std.mem.endsWith(u8, view, "> " ++ software_caret) or
+        std.mem.endsWith(u8, view, "> \x1b[0m" ++ software_caret))
+        return true;
+
+    // The owned software composer hides the real cursor before
+    // its bare prompt and restores it when it leaves. A read
+    // can stop between this prompt and the complete caret.
+    const hidden = std.mem.lastIndexOf(u8, view, "\x1b[?25l");
+    const shown = std.mem.lastIndexOf(u8, view, "\x1b[?25h");
+    const software = if (hidden) |at| shown == null or at > shown.? else false;
+    return !software and (std.mem.endsWith(u8, view, "> ") or
+        std.mem.endsWith(u8, view, "> \x1b[0m"));
+}
+
+// Restrict this extra receipt to the complete original offline fixture
+// tape and options, never an arbitrary reply marker or another fixture.
+fn isFollowUpChordFixture(options: Options) bool {
+    if (options.keys.len != 0 or options.resume_mode or options.force_stream or
+        options.fixture_url != null or options.mapped_thinking_fixture != null or options.no_session or
+        options.flags.len != 0 or !options.report_timeout_state or
+        options.timeout_ms != 16000 or options.stage_timeout_ms != 5000 or
+        !std.mem.eql(u8, options.session, "follow-up-compatibility.jsonl")) return false;
+    const needles = [_]?[]const u8{
+        null,
+        "Follow-up draft held locally; not sent.",
+        "| first chord",
+        "first literal reply",
+        "Follow-up draft held locally; not sent.",
+        "| /tree",
+        "second literal reply",
+    };
+    const tape = [_][]const u8{
+        "first chord\x1b\r",
+        "\x1b[1;3A",
+        "\r",
+        "/tree\x11",
+        "\x1bq",
+        "\r",
+        "/quit\r",
+    };
+    if (options.stages.len != tape.len) return false;
+    for (options.stages, needles, tape) |stage, needle, keys| {
+        if (stage.release != null or stage.resize != null or stage.confirm_windows_resize or
+            !std.mem.eql(u8, stage.keys, keys)) return false;
+        switch (stage.wait_for) {
+            .initial => if (needle != null) return false,
+            .saw => |actual| if (needle == null or !std.mem.eql(u8, actual, needle.?)) return false,
+            .prompt => return false,
+        }
+    }
+    return true;
+}
+
+// Run these deterministic controls in the exact stock POSIX fixture,
+// before its real deadline starts. No input or terminal is opened here.
+fn checkFollowUpPromptReadinessControls(io: Io, options: Options) !void {
+    const testing = std.testing;
+    const marker = "first literal reply";
+    const status = "\r\nmock / mock  |  2 session entries\r\n";
+    const prompt = "\x1b[?25l> ";
+    const caret = "\x1b7\x1b[7m \x1b[27m\x1b8";
+    const old = marker ++ status ++ prompt ++ caret;
+    var drive: Drive = .{
+        .options = options,
+        .index = 3,
+        .cursor = old.len,
+        .deadline = proc.now(io, options.stage_timeout_ms),
+    };
+    // A complete *stale* reply and caret cannot count; even a fresh
+    // complete prompt without the fresh reply cannot release keys.
+    try testing.expect((try drive.next(io, old, true, false)) == null);
+    try testing.expect((try drive.next(io, old ++ status ++ prompt ++ caret, true, false)) == null);
+    // Every incomplete fresh reply fails even with a complete prompt.
+    for (0..marker.len) |end| {
+        var parts: [old.len + marker.len + status.len + prompt.len + caret.len]u8 = undefined;
+        var used: usize = 0;
+        for ([_][]const u8{ old, marker[0..end], status, prompt, caret }) |part| {
+            @memcpy(parts[used..][0..part.len], part);
+            used += part.len;
+        }
+        try testing.expect((try drive.next(io, parts[0..used], true, false)) == null);
+        try testing.expect(!drive.started);
+    }
+    // A fresh reply alone, or any split of the software caret, must wait.
+    try testing.expect((try drive.next(io, old ++ marker, true, false)) == null);
+    const complete = old ++ marker ++ status ++ prompt ++ caret;
+    for (0..caret.len) |end| {
+        try testing.expect((try drive.next(io, complete[0 .. complete.len - caret.len + end], true, false)) == null);
+        try testing.expect(!drive.started);
+    }
+    try testing.expect((try drive.next(io, complete, false, false)) == null);
+    try testing.expect(!drive.started);
+    // Windows and an unrelated fixture keep the old marker-only path.
+    var windows_drive = drive;
+    try testing.expectEqualStrings("/tree\x11", (try windows_drive.next(io, old ++ marker, false, true)).?);
+    var unrelated = drive;
+    unrelated.options.session = "other-followup-fixture.jsonl";
+    try testing.expectEqualStrings("/tree\x11", (try unrelated.next(io, old ++ marker, false, false)).?);
+    // Only the original complete fresh marker plus real raw prompt may
+    // release the unchanged /tree + Ctrl+Q bytes.
+    try testing.expectEqualStrings("/tree\x11", (try drive.next(io, complete, true, false)).?);
+    try drive.written(io, "/tree\x11".len, complete.len);
+    try testing.expectEqual(@as(usize, 4), drive.index);
+    try testing.expect((try drive.next(io, complete, true, false)) == null);
+    try testing.expectEqualStrings("\x1bq", (try drive.next(io, complete ++ "Follow-up draft held locally; not sent.", false, false)).?);
+}
 
 // Only the fixed, offline transcript-motion fixture needs the extra Windows
 // returned-composer receipt. Match the original entire tape and options; no
