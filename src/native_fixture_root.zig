@@ -14,6 +14,11 @@ pub const identity = root.identity;
 
 pub const fixture_summary_decoder = @import("agent/summary_decode.zig").Decoder;
 pub const fixture_summary_adapter = @import("agent/summary_model.zig").Adapter;
+pub const fixture_summary_attempt = @import("agent/summary_attempt.zig");
+pub const fixture_summary_control = @import("agent/summary_provider.zig").AttemptControl;
+pub const fixture_summary_capture = @import("agent/summary_receipt.zig").Capture;
+pub const fixture_summary_receipt = @import("agent/summary_receipt.zig").Receipt;
+pub const fixture_summary_observation = @import("agent/summary_model.zig").Observation;
 
 comptime {
     if (@FieldType(fixture_summary_adapter, "client") != ai.ModelClient)
@@ -24,4 +29,8 @@ comptime {
     const ContextProvider = @typeInfo(@FieldType(coding_agent.slash.SlashContext, "branch_summary_provider")).optional.child;
     if (@typeInfo(@TypeOf(fixture_summary_adapter.provider)).@"fn".return_type.? != ContextProvider)
         @compileError("native fixture adapter must use the canonical picker provider type");
+    if (@typeInfo(@FieldType(coding_agent.slash.SlashContext, "branch_summary_factory")).optional.child != fixture_summary_attempt.Factory)
+        @compileError("native fixture must use the canonical summary attempt factory");
+    if (@typeInfo(@typeInfo(@FieldType(fixture_summary_attempt.Factory, "open")).pointer.child).@"fn".params[3].type.? != *fixture_summary_control)
+        @compileError("native fixture must use the canonical attempt control");
 }

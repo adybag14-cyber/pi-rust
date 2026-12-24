@@ -1004,6 +1004,56 @@ test "tree generated summary navigates before a selected native user draft and p
     try t.expect(!store.session.dirty);
 }
 
+test "tree factory is not opened on invalid selection identity or failed draft allocation" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(t.io, &dir_buf)];
+    var store = try session.Store.open(a, t.io, dir, dir, .{ .session_id = "fictional-tree-factory-preparation" });
+    defer store.deinit();
+    const root = try store.session.appendMessage(null, "user", "fictional root", null, null);
+    const chosen = try store.session.appendMessage(root, "user", "fictional literal draft", null, null);
+    const chosen_id = try a.dupe(u8, chosen);
+    defer a.free(chosen_id);
+    const tip = try store.session.appendMessage(chosen, "assistant", "fictional response", null, null);
+    const tip_id = try a.dupe(u8, tip);
+    defer a.free(tip_id);
+    try store.save(t.io);
+    const file = std.fs.path.basename(store.path.?);
+    const before = try tmp.dir.readFileAlloc(t.io, file, a, .limited(64 * 1024));
+    defer a.free(before);
+    const Probe = struct {
+        opens: usize = 0,
+
+        fn open(raw: ?*anyopaque, _: Allocator, _: Io, _: *SummaryControl) !summary_attempt.Attempt {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.opens += 1;
+            return error.UnexpectedFixtureOpen;
+        }
+    };
+    var probe: Probe = .{};
+    var reader = Io.Reader.fixed("");
+    const config: BranchSummaryContext = .{
+        .source = .{ .factory = .{ .capability = .{ .context = &probe, .open = Probe.open }, .reader = &reader, .interrupts = null } },
+        .options = .{ .policy = .{}, .context_window = 32_768 },
+    };
+    const entry = store.session.entry(chosen_id).?;
+    const copy = entry.*;
+    try t.expectError(error.InvalidSession, selectGeneratedTree(&store, t.io, a, &store.session, &copy, config));
+    var zero: [0]u8 = .{};
+    var exhausted = std.heap.FixedBufferAllocator.init(&zero);
+    try t.expectError(error.OutOfMemory, selectGeneratedTree(&store, t.io, exhausted.allocator(), &store.session, entry, config));
+    try t.expectEqual(@as(usize, 0), probe.opens);
+    try t.expectEqualStrings(tip_id, store.session.lastEntryId().?);
+    try t.expectEqual(@as(usize, 3), store.session.entries.items.len);
+    try t.expect(!store.session.dirty);
+    const after = try tmp.dir.readFileAlloc(t.io, file, a, .limited(64 * 1024));
+    defer a.free(after);
+    try t.expectEqualStrings(before, after);
+}
+
 fn treeRowText(a: std.mem.Allocator, row: tree_project.Row, e: session.SessionEntry, row_index: usize, selected: usize, label: ?[]const u8) ![]u8 {
     const gutter = "| " ** 6;
     const indent = gutter[0 .. @min(row.indent, 6) * 2];
