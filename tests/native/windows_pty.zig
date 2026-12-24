@@ -178,7 +178,9 @@ fn environmentBlock(ctx: *const Case) ![]const u16 {
 fn launch(ctx: *const Case, console: H, options: Options) !ProcInfo {
     var args: std.ArrayList([]const u8) = .empty;
     try args.append(ctx.a, ctx.binary);
-    if (options.fixture_url) |url| {
+    if (try driving.mappedThinkingArgs(ctx, options)) |mapped| {
+        try args.appendSlice(ctx.a, mapped);
+    } else if (options.fixture_url) |url| {
         if (!Case.localBase(url)) return error.NonLoopbackFixture;
         try args.appendSlice(ctx.a, &.{
             "--provider", "openai",   "--base-url",           url,    "--api-key", "dummy",
@@ -730,6 +732,7 @@ pub fn run(ctx: *Case, options: Options) !Result {
 }
 
 fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
+    if (options.mapped_thinking_fixture != null and proof != null) return error.InvalidMappedThinkingFixture;
     var drive = try driving.Drive.init(ctx.io, options);
     var input = try Pipe.create();
     defer input.close();

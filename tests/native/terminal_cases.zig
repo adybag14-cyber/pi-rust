@@ -109,6 +109,7 @@ pub const cases = .{
     .{ "test_startup_theme_pairs_save_only_selected_profile_palettes_after_confirmation", saveProfileThemePair },
     .{ "test_rebound_model_and_cycle_save_review_only_the_selected_startup_values", modelStartupSaveKeys },
     .{ "test_rebound_thinking_save_preserves_runtime_enter_and_requires_confirmation", thinkingStartupSaveKeys },
+    .{ "test_fullscreen_mapped_thinking_uses_one_supported_level_order_and_confirmed_save", mappedThinkingSelection },
     .{ "test_fullscreen_cluster_movement_and_delete_preserve_exact_utf8", unicodeClusters },
     .{ "test_fullscreen_word_moves_recognize_unicode_separators", unicodeWordMoves },
     .{ "test_fullscreen_status_reports_active_ancestry_and_not_just_tree_totals", activeAncestry },
@@ -8368,6 +8369,53 @@ fn thinkingStartupSaveKeys(ctx: *Case) !void {
             try std.testing.expectEqualStrings("high", file.object.get("defaultThinkingLevel").?.string);
         }
     }
+}
+
+fn mappedThinkingSelection(ctx: *Case) !void {
+    const t = std.testing;
+    const driving = @import("terminal_drive.zig");
+    const profile = "agent/settings.json";
+    const initial = driving.mapped_thinking_profile;
+    const bindings = driving.mapped_thinking_bindings;
+    try ctx.write(profile, initial);
+    try ctx.write("agent/keybindings.json", bindings);
+    try ctx.write(driving.mapped_thinking_catalogue_path, driving.mapped_thinking_catalogue);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const before = try ctx.sessionFiles();
+
+    // This isolated synthetic catalogue exercises the real TUI without a
+    // mock provider, first-party metadata override, or network request.
+    const runtime = try checkTerm(try terminal.run(ctx, .{
+        .mapped_thinking_fixture = .runtime,
+        .no_session = true,
+        .timeout_ms = 20000,
+        .report_timeout_state = true,
+        .stages = driving.mappedThinkingStages(.runtime),
+    }));
+    try Case.contains(runtime, "[0/0] Filter: off");
+    try Case.contains(runtime, "[1/1] Filter: high");
+    try Case.contains(runtime, "Thinking (prompt guidance): high");
+    try t.expectEqualStrings(initial, try ctx.read(profile));
+
+    // Starting outside the map, the first real picker selection is minimal.
+    // A confirmed startup save must not change the current runtime choice.
+    const saved = try checkTerm(try terminal.run(ctx, .{
+        .mapped_thinking_fixture = .saved,
+        .no_session = true,
+        .timeout_ms = 16000,
+        .report_timeout_state = true,
+        .stages = driving.mappedThinkingStages(.saved),
+    }));
+    try Case.contains(saved, "Thinking (prompt guidance): minimal");
+    try Case.contains(saved, "Thinking (prompt guidance): low");
+    const configured = try ctx.parse(try ctx.read(profile));
+    try t.expectEqualStrings(driving.mapped_thinking_provider, try Case.text(configured, "defaultProvider"));
+    try t.expectEqualStrings("medium", try Case.text(configured, "defaultThinkingLevel"));
+    try t.expect(try Case.truth(configured, "unchanged"));
+    try t.expectEqualStrings(bindings, try ctx.read("agent/keybindings.json"));
+    try t.expectEqualStrings(driving.mapped_thinking_catalogue, try ctx.read(driving.mapped_thinking_catalogue_path));
+    try Case.expectStringList(before, try ctx.sessionFiles());
 }
 
 fn profileKeymap(ctx: *Case) !void {
