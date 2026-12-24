@@ -11,6 +11,87 @@ pub const Format = enum { chat, responses };
 /// and an invalid/absent body supplies no claim of zero cost.
 pub const Observation = union(enum) { unvalidated_response, validated_envelope: ?ai.Usage };
 
+/// Provider-reported scalar presence, before the ordinary compatibility
+/// normalizer can default an unavailable/invalid cached count to zero. Only
+/// an explicit cache split and total produce a legacy normalized receipt.
+/// This is a numeric observation, never a bill or a pricing estimate.
+pub const NumericObservation = union(enum) {
+    unvalidated,
+    missing,
+    malformed,
+    reported: struct {
+        input_total: u64,
+        output_total: u64,
+        cached_tokens: ?u64,
+        total_tokens: ?u64,
+        reasoning_tokens: ?u64,
+        image_tokens: ?u64,
+        normalized: ?ai.Usage,
+    },
+};
+
+fn numericField(obj: Value, name: []const u8) error{MalformedSummaryUsage}!?u64 {
+    const raw = obj.object.get(name) orelse return null;
+    if (raw != .integer or raw.integer < 0) return error.MalformedSummaryUsage;
+    return @intCast(raw.integer);
+}
+
+fn detailObject(obj: Value, name: []const u8) error{MalformedSummaryUsage}!?Value {
+    const raw = obj.object.get(name) orelse return null;
+    // Optional absent/null containers do not prove scalar zero. A present
+    // scalar inside a valid object must actually be a nonnegative integer.
+    return switch (raw) {
+        .null => null,
+        .object => raw,
+        else => error.MalformedSummaryUsage,
+    };
+}
+
+fn strictNumeric(raw: Value, format: Format) !NumericObservation {
+    const chat = format == .chat;
+    // Keep the isolated canonical wire format explicit. A compatibility
+    // alias must not rescue or mask a malformed counter/detail in its peer.
+    for (if (chat)
+        [_][]const u8{ "input_tokens", "output_tokens", "input_tokens_details", "output_tokens_details" }
+    else
+        [_][]const u8{ "prompt_tokens", "completion_tokens", "prompt_tokens_details", "completion_tokens_details" }) |alias|
+    {
+        if (raw.object.contains(alias)) return error.MalformedSummaryUsage;
+    }
+    const input = (try numericField(raw, if (chat) "prompt_tokens" else "input_tokens")) orelse return error.MalformedSummaryUsage;
+    const output = (try numericField(raw, if (chat) "completion_tokens" else "output_tokens")) orelse return error.MalformedSummaryUsage;
+    const input_details = try detailObject(raw, if (chat) "prompt_tokens_details" else "input_tokens_details");
+    const output_details = try detailObject(raw, if (chat) "completion_tokens_details" else "output_tokens_details");
+    const cached = if (input_details) |details| try numericField(details, "cached_tokens") else null;
+    const reasoning = if (output_details) |details| try numericField(details, "reasoning_tokens") else null;
+    const images = if (output_details) |details| try numericField(details, "image_tokens") else null;
+    const total = try numericField(raw, "total_tokens");
+    if ((cached orelse 0) > input or (reasoning orelse 0) > output or (images orelse 0) > output) return error.MalformedSummaryUsage;
+    // Use the established decoder only after validating every consumed
+    // canonical numeric field. Without cache/total presence, retain raw
+    // aggregate observations, but do not export a guessed Usage scalar.
+    const normalized: ?ai.Usage = if (cached != null and total != null)
+        ai.Usage.parse(raw, .openai) orelse return error.MalformedSummaryUsage
+    else
+        null;
+    return .{ .reported = .{
+        .input_total = input,
+        .output_total = output,
+        .cached_tokens = cached,
+        .total_tokens = total,
+        .reasoning_tokens = reasoning,
+        .image_tokens = images,
+        .normalized = normalized,
+    } };
+}
+
+fn numericObservation(raw: ?Value, format: Format) NumericObservation {
+    const value = raw orelse return .missing;
+    if (value == .null) return .missing;
+    if (value != .object) return .malformed;
+    return strictNumeric(value, format) catch .malformed;
+}
+
 const Decision = struct {
     refused: bool = false,
     truncated: bool = false,
@@ -119,6 +200,7 @@ fn inspectResponses(root: Value) !Decision {
 pub const Decoder = struct {
     used: bool = false,
     observed: Observation = .unvalidated_response,
+    numeric: NumericObservation = .unvalidated,
 
     /// A single explicitly supplied offline body. Read usage only after the
     /// strict summary shape is structurally valid, before refusal/truncation
@@ -137,7 +219,8 @@ pub const Decoder = struct {
             .chat => inspectChat(root),
             .responses => inspectResponses(root),
         };
-        self.observed = .{ .validated_envelope = ai.Usage.parse(root.object.get("usage"), .openai) };
+        self.numeric = numericObservation(root.object.get("usage"), format);
+        self.observed = .{ .validated_envelope = if (self.numeric == .reported) self.numeric.reported.normalized else null };
         try decision.check();
         var result = try switch (format) {
             .chat => ai.openai.parseOpenAIResponse(a, raw),
@@ -145,6 +228,9 @@ pub const Decoder = struct {
         };
         errdefer result.deinit(a);
         if (result.tool_calls.len != 0) return error.NonTextSummaryResponse;
+        // The ordinary decoder remains compatible; only this isolated
+        // summary result suppresses the unproven defaulted Usage scalar.
+        result.usage = self.observed.validated_envelope;
         return result;
     }
 };
@@ -497,4 +583,211 @@ test "isolated rejected summary bodies never save RPC or branch text and preserv
     try t.expect(std.meta.eql(original_usage, reopened.usageTotals()));
     try expectDrafts(&server.queue, a, revision);
     try t.expectEqual(@as(usize, 0), ordinary.calls);
+}
+
+fn usageFixtureBody(a: Allocator, format: Format, usage: ?[]const u8, refusal: bool) ![]u8 {
+    const base = switch (format) {
+        .chat => if (refusal)
+            "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"fictional mixed text\",\"refusal\":\"fictional refusal marker\"}}]"
+        else
+            "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"fictional permitted summary\"}}]",
+        .responses => if (refusal)
+            "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional mixed text\"},{\"type\":\"refusal\",\"refusal\":\"fictional refusal marker\"}]}]"
+        else
+            "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional permitted summary\"}]}]",
+    };
+    return if (usage) |value| std.mem.concat(a, u8, &.{ base, ",\"usage\":", value, "}" }) else std.mem.concat(a, u8, &.{ base, "}" });
+}
+
+const chat_bad_cache = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":\"malformed\"}}";
+const responses_bad_cache = "{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16,\"input_tokens_details\":{\"cached_tokens\":\"malformed\"}}";
+
+test "summary numeric observations preserve explicit cached zero, omitted details and malformed counts" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Case = struct {
+        chat: ?[]const u8,
+        responses: ?[]const u8,
+        expected: enum { missing, malformed, reported },
+        cache: ?u64 = null,
+        total: ?u64 = null,
+        reasoning: ?u64 = null,
+        images: ?u64 = null,
+        normalized: bool = false,
+        ordinary_cache: ?u64 = null,
+    };
+    const cases = [_]Case{
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":0},\"completion_tokens_details\":{\"reasoning_tokens\":0,\"image_tokens\":0}}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens_details\":{\"reasoning_tokens\":0,\"image_tokens\":0}}",
+            .expected = .reported,
+            .cache = 0,
+            .total = 16,
+            .reasoning = 0,
+            .images = 0,
+            .normalized = true,
+            .ordinary_cache = 0,
+        },
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":3}}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16,\"input_tokens_details\":{\"cached_tokens\":3}}",
+            .expected = .reported,
+            .cache = 3,
+            .total = 16,
+            .normalized = true,
+            .ordinary_cache = 3,
+        },
+        .{ .chat = null, .responses = null, .expected = .missing },
+        .{ .chat = "null", .responses = "null", .expected = .missing },
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16}",
+            .expected = .reported,
+            .total = 16,
+            .ordinary_cache = 0,
+        },
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":{}}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16,\"input_tokens_details\":{}}",
+            .expected = .reported,
+            .total = 16,
+            .ordinary_cache = 0,
+        },
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":null}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16,\"input_tokens_details\":null}",
+            .expected = .reported,
+            .total = 16,
+            .ordinary_cache = 0,
+        },
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":0}}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"input_tokens_details\":{\"cached_tokens\":0}}",
+            .expected = .reported,
+            .cache = 0,
+            .ordinary_cache = 0,
+        },
+        .{ .chat = chat_bad_cache, .responses = responses_bad_cache, .expected = .malformed, .ordinary_cache = 0 },
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":-1}}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16,\"input_tokens_details\":{\"cached_tokens\":-1}}",
+            .expected = .malformed,
+            .ordinary_cache = 0,
+        },
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":0.5}}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16,\"input_tokens_details\":{\"cached_tokens\":0.5}}",
+            .expected = .malformed,
+            .ordinary_cache = 0,
+        },
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":null}}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16,\"input_tokens_details\":{\"cached_tokens\":null}}",
+            .expected = .malformed,
+            .ordinary_cache = 0,
+        },
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":[]}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16,\"input_tokens_details\":[]}",
+            .expected = .malformed,
+            .ordinary_cache = 0,
+        },
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":13}}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16,\"input_tokens_details\":{\"cached_tokens\":13}}",
+            .expected = .malformed,
+        },
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":0},\"completion_tokens_details\":{\"reasoning_tokens\":\"oops\"}}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens_details\":{\"reasoning_tokens\":\"oops\"}}",
+            .expected = .malformed,
+            .ordinary_cache = 0,
+        },
+        .{
+            .chat = "{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":\"16\",\"prompt_tokens_details\":{\"cached_tokens\":0}}",
+            .responses = "{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":\"16\",\"input_tokens_details\":{\"cached_tokens\":0}}",
+            .expected = .malformed,
+            .ordinary_cache = 0,
+        },
+        .{
+            .chat = "{\"prompt_tokens\":12,\"input_tokens\":\"bad-alias\",\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":0}}",
+            .responses = "{\"input_tokens\":12,\"prompt_tokens\":\"bad-alias\",\"output_tokens\":4,\"total_tokens\":16,\"input_tokens_details\":{\"cached_tokens\":0}}",
+            .expected = .malformed,
+            .ordinary_cache = 0,
+        },
+        .{ .chat = "\"not-usage\"", .responses = "\"not-usage\"", .expected = .malformed },
+    };
+    for (cases) |case| {
+        for ([_]Format{ .chat, .responses }, [_]?[]const u8{ case.chat, case.responses }) |format, usage| {
+            const raw = try usageFixtureBody(a, format, usage, false);
+            defer a.free(raw);
+            var ordinary = try switch (format) {
+                .chat => ai.openai.parseOpenAIResponse(a, raw),
+                .responses => ai.responses.parseResponse(a, raw),
+            };
+            defer ordinary.deinit(a);
+            try t.expectEqualStrings("fictional permitted summary", ordinary.content);
+            if (case.ordinary_cache) |old| {
+                try t.expectEqual(old, ordinary.usage.?.cacheRead);
+                try t.expect(ordinary.usage.?.cost == null);
+            } else try t.expect(ordinary.usage == null);
+            var decoder: Decoder = .{};
+            var isolated = try decoder.decode(a, format, raw);
+            defer isolated.deinit(a);
+            try t.expectEqualStrings(ordinary.content, isolated.content);
+            try t.expect(decoder.observed == .validated_envelope);
+            switch (case.expected) {
+                .missing => try t.expect(decoder.numeric == .missing),
+                .malformed => try t.expect(decoder.numeric == .malformed),
+                .reported => {
+                    try t.expect(decoder.numeric == .reported);
+                    const reported = decoder.numeric.reported;
+                    try t.expectEqual(@as(u64, 12), reported.input_total);
+                    try t.expectEqual(@as(u64, 4), reported.output_total);
+                    try t.expectEqual(case.cache, reported.cached_tokens);
+                    try t.expectEqual(case.total, reported.total_tokens);
+                    try t.expectEqual(case.reasoning, reported.reasoning_tokens);
+                    try t.expectEqual(case.images, reported.image_tokens);
+                    try t.expectEqual(case.normalized, reported.normalized != null);
+                },
+            }
+            try t.expectEqual(case.normalized, isolated.usage != null);
+            try t.expect(std.meta.eql(isolated.usage, decoder.observed.validated_envelope));
+            if (isolated.usage) |known| {
+                try t.expectEqual(case.cache.?, known.cacheRead);
+                try t.expectEqual(case.total.?, known.totalTokens);
+                try t.expectEqual(@as(u64, 12) - case.cache.?, known.input);
+                try t.expect(known.cost == null);
+            }
+        }
+    }
+}
+
+test "summary adapter and refused envelopes do not propagate malformed cached counts as zero usage" {
+    const t = std.testing;
+    const a = t.allocator;
+    const summary = @import("summary_provider.zig");
+    const summary_model = @import("summary_model.zig");
+    const request: summary.Request = .{ .purpose = .compaction, .rows = &.{.{ .role = "user", .text = "fictional request" }}, .custom_instructions = "" };
+    for ([_]Format{ .chat, .responses }, [_][]const u8{ chat_bad_cache, responses_bad_cache }) |format, usage| {
+        const raw = try usageFixtureBody(a, format, usage, false);
+        defer a.free(raw);
+        const malformed_refusal = try usageFixtureBody(a, format, usage, true);
+        defer a.free(malformed_refusal);
+        var fake: FictionalWireClient = .{ .fixture = .{ .format = format, .raw = raw }, .purpose = .compaction };
+        var adapter: summary_model.Adapter = .{ .allocator = a, .client = .{ .ptr = &fake, .completeFn = FictionalWireClient.complete } };
+        var output: [128]u8 = undefined;
+        try t.expectEqualStrings("fictional permitted summary", try adapter.provider().generate(request, &output));
+        try t.expectEqual(@as(usize, 1), fake.calls);
+        try t.expect(fake.decoder.numeric == .malformed);
+        try t.expect(adapter.observation() == .response_observed and adapter.observation().response_observed.usage == null);
+        fake = .{ .fixture = .{ .format = format, .raw = malformed_refusal }, .purpose = .compaction };
+        adapter = .{ .allocator = a, .client = .{ .ptr = &fake, .completeFn = FictionalWireClient.complete } };
+        try t.expectError(error.SummaryProviderRefused, adapter.provider().generate(request, &output));
+        try t.expectEqual(@as(usize, 1), fake.calls);
+        try t.expect(fake.decoder.numeric == .malformed);
+        try t.expect(fake.decoder.observed == .validated_envelope and fake.decoder.observed.validated_envelope == null);
+        try t.expect(adapter.observation() == .client_invoked_response_unknown);
+        for (output) |byte| try t.expectEqual(@as(u8, 0), byte);
+    }
 }
