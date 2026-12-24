@@ -61,8 +61,8 @@ fn markedPromptComparisonKey(arg: []const u8) []const u8 {
     if (std.mem.startsWith(u8, arg, "././") and configured_files.isPortableRelativePath(arg[4..])) return arg[2..];
     return arg;
 }
-// This key is eligible only for a marked, single-component portable file
-// spelling. It is remembered separately, after the held loader proves a file.
+// This key retains the full portable relative file spelling. It is
+// remembered separately, only after the held loader proves a regular file.
 fn markedPromptRegularFileKey(arg: []const u8) ?[]const u8 {
     const leaf = if (std.mem.startsWith(u8, arg, "././"))
         arg[4..]
@@ -70,7 +70,7 @@ fn markedPromptRegularFileKey(arg: []const u8) ?[]const u8 {
         arg[2..]
     else
         arg;
-    if (!std.mem.endsWith(u8, leaf, ".md") or std.mem.indexOfScalar(u8, leaf, '/') != null or !configured_files.isPortableRelativePath(leaf)) return null;
+    if (!std.mem.endsWith(u8, leaf, ".md") or !configured_files.isPortableRelativePath(leaf)) return null;
     return leaf;
 }
 const ExplicitParts = struct {
@@ -4269,11 +4269,30 @@ test "marked prompt regular file key admits only the three portable single compo
         try t.expectEqualStrings("name.md", markedPromptRegularFileKey(raw) orelse return error.TestUnexpectedResult);
     }
     for ([_][]const u8{
-        "name",              "./name",     "././name", "./././name.md", "sub/name.md",  "./sub/name.md", "././sub/name.md",
-        "./.hidden.md",      ".md",        "././.md",  "con.md",        "././name.md/", "../name.md",    "name.MD",
-        "././name\\file.md", ".\\name.md", "/name.md", "C:/name.md",
+        "name",         "./name",     "././name",   "./././name.md",
+        "./.hidden.md", ".md",        "././.md",    "con.md",
+        "././name.md/", "../name.md", "name.MD",    "././name\\file.md",
+        ".\\name.md",   "/name.md",   "C:/name.md",
     }) |raw| try t.expect(markedPromptRegularFileKey(raw) == null);
     try t.expect(!eq(markedPromptRegularFileKey("name.md").?, markedPromptRegularFileKey("./other.md").?));
+}
+
+test "marked prompt regular file key retains complete portable nested file identities" {
+    const t = std.testing;
+    for ([_][]const u8{ "sub/name.md", "other/name.md", "sub/deeper/name.md", "a/b/c/d/e/f/g/h.md" }) |suffix| {
+        const first = try std.fmt.allocPrint(t.allocator, "./{s}", .{suffix});
+        defer t.allocator.free(first);
+        const second = try std.fmt.allocPrint(t.allocator, "././{s}", .{suffix});
+        defer t.allocator.free(second);
+        try t.expectEqualStrings(suffix, markedPromptRegularFileKey(suffix).?);
+        try t.expectEqualStrings(suffix, markedPromptRegularFileKey(first).?);
+        try t.expectEqualStrings(suffix, markedPromptRegularFileKey(second).?);
+    }
+    try t.expect(!eq(markedPromptRegularFileKey("sub/name.md").?, markedPromptRegularFileKey("./other/name.md").?));
+    for ([_][]const u8{
+        "./././sub/name.md", "sub/../name.md", "sub//name.md",         "sub/./name.md", "/sub/name.md", "./sub/.hidden.md",
+        "./sub/name.md/",    "sub\\name.md",   "a/b/c/d/e/f/g/h/i.md", "sub/name.MD",   "sub/dir",
+    }) |raw| try t.expect(markedPromptRegularFileKey(raw) == null);
 }
 
 test "repeated exact marked prompt files and directories are admitted once per reload" {
@@ -4489,6 +4508,177 @@ test "repeated exact marked prompt files and directories are admitted once per r
     try t.expectEqualSlices(usize, &.{ 3, 0, 0, 0 }, &Probe.opens);
     try t.expectEqual(@as(usize, 1), skill_snapshot.found.len);
     try t.expectEqualStrings("m04-dedup-skill", skill_snapshot.found[0].name);
+}
+
+test "nested marked prompt regular file identities preserve full paths and last good across reload" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    const live_state = @import("live_state.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    try tmp.dir.createDirPath(plain, "work/sub/m04-nested-folder.md");
+    try tmp.dir.createDirPath(plain, "work/other");
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const sub_file = try std.fs.path.join(a, &.{ cwd, "sub", "m04-nested-shared.md" });
+    const other_file = try std.fs.path.join(a, &.{ cwd, "other", "m04-nested-shared.md" });
+
+    const Fixture = struct {
+        fn bodies(dir: Io.Dir, selected: []const u8) !void {
+            try dir.writeFile(t.io, .{ .sub_path = "work/sub/m04-nested-shared.md", .data = selected });
+            try dir.writeFile(t.io, .{ .sub_path = "work/other/m04-nested-shared.md", .data = "other fictional shared body" });
+            try dir.writeFile(t.io, .{ .sub_path = "work/sub/m04-nested-folder.md/m04-nested-child.md", .data = "nested directory body" });
+            try dir.writeFile(t.io, .{ .sub_path = "work/sub/m04-nested-unique.md", .data = "distinct fictional sibling" });
+        }
+
+        fn expectBodies(alloc: Allocator, snapshot: *const Snapshot, selected: []const u8, selected_path: []const u8) !void {
+            try t.expectEqual(@as(usize, 3), snapshot.commands.len);
+            for (snapshot.commands, [_][]const u8{ "m04-nested-shared", "m04-nested-child", "m04-nested-unique" }) |command, name| {
+                try t.expectEqualStrings(name, command.name);
+                try t.expectEqualStrings("cli", command.sourceInfo.source);
+                try t.expectEqualStrings("temporary", command.sourceInfo.scope);
+            }
+            try t.expectEqualStrings(selected_path, snapshot.commands[0].sourceInfo.path);
+            try t.expectEqualStrings(selected, (try snapshot.expand(alloc, "/m04-nested-shared", "offline", "fixture")) orelse return error.TestUnexpectedResult);
+            try t.expectEqualStrings("nested directory body", (try snapshot.expand(alloc, "/m04-nested-child", "offline", "fixture")) orelse return error.TestUnexpectedResult);
+            try t.expectEqualStrings("distinct fictional sibling", (try snapshot.expand(alloc, "/m04-nested-unique", "offline", "fixture")) orelse return error.TestUnexpectedResult);
+            try t.expectEqualStrings(selected, (try snapshot.initialTemplate(alloc, "m04-nested-shared", "offline", "fixture")) orelse return error.TestUnexpectedResult);
+            try t.expect((try snapshot.initialTemplate(alloc, "sub/m04-nested-shared.md", "offline", "fixture")) == null);
+        }
+    };
+    const Probe = struct {
+        threadlocal var opens: [4]usize = .{ 0, 0, 0, 0 };
+        threadlocal var refuse_first = false;
+
+        fn reset(deny_first: bool) void {
+            opens = .{ 0, 0, 0, 0 };
+            refuse_first = deny_first;
+        }
+
+        fn openFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            const leaf = std.fs.path.basename(path);
+            for ([_][]const u8{ "m04-nested-shared.md", "m04-nested-child.md", "m04-nested-unique.md" }, 0..) |expected, i| {
+                if (!eq(leaf, expected)) continue;
+                opens[i] += 1;
+                if (i == 0 and refuse_first) return error.AccessDenied;
+                break;
+            }
+            return t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (eq(std.fs.path.basename(path), "m04-nested-folder.md")) opens[3] += 1;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, opts);
+        }
+    };
+
+    const bare_first = [_][]const u8{
+        "sub/m04-nested-shared.md", "./sub/m04-nested-shared.md", "././sub/m04-nested-shared.md", "other/m04-nested-shared.md",
+        "sub/m04-nested-folder.md", "./sub/m04-nested-folder.md", "././sub/m04-nested-folder.md", "sub/m04-nested-unique.md",
+    };
+    const dotted_first = [_][]const u8{
+        "./sub/m04-nested-shared.md", "././sub/m04-nested-shared.md", "sub/m04-nested-shared.md", "./other/m04-nested-shared.md",
+        "./sub/m04-nested-folder.md", "././sub/m04-nested-folder.md", "sub/m04-nested-folder.md", "sub/m04-nested-unique.md",
+    };
+    const doubled_first = [_][]const u8{
+        "././sub/m04-nested-shared.md", "sub/m04-nested-shared.md", "./sub/m04-nested-shared.md", "././other/m04-nested-shared.md",
+        "././sub/m04-nested-folder.md", "sub/m04-nested-folder.md", "./sub/m04-nested-folder.md", "sub/m04-nested-unique.md",
+    };
+    const opts: Options = .{
+        .no_context_files = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .template_args = &bare_first,
+        .system_prompt = "Owned fictional nested prompts.",
+        .no_default_append_system_prompt = true,
+    };
+    var table = plain.vtable.*;
+    table.dirOpenFile = Probe.openFile;
+    table.dirOpenDir = Probe.openDir;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    defer Probe.reset(false);
+
+    // Each first spelling reads its regular file once, a different directory
+    // with the same filename still reads, and .md directories retain the
+    // two existing spelling groups rather than sharing the new FILE key.
+    for ([_][]const []const u8{ &bare_first, &dotted_first, &doubled_first }) |order| {
+        var order_opts = opts;
+        order_opts.template_args = order;
+        try Fixture.bodies(tmp.dir, "first fictional nested body");
+        Probe.reset(true);
+        try t.expectError(error.AccessDenied, Snapshot.load(gpa, io, cwd, null, order_opts));
+        try t.expectEqualSlices(usize, &.{ 1, 0, 0, 0 }, &Probe.opens);
+
+        Probe.reset(false);
+        var current = try Snapshot.load(gpa, io, cwd, null, order_opts);
+        defer current.deinit();
+        try t.expectEqualSlices(usize, &.{ 2, 2, 1, 2 }, &Probe.opens);
+        try Fixture.expectBodies(a, &current, "first fictional nested body", sub_file);
+
+        var owned_system: ?[]u8 = try current.systemPrompt(gpa, null);
+        defer if (owned_system) |bytes| gpa.free(bytes);
+        var owned_context: ?[]u8 = null;
+        defer if (owned_context) |bytes| gpa.free(bytes);
+        var cfg = @import("../agent/loop.zig").AgentConfig{ .system_prompt = owned_system.?, .context_prompt = current.context_prompt };
+        var model: ?[]const u8 = null;
+        var model_owned = false;
+        var live: live_state.LiveState = .{
+            .gpa = gpa,
+            .io = io,
+            .cwd = cwd,
+            .agent_dir = null,
+            .snapshot = &current,
+            .agent_cfg = &cfg,
+            .owned_system = &owned_system,
+            .owned_context = &owned_context,
+            .model_display = &model,
+            .model_display_owned = &model_owned,
+        };
+
+        try Fixture.bodies(tmp.dir, "\xff");
+        Probe.reset(false);
+        try t.expectError(error.InvalidMarkdown, live_state.applyReload(&live));
+        try t.expectEqualSlices(usize, &.{ 1, 0, 0, 0 }, &Probe.opens);
+        try Fixture.expectBodies(a, &current, "first fictional nested body", sub_file);
+
+        try Fixture.bodies(tmp.dir, "fresh fictional nested body");
+        Probe.reset(false);
+        const summary = try live_state.applyReload(&live);
+        defer gpa.free(summary);
+        try t.expectEqualStrings("Reloaded: 0 context file(s), 0 skill(s), 3 template(s)", summary);
+        try t.expectEqualSlices(usize, &.{ 2, 2, 1, 2 }, &Probe.opens);
+        try Fixture.expectBodies(a, &current, "fresh fictional nested body", sub_file);
+    }
+
+    // Reverse the distinct-file winner. The third-dot alias remains a
+    // separately read input even after the other two spellings succeed.
+    const distinct = [_][]const u8{
+        "././other/m04-nested-shared.md", "other/m04-nested-shared.md", "./other/m04-nested-shared.md",
+        "sub/m04-nested-shared.md",       "./sub/m04-nested-shared.md", "././sub/m04-nested-shared.md",
+        "./././sub/m04-nested-shared.md", "./sub/m04-nested-folder.md", "sub/m04-nested-folder.md",
+        "././sub/m04-nested-folder.md",   "sub/m04-nested-unique.md",   "m04-nested-shared",
+    };
+    var distinct_opts = opts;
+    distinct_opts.template_args = &distinct;
+    Probe.reset(false);
+    var separate = try Snapshot.load(gpa, io, cwd, null, distinct_opts);
+    defer separate.deinit();
+    try t.expectEqualSlices(usize, &.{ 3, 2, 1, 2 }, &Probe.opens);
+    try Fixture.expectBodies(a, &separate, "other fictional shared body", other_file);
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/sub/m04-nested-shared.md", .data = "---\nname: m04-nested-skill\ndescription: Fictional skill\n---\nFictional nested skill body" });
+    var skill_opts = opts;
+    skill_opts.template_args = &.{};
+    skill_opts.skill_args = &.{ "sub/m04-nested-shared.md", "./sub/m04-nested-shared.md", "././sub/m04-nested-shared.md" };
+    Probe.reset(false);
+    var skill_snapshot = try Snapshot.load(gpa, io, cwd, null, skill_opts);
+    defer skill_snapshot.deinit();
+    try t.expectEqualSlices(usize, &.{ 3, 0, 0, 0 }, &Probe.opens);
+    try t.expectEqual(@as(usize, 1), skill_snapshot.found.len);
+    try t.expectEqualStrings("m04-nested-skill", skill_snapshot.found[0].name);
 }
 
 test "snapshot resolves explicit path while automatic discovery is disabled" {

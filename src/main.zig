@@ -1376,7 +1376,8 @@ fn start(init: std.process.Init) !void {
         follow_up_review_pending = false;
         var queued_review_entered = false;
         const initial_literal: ?[]const u8 = if (queued_review) |text| text else draft;
-        const escape_timeout = tui.input.escapeTimeout(environ.get("PI_TUI_ESC_TIMEOUT"));
+        const escape_timeout_setting = environ.get("PI_TUI_ESC_TIMEOUT");
+        const escape_timeout = tui.input.escapeTimeout(escape_timeout_setting);
         const posix = @import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos;
         const owned_chooser = local_fullscreen_terminal and screen_open and paste_enabled;
         const double_escape_action = presentation.composerDoubleEscape(owned_chooser);
@@ -1649,6 +1650,9 @@ fn start(init: std.process.Init) !void {
             const resume_picker = std.mem.eql(u8, trimmed, "/resume");
             const resume_direct = std.mem.startsWith(u8, trimmed, "/resume ");
             const fork_picker = std.mem.eql(u8, trimmed, "/fork");
+            // Pi waits 10ms for lone Escape only when the existing override
+            // is absent. Do not reinterpret an empty or malformed override.
+            const fork_escape_timeout: ?u16 = if (escape_timeout_setting == null) 10 else escape_timeout;
             const clone_direct = std.mem.eql(u8, trimmed, "/clone") or std.mem.startsWith(u8, trimmed, "/clone ");
             var status_derived_id_buffer: [128]u8 = undefined;
             const status_derived_previous: ?[]const u8 = identity: {
@@ -1678,8 +1682,8 @@ fn start(init: std.process.Init) !void {
             if (fullscreen) {
                 const picker_result = if (resume_picker and status_resume_previous != null)
                     coding.pickers.dispatchWithNativeResumeOrigin(slash_ctx, prompt_reader, trimmed, &native_resume_origin)
-                else if (fork_picker and posix and slash_ctx.local_transcript_viewport and escape_timeout != null)
-                    coding.pickers.dispatchOwnedForkWithEscapeTimeout(slash_ctx, prompt_reader, escape_timeout.?)
+                else if (fork_picker and posix and slash_ctx.local_transcript_viewport and fork_escape_timeout != null)
+                    coding.pickers.dispatchOwnedForkWithEscapeTimeout(slash_ctx, prompt_reader, fork_escape_timeout.?)
                 else
                     coding.pickers.dispatch(slash_ctx, prompt_reader, trimmed);
                 const result = picker_result catch |err| switch (err) {
