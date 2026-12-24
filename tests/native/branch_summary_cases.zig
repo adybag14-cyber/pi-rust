@@ -1021,7 +1021,15 @@ fn ownedTreeCopyFocus(ctx: *Case) !void {
     try ctx.env.put("TERM", "xterm-256color");
     try ctx.env.put("NO_COLOR", "1");
     try ctx.env.put("PI_CLIPBOARD_OSC52", "1");
-    const before_files = (try ctx.sessionFiles()).len;
+    // Include a separate fictional pre-existing session so equal file counts
+    // cannot conceal replacing or renaming a saved session.
+    const saved_archive = "sessions/copy-focus-sentinel.jsonl";
+    const saved_source = "{\"type\":\"header\",\"id\":\"fictional-copy-focus-sentinel\",\"cwd\":\".\",\"tipId\":\"m1\",\"next_seq\":2}\n" ++
+        "{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"role\":\"user\",\"content\":\"unrelated fictional session\"}\n";
+    try ctx.write(saved_archive, saved_source);
+    const before_names = try ctx.sessionFiles();
+    const before_files = before_names.len;
+    try Case.expectStringList(&.{saved_archive}, before_names);
     const f6 = "\x1b[17~";
     const focused_root = "[1/2] all Filter: " ++ query;
     const focused_inactive = "[3/6] all Filter: " ++ query;
@@ -1073,7 +1081,10 @@ fn ownedTreeCopyFocus(ctx: *Case) !void {
     try std.testing.expectEqualStrings(source, try ctx.read(archive));
     try std.testing.expectEqualStrings(profile, try ctx.read("agent/settings.json"));
     try std.testing.expectEqualStrings(bindings, try ctx.read("agent/keybindings.json"));
-    try std.testing.expectEqual(before_files, (try ctx.sessionFiles()).len);
+    const after_names = try ctx.sessionFiles();
+    try std.testing.expectEqual(before_files, after_names.len);
+    try Case.expectStringList(before_names, after_names);
+    try std.testing.expectEqualStrings(saved_source, try ctx.read(saved_archive));
 }
 
 const SlashContext = pi.coding_agent.slash.SlashContext;
