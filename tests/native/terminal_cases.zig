@@ -19,6 +19,7 @@ pub const cases = .{
     .{ "test_posix_owned_manual_compaction_reports_redacted_settled_status", manualCompactionProgramStatus },
     .{ "test_posix_owned_resume_resets_status_only_for_original_native_session", resumeNativeOriginProgramStatus },
     .{ "test_picker_reports_only_opted_in_redacted_question_and_permission_states", pickerProgramStatus },
+    .{ "test_posix_owned_picker_restores_last_settled_program_status", pickerRestoresSettledProgramStatus },
     .{ "test_usage_notices_report_known_cache_drop_and_local_compaction_only_in_opted_in_terminal", terminalUsageNotices },
     .{ "test_terminal_clipboard_copies_selected_visible_text_without_switching_branch", terminalClipboardCopy },
     .{ "test_terminal_environment_cursor_and_link_flags_keep_profile_and_output_boundaries", terminalEnvironmentFlags },
@@ -4301,6 +4302,117 @@ fn pickerProgramStatus(ctx: *Case) !void {
             try Case.absent(output, ":title=");
             try Case.absent(output, "\x1b]7501;?");
         }
+    }
+}
+
+fn pickerRestoresSettledProgramStatus(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const original = "{\"quietStartup\":false}";
+    const success_prompt = "private settled success fixture prompt";
+    const failed_prompt = "private settled failure fixture prompt";
+    const answer = "private settled fixture answer";
+    const marker = "\x1b]7501;";
+    const end = "\x1b\\";
+    const idle = marker ++ "state=idle:app=pi" ++ end;
+    const failed = marker ++ "state=error:app=pi" ++ end;
+    const runtime = "Runtime settings (this process only)";
+    const display = "Display defaults (user profile)";
+    const choice = "Choose default: Condensed changelog";
+    const permission = "Save Condensed changelog: On?";
+    try ctx.write("agent/settings.json", original);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+
+    const Stage = @import("terminal_drive.zig").Stage;
+    for ([_]bool{ true, false }) |enabled| {
+        try ctx.env.put("PI_PROGRAM_STATUS", if (enabled) "1" else "0");
+        const replies = [_]Endpoint.Reply{
+            .{
+                .content_type = "text/event-stream",
+                .body = "data: {\"choices\":[{\"delta\":{\"content\":\"" ++ answer ++ "\"},\"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]\r\n\r\n",
+            },
+            .{ .status = 401, .body = "{\"error\":{\"message\":\"private settled fixture refusal\"}}" },
+        };
+        var server: Endpoint = undefined;
+        const url = try server.create(ctx, &replies);
+        defer server.destroy();
+        const stages: []const Stage = &.{
+            .{ .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = runtime }, .keys = "\x03" },
+            .{ .wait_for = if (enabled) .{ .saw = idle } else .prompt, .keys = success_prompt ++ "\r" },
+            .{ .wait_for = .{ .saw = answer }, .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = runtime }, .keys = "\x1b[A\x1b[A\r" },
+            .{ .wait_for = .{ .saw = display }, .keys = "condensed changelog\r" },
+            .{ .wait_for = .{ .saw = choice }, .keys = "on\r" },
+            .{ .wait_for = .{ .saw = permission }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = "Profile unchanged." }, .keys = failed_prompt ++ "\r" },
+            .{ .wait_for = .{ .saw = "Turn failed:" }, .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = runtime }, .keys = "\x03" },
+            .{ .wait_for = if (enabled) .{ .saw = failed } else .prompt, .keys = "/settings\r" },
+            .{ .wait_for = .{ .saw = runtime }, .keys = "\x1b[A\x1b[A\r" },
+            .{ .wait_for = .{ .saw = display }, .keys = "condensed changelog\r" },
+            .{ .wait_for = .{ .saw = choice }, .keys = "on\r" },
+            .{ .wait_for = .{ .saw = permission }, .keys = "\x03" },
+            .{ .wait_for = if (enabled) .{ .saw = failed } else .prompt, .keys = "/quit\r" },
+        };
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .no_session = true,
+            .fixture_url = url,
+            .flags = &.{"--no-tools"},
+            .force_stream = true,
+            .timeout_ms = 22000,
+            .stages = stages,
+        }));
+        try Case.contains(output, answer);
+        try Case.contains(output, "Turn failed:");
+        try t.expectEqual(@as(usize, 1), std.mem.count(u8, output, "Profile unchanged."));
+        try t.expectEqualStrings(original, try ctx.read("agent/settings.json"));
+        const requests = try server.finish();
+        try t.expectEqual(@as(usize, 2), requests.len);
+        try Case.contains(requests[0].bytes, success_prompt);
+        try Case.contains(requests[1].bytes, failed_prompt);
+        try t.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+        if (!enabled) {
+            try Case.absent(output, marker);
+            continue;
+        }
+        const expected = [_][]const u8{
+            "state=idle:app=pi",
+            "state=blocked:kind=question:app=pi",
+            "state=idle:app=pi",
+            "state=working:app=pi",
+            "state=done:app=pi",
+            "state=blocked:kind=question:app=pi",
+            "state=done:app=pi",
+            "state=blocked:kind=question:app=pi",
+            "state=done:app=pi",
+            "state=blocked:kind=question:app=pi",
+            "state=done:app=pi",
+            "state=blocked:kind=permission:app=pi",
+            "state=done:app=pi",
+            "state=working:app=pi",
+            "state=error:app=pi",
+            "state=blocked:kind=question:app=pi",
+            "state=error:app=pi",
+            "state=blocked:kind=question:app=pi",
+            "state=error:app=pi",
+            "state=blocked:kind=question:app=pi",
+            "state=error:app=pi",
+            "state=blocked:kind=question:app=pi",
+            "state=error:app=pi",
+            "state=blocked:kind=permission:app=pi",
+            "state=error:app=pi",
+            "state=clear:app=pi",
+        };
+        var reports = std.mem.splitSequence(u8, output, marker);
+        _ = reports.next();
+        for (expected) |state| {
+            const report = reports.next() orelse return error.MissingFixture;
+            const last = std.mem.indexOf(u8, report, end) orelse return error.MissingFixture;
+            try t.expectEqualStrings(state, report[0..last]);
+        }
+        try t.expect(reports.next() == null);
     }
 }
 
