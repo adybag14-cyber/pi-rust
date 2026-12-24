@@ -6233,6 +6233,464 @@ test "typed RPC one-shot affirmative summary confirmation rejects stale consumed
     }
 }
 
+test "scoped RPC summary consent abandons copied approvals on every early rejection and retains admitted ownership" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const confirmed = @import("summary_confirmation.zig");
+    const selected_binding = @import("summary_binding.zig");
+    const dedicated = @import("../agent/summary_dedicated.zig");
+    const receipts = @import("../agent/summary_receipt.zig");
+    // Target either the actual binding scratch allocation or the next
+    // allocation after it (preflight/owned-request staging), without
+    // changing the model client or using a product fault hook.
+    const FrontierFault = struct {
+        backing: Allocator,
+        fail_at_frontier: bool,
+        saw_frontier: bool = false,
+        failures: usize = 0,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+        fn alloc(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.saw_frontier) {
+                self.failures += 1;
+                return null;
+            }
+            if (len == ManualSummaryBinding.max_frontier_scratch) {
+                self.saw_frontier = true;
+                if (self.fail_at_frontier) {
+                    self.failures += 1;
+                    return null;
+                }
+            }
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resize(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.saw_frontier and len > memory.len) return false;
+            return self.backing.rawResize(memory, alignment, len, ret_addr);
+        }
+        fn remap(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.saw_frontier and len > memory.len) return null;
+            return self.backing.rawRemap(memory, alignment, len, ret_addr);
+        }
+        fn free(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+    const Fixture = struct {
+        io: Io,
+        raw_calls: std.atomic.Value(usize) = .init(0),
+        raw_exits: std.atomic.Value(usize) = .init(0),
+        busy_calls: std.atomic.Value(usize) = .init(0),
+        forbidden_calls: std.atomic.Value(usize) = .init(0),
+        busy_wait: Io.Event = .unset,
+        raw_wait: Io.Event = .unset,
+        block_raw: bool = false,
+        raw_canceled: std.atomic.Value(bool) = .init(false),
+        notices: usize = 0,
+        closed: usize = 0,
+        last_outcome: ?ManualSummaryCompletion.Outcome = null,
+        last_notice: ?receipts.Receipt = null,
+        last_close: ?receipts.Receipt = null,
+        close_raw_invoked: bool = false,
+
+        fn forbidden(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.forbidden_calls.fetchAdd(1, .release);
+            return error.UnexpectedFallbackCall;
+        }
+
+        fn busyClient(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.busy_calls.fetchAdd(1, .release);
+            try self.busy_wait.wait(self.io);
+            return error.UnexpectedBusyWake;
+        }
+
+        fn respond(raw: ?*anyopaque, alloc: Allocator, worker_io: Io, req: dedicated.RawRequest) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.raw_calls.fetchAdd(1, .release);
+            defer _ = self.raw_exits.fetchAdd(1, .release);
+            try t.expectEqual(@as(usize, 0), req.options.provider_retry.max_retries);
+            const response = "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"fictional scoped summary\"}}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":3}}}";
+            if (self.block_raw) {
+                self.raw_wait.wait(worker_io) catch |err| {
+                    if (err != error.Canceled) return err;
+                    try t.expect(req.control.cancelled());
+                    self.raw_canceled.store(true, .release);
+                    return alloc.dupe(u8, response);
+                };
+                return error.UnexpectedRawWake;
+            }
+            return alloc.dupe(u8, response);
+        }
+
+        fn notice(raw: ?*anyopaque, value: ManualSummaryCompletion) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.notices += 1;
+            self.last_outcome = value.outcome;
+            self.last_notice = if (value.receipt) |receipt| receipt.observation else null;
+        }
+
+        fn close(raw: ?*anyopaque, value: dedicated.Receipt) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.closed += 1;
+            self.last_close = value.observation;
+            self.close_raw_invoked = value.raw_invoked;
+        }
+
+        fn wait(io_value: Io, event: *const Io.Event) !void {
+            for (0..1000) |_| {
+                if (@atomicLoad(Io.Event, event, .acquire) == .waiting) return;
+                try io_value.sleep(.fromMilliseconds(2), .awake);
+            }
+            return error.FictionalScopedWaitTimeout;
+        }
+
+        fn denied(self: *@This(), server: *Server, line: []const u8, scoped: ScopedSubmission, why: []const u8, output: *Io.Writer.Allocating, arena: Allocator) !void {
+            const before_raw = self.raw_calls.load(.acquire);
+            const before_notices = self.notices;
+            const before_close = self.closed;
+            const offset = output.written().len;
+            try t.expect(try server.lineConfirmed(line, scoped));
+            try t.expectEqual(before_raw, self.raw_calls.load(.acquire));
+            try t.expectEqual(before_notices, self.notices);
+            try t.expectEqual(before_close, self.closed);
+            try t.expectEqual(@as(usize, 0), self.forbidden_calls.load(.acquire));
+            const reply = try std.json.parseFromSliceLeaky(Value, arena, std.mem.trim(u8, output.written()[offset..], "\n\r"), .{});
+            try t.expectEqualStrings("response", try str(reply, "type"));
+            try t.expectEqualStrings(why, try str(reply, "error"));
+        }
+
+        fn assertUsed(self: *@This(), server: *Server, copied: summary_attempt.OneShot, output: *Io.Writer.Allocating, arena: Allocator) !void {
+            // Rebuilding a DIFFERENT binding from a copy cannot revive
+            // approval after a failed designated submission.
+            const reused = try server.bindConfirmed(copied, .{ .string = "later-copied-b" }, "later literal B", .compaction);
+            try self.denied(server, "{\"id\":\"later-copied-b\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"later literal B\"}", reused, "SummaryConfirmationUsed", output, arena);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var store = try session.Store.open(a, io, dir, dir, .{ .session_id = "fictional-scoped-main" });
+    defer store.deinit();
+    for (0..5) |_| {
+        const question = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional scoped history", null, null);
+        _ = try store.session.append(.{ .id = "", .parent_id = question, .role = "assistant", .content = "fictional scoped answer", .usage = .{ .input = 3, .output = 1 } });
+    }
+    try store.save(io);
+    const path = try a.dupe(u8, store.path.?);
+    defer a.free(path);
+    const original = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(original);
+    const totals = store.session.usageTotals();
+    const catalogue = [_]@import("models.zig").Model{.{
+        .provider = "openai",
+        .api = "openai-completions",
+        .id = "fictional-scoped-model",
+        .name = "Fictional Scoped",
+        .contextWindow = 4096,
+        .maxTokens = 32,
+        .inputLimits = .{ .maxRequestBytes = 4096 },
+    }};
+    var displayed: ?[]const u8 = "fictional-scoped-model";
+    var display_owned = false;
+    var physical: []const u8 = "fictional-scoped-model";
+    var owned_system: ?[]u8 = null;
+    var owned_context: ?[]u8 = null;
+    var effective_input: ai.transport.InputLimits = .{};
+    var effective_output: ?usize = null;
+    var cfg: loop.AgentConfig = .{ .system_prompt = "", .provider = "openai", .api = "openai-completions", .model = physical, .tool_filter = .{ .no_tools = true } };
+    var live: live_state.LiveState = .{
+        .gpa = a,
+        .io = io,
+        .cwd = dir,
+        .agent_dir = null,
+        .available = &catalogue,
+        .catalog = .{ .models = &catalogue },
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &displayed,
+        .model_display_owned = &display_owned,
+        .active_model = &physical,
+        .active_input_limits = &effective_input,
+        .active_output_limit = &effective_output,
+        .requested_output_limit = 16,
+    };
+    live.applyMetadata(physical);
+    var fake: Fixture = .{ .io = io };
+    var owner: confirmed.Owner = .{ .live = &live, .receipt_sink = .{ .context = &fake, .observe = Fixture.close } };
+    const grant: selected_binding.OfflineGrant = .{
+        .route = .chat,
+        .raw = .{ .context = &fake, .response = Fixture.respond },
+        .limits = .{ .request_bytes = 4096, .output_tokens = 16, .response_bytes = 4096, .timeout_ms = 10_000 },
+    };
+    try owner.replaceGrant(grant);
+    var output: Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    const forbidden: ai.ModelClient = .{ .ptr = &fake, .completeFn = Fixture.forbidden };
+    var server: Server = .{
+        .live = &live,
+        .store = &store,
+        .client = forbidden,
+        .provider = "openai",
+        .manual_summary_host = .{ .client = forbidden },
+        .manual_summary_completion = .{ .context = &fake, .complete = Fixture.notice },
+        .test_request_output = &output.writer,
+        .concurrent = true,
+        .queue = .{ .gpa = a, .io = io },
+    };
+    defer server.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+    var picture: ai.images.Builder = .{};
+    try picture.add(sa, "GIF89a0000");
+    try server.queue.push(.steer, "fictional scoped steering", false);
+    try server.queue.pushInput(.followUp, "fictional scoped attachment", picture.items.items, false);
+    const inventory = server.queue.inspect(null).?;
+    const pending = try server.queue.snapshot(sa, false);
+    const pending_bytes = server.queue.bytes;
+    const valid_a = "{\"id\":\"scoped-a\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}";
+    const cases = [_]struct {
+        line: []const u8,
+        why: []const u8,
+        id: ?ManualSummaryRequestId = .{ .string = "scoped-a" },
+        focus: ?[]const u8 = null,
+        purpose: agent.compaction.summary_provider.Purpose = .compaction,
+    }{
+        .{ .line = "{", .why = "invalid JSON" },
+        .{ .line = "[]", .why = "expected a command object" },
+        .{ .line = "{\"id\":true,\"type\":\"compact\",\"summaryStrategy\":\"provider\"}", .why = "invalid request id" },
+        .{ .line = "{\"id\":\"scoped-a\"}", .why = "expected type" },
+        .{ .line = "{\"id\":\"scoped-a\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":true}", .why = "ExpectedString" },
+        .{ .line = "{\"id\":\"scoped-a\",\"type\":\"compact\",\"summaryStrategy\":\"unexpected\"}", .why = "InvalidSummaryStrategy" },
+        .{ .line = "{\"id\":\"another-id\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}", .why = "SummaryConfirmationRequestMismatch" },
+        .{ .line = "{\"id\":\"41\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}", .id = .{ .integer = 41 }, .why = "SummaryConfirmationRequestMismatch" },
+        .{ .line = "{\"id\":\"scoped-a\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"\"}", .why = "SummaryConfirmationRequestMismatch" },
+        .{ .line = "{\"id\":\"scoped-a\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"alpha \"}", .focus = "alpha", .why = "SummaryConfirmationRequestMismatch" },
+        .{ .line = valid_a, .purpose = .branch, .why = "SummaryConfirmationRequestMismatch" },
+        .{ .line = "{\"id\":\"scoped-a\",\"type\":\"get_compaction_preview\",\"summaryStrategy\":\"provider\"}", .why = "SummaryConfirmationRequestMismatch" },
+        .{ .line = "{\"id\":\"scoped-a\",\"type\":\"compact\"}", .why = "SummaryConfirmationRequestMismatch" },
+        .{ .line = "{\"id\":\"scoped-a\",\"type\":\"quit\"}", .why = "SummaryConfirmationRequestMismatch" },
+    };
+    for (cases) |case| {
+        const offer = try owner.prepare(a, .compaction);
+        defer offer.deinit(a);
+        const copied = try offer.affirm();
+        const scoped = try server.bindConfirmed(copied, case.id, case.focus, case.purpose);
+        try fake.denied(&server, case.line, scoped, case.why, &output, sa);
+        try fake.assertUsed(&server, copied, &output, sa);
+        try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+        try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+    }
+    // Actual input-owner activity with another reusable host is busy;
+    // the designated approval is abandoned, not left armed for its retry.
+    {
+        const offer = try owner.prepare(a, .compaction);
+        defer offer.deinit(a);
+        const copied = try offer.affirm();
+        const scoped = try server.bindConfirmed(copied, .{ .string = "scoped-a" }, null, .compaction);
+        server.manual_summary_host = .{ .client = .{ .ptr = &fake, .completeFn = Fixture.busyClient } };
+        server.manual_summary_completion = null;
+        try t.expect(try server.line("{\"id\":\"unrelated-active\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}"));
+        try Fixture.wait(io, &fake.busy_wait);
+        try fake.denied(&server, valid_a, scoped, "AgentBusy", &output, sa);
+        try t.expect(try server.line("{\"id\":\"cancel-unrelated\",\"type\":\"abort\"}"));
+        try server.join();
+        server.manual_summary_host = .{ .client = forbidden };
+        server.manual_summary_completion = .{ .context = &fake, .complete = Fixture.notice };
+        try t.expectEqual(@as(usize, 1), fake.busy_calls.load(.acquire));
+        try fake.assertUsed(&server, copied, &output, sa);
+        try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+    }
+    {
+        // Bound input owner cannot bypass a synchronous mode or fall back.
+        const offer = try owner.prepare(a, .compaction);
+        defer offer.deinit(a);
+        const copied = try offer.affirm();
+        const scoped = try server.bindConfirmed(copied, .{ .string = "scoped-a" }, null, .compaction);
+        server.concurrent = false;
+        try fake.denied(&server, valid_a, scoped, "SummaryConfirmationRequestMismatch", &output, sa);
+        server.concurrent = true;
+        try fake.assertUsed(&server, copied, &output, sa);
+    }
+    {
+        // A genuine too-short native frontier is captured, then rejected
+        // by the existing compaction preflight without opening anything.
+        var short = try session.Store.open(a, io, dir, dir, .{ .session_id = "fictional-scoped-short" });
+        defer short.deinit();
+        _ = try short.session.appendMessage(null, "user", "fictional short question", null, null);
+        try short.save(io);
+        server.store = &short;
+        defer server.store = &store;
+        const offer = try owner.prepare(a, .compaction);
+        defer offer.deinit(a);
+        const copied = try offer.affirm();
+        const scoped = try server.bindConfirmed(copied, .{ .string = "scoped-a" }, null, .compaction);
+        try fake.denied(&server, valid_a, scoped, "SessionTooShort", &output, sa);
+        server.store = &store;
+        try fake.assertUsed(&server, copied, &output, sa);
+    }
+    {
+        // Allocation failure capturing after affirmation abandons, too.
+        const offer = try owner.prepare(a, .compaction);
+        defer offer.deinit(a);
+        const copied = try offer.affirm();
+        var failing = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        live.gpa = failing.allocator();
+        {
+            defer live.gpa = a;
+            try t.expectError(error.OutOfMemory, server.bindConfirmed(copied, .{ .string = "scoped-a" }, null, .compaction));
+        }
+        try t.expect(failing.has_induced_failure);
+        try fake.assertUsed(&server, copied, &output, sa);
+    }
+    {
+        // An actual parse allocation failure on the designated submission
+        // also consumes the already-bound approval.
+        const offer = try owner.prepare(a, .compaction);
+        defer offer.deinit(a);
+        const copied = try offer.affirm();
+        const scoped = try server.bindConfirmed(copied, .{ .string = "scoped-a" }, null, .compaction);
+        var failing = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        live.gpa = failing.allocator();
+        {
+            defer live.gpa = a;
+            try fake.denied(&server, valid_a, scoped, "invalid JSON", &output, sa);
+        }
+        try t.expect(failing.has_induced_failure);
+        try fake.assertUsed(&server, copied, &output, sa);
+    }
+    for ([_]bool{ true, false }) |at_frontier| {
+        const offer = try owner.prepare(a, .compaction);
+        defer offer.deinit(a);
+        const copied = try offer.affirm();
+        const scoped = try server.bindConfirmed(copied, .{ .string = "scoped-a" }, null, .compaction);
+        var fault: FrontierFault = .{ .backing = a, .fail_at_frontier = at_frontier };
+        live.gpa = fault.allocator();
+        {
+            defer live.gpa = a;
+            try fake.denied(&server, valid_a, scoped, "OutOfMemory", &output, sa);
+        }
+        try t.expect(fault.saw_frontier and fault.failures > 0);
+        try fake.assertUsed(&server, copied, &output, sa);
+    }
+    try t.expectEqual(@as(usize, 0), fake.raw_calls.load(.acquire));
+    try t.expectEqual(@as(usize, 0), fake.notices);
+    try t.expectEqual(@as(usize, 0), fake.closed);
+    const after_early = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(after_early);
+    try t.expectEqualStrings(original, after_early);
+    {
+        // A same-ID/same-focus submission still cannot use approval for
+        // an earlier frontier after an explicit local metadata edit.
+        const offer = try owner.prepare(a, .compaction);
+        defer offer.deinit(a);
+        const copied = try offer.affirm();
+        const scoped = try server.bindConfirmed(copied, .{ .string = "scoped-a" }, null, .compaction);
+        try t.expect(try server.line("{\"id\":\"fixture-rename\",\"type\":\"set_session_name\",\"name\":\"fictional renamed frontier\"}"));
+        try t.expectEqualStrings("fictional renamed frontier", store.session.name);
+        const renamed = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+        defer a.free(renamed);
+        try fake.denied(&server, valid_a, scoped, "SummaryConfirmationRequestMismatch", &output, sa);
+        try fake.assertUsed(&server, copied, &output, sa);
+        const after = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+        defer a.free(after);
+        try t.expectEqualStrings(renamed, after);
+    }
+    {
+        // After a real failed start frame the lease was opened (therefore
+        // consumed), the raw client was never admitted, and only its
+        // not-invoked close receipt is published.
+        const offer = try owner.prepare(a, .compaction);
+        defer offer.deinit(a);
+        const copied = try offer.affirm();
+        const scoped = try server.bindConfirmed(copied, .{ .string = "scoped-a" }, null, .compaction);
+        var failed_writer: Io.Writer = .failing;
+        server.test_request_output = &failed_writer;
+        try t.expectError(error.WriteFailed, server.lineConfirmed(valid_a, scoped));
+        server.test_request_output = &output.writer;
+        try t.expect(server.worker == null and server.current == null);
+        try t.expectEqual(@as(usize, 0), fake.raw_calls.load(.acquire));
+        try t.expectEqual(@as(usize, 0), fake.notices);
+        try t.expectEqual(@as(usize, 1), fake.closed);
+        try t.expect(!fake.close_raw_invoked and fake.last_close.?.client == .not_invoked and fake.last_close.?.numeric == .unvalidated);
+        try fake.assertUsed(&server, copied, &output, sa);
+    }
+    {
+        // Unrelated ordinary preview/input does NOT consume an external
+        // approval before its exact, designated submission.
+        const offer = try owner.prepare(a, .compaction);
+        defer offer.deinit(a);
+        const scoped = try server.bindConfirmed(try offer.affirm(), .{ .string = "fresh-scoped" }, "literal fresh focus", .compaction);
+        try t.expect(try server.line("{\"id\":\"ordinary-preview\",\"type\":\"get_compaction_preview\"}"));
+        try t.expectEqual(@as(usize, 0), fake.raw_calls.load(.acquire));
+        try t.expect(try server.lineConfirmed("{\"id\":\"fresh-scoped\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"literal fresh focus\"}", scoped));
+        try server.join();
+        try server.join();
+        try t.expectEqual(@as(usize, 1), fake.raw_calls.load(.acquire));
+        try t.expectEqual(@as(usize, 1), fake.notices);
+        try t.expectEqual(@as(usize, 2), fake.closed);
+        try t.expect(fake.last_outcome.? == .applied);
+        try t.expect(std.meta.eql(fake.last_notice.?, fake.last_close.?));
+        try t.expectEqual(@as(u64, 16), fake.last_close.?.numeric.reported.normalized.?.totalTokens);
+    }
+    // Open another exact, affirmative request; ordinary shutdown cancels
+    // its admitted owner without reviving the copied one-shot or touching
+    // pending drafts before teardown.
+    const next = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional shutdown question", null, null);
+    _ = try store.session.appendMessage(next, "assistant", "fictional shutdown answer", null, null);
+    try store.save(io);
+    const before_shutdown = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(before_shutdown);
+    {
+        const offer = try owner.prepare(a, .compaction);
+        defer offer.deinit(a);
+        const copied = try offer.affirm();
+        const scoped = try server.bindConfirmed(copied, .{ .string = "scoped-active-shutdown" }, null, .compaction);
+        fake.block_raw = true;
+        try t.expect(try server.lineConfirmed("{\"id\":\"scoped-active-shutdown\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}", scoped));
+        try Fixture.wait(io, &fake.raw_wait);
+        try t.expect(!try server.line("{\"id\":\"ordinary-shutdown\",\"type\":\"quit\"}"));
+        try t.expect(server.worker == null and server.current == null and !server.queue.busy());
+        try t.expect(fake.raw_canceled.load(.acquire));
+        try t.expectEqual(@as(usize, 2), fake.raw_calls.load(.acquire));
+        try t.expectEqual(@as(usize, 2), fake.raw_exits.load(.acquire));
+        try t.expectEqual(@as(usize, 2), fake.notices);
+        try t.expectEqual(@as(usize, 3), fake.closed);
+        try t.expect(fake.last_outcome.? == .failed and fake.last_outcome.?.failed == error.Aborted);
+        try t.expect(std.meta.eql(fake.last_notice.?, fake.last_close.?));
+        var control: ManualSummaryControl = .{};
+        try t.expectError(error.SummaryConfirmationUsed, copied.open(a, io, &control));
+    }
+    const after_shutdown = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(after_shutdown);
+    try t.expectEqualStrings(before_shutdown, after_shutdown);
+    try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+    try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+    try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+    try t.expectEqual(pending_bytes, server.queue.bytes);
+    const steering = (try server.queue.pop(false)).?;
+    defer steering.deinit();
+    const follow = (try server.queue.pop(true)).?;
+    defer follow.deinit();
+    try t.expectEqualStrings("fictional scoped steering", steering.items[0].text);
+    try t.expectEqualStrings("fictional scoped attachment", follow.items[0].text);
+    try t.expectEqual(@as(usize, 1), follow.items[0].images.len);
+    try t.expectEqual(picture.items.items[0].format, follow.items[0].images[0].format);
+    try t.expectEqualStrings(picture.items.items[0].data, follow.items[0].images[0].data);
+    try t.expectEqual(@as(usize, 0), fake.forbidden_calls.load(.acquire));
+}
+
 test "typed RPC line executes an injected fictional summary with exact success and cancellation frames" {
     const t = std.testing;
     const a = t.allocator;
