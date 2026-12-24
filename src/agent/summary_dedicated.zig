@@ -4,6 +4,7 @@
 //! no URL/key/credential is accepted, and no ordinary client is borrowed.
 const std = @import("std");
 const ai = @import("../ai/root.zig");
+const openai_private = @import("../ai/openai.zig");
 const summary = @import("summary_provider.zig");
 const model = @import("summary_model.zig");
 const wire = @import("summary_decode.zig");
@@ -137,7 +138,7 @@ pub const Snapshot = struct {
                 return error.InvalidSummaryRequestShape;
         }
         const body = try switch (self.format) {
-            .chat => ai.openai.buildCollectedTextBodyLimited(a, self.physical_model_id, messages, self.output_tokens),
+            .chat => openai_private.buildCollectedTextBodyLimited(a, self.physical_model_id, messages, self.output_tokens),
             .responses => ai.responses.requestBodyLimited(a, self.physical_model_id, messages, "[]", false, self.output_tokens),
         };
         errdefer a.free(body);
