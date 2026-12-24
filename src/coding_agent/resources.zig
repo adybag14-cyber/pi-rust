@@ -114,7 +114,7 @@ const ResourceSource = union(enum) {
     conventional_project,
     configured_profile,
     conventional_profile,
-    project_package: []const u8,
+    project_package: struct { name: []const u8, held_base: ?[]const u8 = null },
     profile_package: []const u8,
 
     fn rank(self: ResourceSource) u8 {
@@ -138,9 +138,17 @@ const ResourceSource = union(enum) {
 
     fn packageName(self: ResourceSource) ?[]const u8 {
         return switch (self) {
-            .project_package, .profile_package => |name| name,
+            .project_package => |pkg| pkg.name,
+            .profile_package => |name| name,
             else => null,
         };
+    }
+
+    fn baseDir(self: ResourceSource, file: []const u8) ?[]const u8 {
+        if (self == .project_package) {
+            if (self.project_package.held_base) |base| return base;
+        }
+        return std.fs.path.dirname(file);
     }
 };
 
@@ -229,7 +237,7 @@ const Candidate = struct {
                 .source = package orelse if (self.source == .temporary) "cli" else "local",
                 .scope = self.source.scopeName(),
                 .origin = if (package != null) "package" else "top-level",
-                .baseDir = std.fs.path.dirname(file),
+                .baseDir = self.source.baseDir(file),
             },
         };
     }
@@ -470,7 +478,7 @@ const Inventory = struct {
             _ = try self.scanWithConventionalPlan(dir, source, false, scope.gate());
         }
     }
-    fn addHeldPackageMember(self: *Inventory, root: Io.Dir, resource: packages.Resource, literal: []const u8, source: ResourceSource, comptime skill: bool) !void {
+    fn addHeldPackageMember(self: *Inventory, root: Io.Dir, resource: packages.Resource, literal: []const u8, pkg: packages.Package, comptime skill: bool) !void {
         const parent = try packages.openProjectMarkdownParent(self.io, root, literal);
         defer if (parent) |directory| directory.close(self.io);
         const directory = parent orelse root;
@@ -482,7 +490,7 @@ const Inventory = struct {
             try skills.loadOrdinaryChild(self.a, self.io, directory, resource.path)
         else
             try prompts.loadOrdinaryChild(self.a, self.io, directory, resource.path);
-        try self.add(item, source);
+        try self.add(item, .{ .project_package = .{ .name = pkg.name, .held_base = pkg.path } });
     }
 
     const PackageScope = enum { project, profile };
@@ -490,7 +498,7 @@ const Inventory = struct {
     fn loadPackages(self: *Inventory, registered: []const packages.Package, scope: PackageScope, personal: ?package_selection.RegisteredPlan, policies: package_selection.ProjectPackagePolicies) !void {
         for (registered) |pkg| {
             const source: ResourceSource = switch (scope) {
-                .project => .{ .project_package = pkg.name },
+                .project => .{ .project_package = .{ .name = pkg.name } },
                 .profile => .{ .profile_package = pkg.name },
             };
             const project = if (scope == .project) package_selection.projectMemberFilters(policies.installed, pkg.path) else null;
@@ -528,7 +536,7 @@ const Inventory = struct {
             if (load_skills) for (info.skills) |skill| {
                 if (skill.held_member) |literal| {
                     const root = held_root orelse return error.PackageMarkdownIdentityChanged;
-                    try self.addHeldPackageMember(root, skill, literal, source, true);
+                    try self.addHeldPackageMember(root, skill, literal, pkg, true);
                 } else if (skill.file) {
                     if (pkg.includesFile(.skills, skill.path)) try self.add(try skills.loadFile(self.a, self.io, skill.path), source);
                 } else try self.scan(skill.path, source, true);
@@ -536,7 +544,7 @@ const Inventory = struct {
             if (load_prompts) for (info.prompts) |template| {
                 if (template.held_member) |literal| {
                     const root = held_root orelse return error.PackageMarkdownIdentityChanged;
-                    try self.addHeldPackageMember(root, template, literal, source, false);
+                    try self.addHeldPackageMember(root, template, literal, pkg, false);
                 } else if (template.file) {
                     if (pkg.includesFile(.prompts, template.path)) try self.add(try prompts.loadFile(self.a, self.io, template.path), source);
                 } else try self.scan(template.path, source, false);
@@ -647,10 +655,13 @@ const Inventory = struct {
                     if (!opts.no_skills) for (try skills.loadConfiguredFromSettings(a, scope)) |item| try self.add(item, .configured_project);
                     if (!opts.no_prompt_templates) for (try prompts.loadConfiguredFromSettings(a, scope)) |item| try self.add(item, .configured_project);
                     if (opts.project_package_member_filters) {
-                        policies = if (opts.project_package_palette_filters)
-                            try package_selection.projectPoliciesFromSettingsWithPalettes(a, scope.parsed.value, cwd, planned)
-                        else
-                            try package_selection.projectPoliciesFromSettings(a, scope.parsed.value, cwd, planned);
+                        policies = try package_selection.projectPoliciesFromHeldSettings(
+                            a,
+                            scope,
+                            cwd,
+                            planned,
+                            opts.project_package_palette_filters,
+                        );
                     }
                     if (!opts.no_skills) {
                         if (try project_scope.skillPlan()) |plan| agents_plan = plan.retainRules(&agents_rule_bytes);
@@ -2187,7 +2198,7 @@ test "marked explicit prompt path includes the exact cap without widening regist
     try t.expectEqual(@as(u8, 'p'), selected.templates[0].content[cap - 1]);
 }
 
-test "typed palette presence prevents the registered empty-pi skill fallback" {
+test "typed palette presence prevents registered empty-pi Markdown fallback" {
     const t = std.testing;
     const plain = t.io;
     const TypedProbe = struct {
@@ -2198,8 +2209,10 @@ test "typed palette presence prevents the registered empty-pi skill fallback" {
         threadlocal var project_stats: usize = 0;
         threadlocal var untyped_stats: usize = 0;
         threadlocal var palette_stats: usize = 0;
+        threadlocal var prompt_paths: [3][]const u8 = .{ "", "", "" };
+        threadlocal var prompt_stats: [3]usize = .{ 0, 0, 0 };
 
-        fn reset(personal: []const u8, project: []const u8, untyped: []const u8) void {
+        fn reset(personal: []const u8, project: []const u8, untyped: []const u8, tracked_prompts: [3][]const u8) void {
             personal_path = personal;
             project_path = project;
             untyped_path = untyped;
@@ -2207,6 +2220,8 @@ test "typed palette presence prevents the registered empty-pi skill fallback" {
             project_stats = 0;
             untyped_stats = 0;
             palette_stats = 0;
+            prompt_paths = tracked_prompts;
+            prompt_stats = .{ 0, 0, 0 };
         }
 
         fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
@@ -2214,6 +2229,9 @@ test "typed palette presence prevents the registered empty-pi skill fallback" {
             if (eq(path, project_path)) project_stats += 1;
             if (eq(path, untyped_path)) untyped_stats += 1;
             if (eq(std.fs.path.basename(path), "typed-choice.json")) palette_stats += 1;
+            for (prompt_paths, &prompt_stats) |candidate, *count| {
+                if (eq(path, candidate)) count.* += 1;
+            }
             return std.testing.io.vtable.dirStatFile(userdata, dir, path, options);
         }
     };
@@ -2244,6 +2262,13 @@ test "typed palette presence prevents the registered empty-pi skill fallback" {
             .sub_path = try std.fs.path.join(a, &.{ leaf, "SKILL.md" }),
             .data = try std.fmt.allocPrint(a, "---\nname: {s}\ndescription: Fictional owned skill\n---\nFictional body for {s}", .{ row.label, row.label }),
         });
+        const prompt_dir = try std.fs.path.join(a, &.{ row.relative, "prompts" });
+        try tmp.dir.createDirPath(plain, prompt_dir);
+        const filename = try std.fmt.allocPrint(a, "{s}.md", .{row.label});
+        try tmp.dir.writeFile(plain, .{
+            .sub_path = try std.fs.path.join(a, &.{ prompt_dir, filename }),
+            .data = "Fictional registered prompt $1",
+        });
     }
     try tmp.dir.createDirPath(plain, "work/.pi");
     try tmp.dir.writeFile(plain, .{
@@ -2259,6 +2284,11 @@ test "typed palette presence prevents the registered empty-pi skill fallback" {
     const personal_skills = try std.fs.path.join(a, &.{ registered[0].path, "skills" });
     const project_skills = try std.fs.path.join(a, &.{ registered[1].path, "skills" });
     const ordinary_skills = try std.fs.path.join(a, &.{ registered[2].path, "skills" });
+    const registered_prompt_paths = [3][]const u8{
+        try std.fs.path.join(a, &.{ registered[0].path, "prompts" }),
+        try std.fs.path.join(a, &.{ registered[1].path, "prompts" }),
+        try std.fs.path.join(a, &.{ registered[2].path, "prompts" }),
+    };
     const personal_source = try std.fmt.allocPrint(a, "path:{s}", .{registered[0].path});
     const project_source = try std.fmt.allocPrint(a, "path:{s}", .{registered[1].path});
     const PaletteChoice = struct { source: []const u8, themes: []const []const u8 };
@@ -2266,11 +2296,10 @@ test "typed palette presence prevents the registered empty-pi skill fallback" {
     var table = plain.vtable.*;
     table.dirStatFile = TypedProbe.stat;
     const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
-    defer TypedProbe.reset("", "", "");
+    defer TypedProbe.reset("", "", "", .{ "", "", "" });
     const opts: Options = .{
         .trusted = true,
         .no_context_files = true,
-        .no_prompt_templates = true,
         .project_package_member_filters = true,
         .project_package_palette_filters = true,
         .no_default_append_system_prompt = true,
@@ -2285,11 +2314,12 @@ test "typed palette presence prevents the registered empty-pi skill fallback" {
             .sub_path = "work/.pi/settings.json",
             .data = try std.json.Stringify.valueAlloc(a, .{ .packages = [_]PaletteChoice{.{ .source = project_source, .themes = members }} }, .{}),
         });
-        TypedProbe.reset(personal_skills, project_skills, ordinary_skills);
+        TypedProbe.reset(personal_skills, project_skills, ordinary_skills, registered_prompt_paths);
         var candidate = try Snapshot.load(t.allocator, io, project, profile, opts);
         defer candidate.deinit();
-        try t.expectEqual(@as(usize, 1), candidate.commands.len);
+        try t.expectEqual(@as(usize, 2), candidate.commands.len);
         try t.expectEqualStrings("skill:untyped-ordinary-witness", candidate.commands[0].name);
+        try t.expectEqualStrings("untyped-ordinary-witness", candidate.commands[1].name);
         const expanded = (try candidate.expand(t.allocator, "/skill:untyped-ordinary-witness", "fixture", "fixture")) orelse
             return error.TestUnexpectedResult;
         defer t.allocator.free(expanded);
@@ -2298,6 +2328,11 @@ test "typed palette presence prevents the registered empty-pi skill fallback" {
         try t.expectEqual(@as(usize, 0), TypedProbe.project_stats);
         try t.expectEqual(@as(usize, 1), TypedProbe.untyped_stats);
         try t.expectEqual(@as(usize, 0), TypedProbe.palette_stats);
+        try t.expectEqualDeep([3]usize{ 0, 0, 1 }, TypedProbe.prompt_stats);
+        const expanded_prompt = (try candidate.expand(t.allocator, "/untyped-ordinary-witness observed", "fixture", "fixture")) orelse
+            return error.TestUnexpectedResult;
+        defer t.allocator.free(expanded_prompt);
+        try t.expectEqualStrings("Fictional registered prompt observed", expanded_prompt);
     }
 }
 
@@ -3179,6 +3214,98 @@ test "held explicit prompt leaf uses its exact byte cap without widening the sha
     try tmp.dir.writeFile(io, .{ .sub_path = "selected.md", .data = body[0..limit] });
     try t.expectError(error.InvalidMarkdown, Snapshot.load(a, io, cwd, null, opts));
     try t.expectEqual(@as(u8, 'p'), chosen.content[limit - 1]);
+}
+
+test "held typed package commands report the registered base without changing skill references" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    try tmp.dir.createDirPath(io, "work/.pi");
+    try tmp.dir.createDirPath(io, "work/vendor/skills/owned-check");
+    try tmp.dir.createDirPath(io, "work/vendor/templates/nested");
+    const cwd = try tmp.dir.realPathFileAlloc(io, "work", a);
+    const package_root = try tmp.dir.realPathFileAlloc(io, "work/vendor", a);
+    const package_source = "fictional-base-owner";
+    const skill_member = "skills/owned-check/SKILL.md";
+    const prompt_member = "templates/nested/owned-review.md";
+    const skills_path = try std.fs.path.join(a, &.{ package_root, "skills", "owned-check", "SKILL.md" });
+    const prompt_path = try std.fs.path.join(a, &.{ package_root, "templates", "nested", "owned-review.md" });
+    // The original held route preserves each whole portable member in the
+    // display path, while the legacy route joins one native component at a time.
+    const held_skills_path = try std.fs.path.join(a, &.{ package_root, skill_member });
+    const held_prompt_path = try std.fs.path.join(a, &.{ package_root, prompt_member });
+    const registration: packages.Package = .{ .name = package_source, .path = package_root };
+    const registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{registration}, .{ .emit_null_optional_fields = false });
+    const Rule = struct { source: []const u8, skills: []const []const u8, prompts: []const []const u8 };
+    const policy = try std.json.Stringify.valueAlloc(a, .{
+        .packages = [_]Rule{.{
+            .source = try std.fmt.allocPrint(a, "path:{s}", .{package_root}),
+            .skills = &.{skill_member},
+            .prompts = &.{prompt_member},
+        }},
+    }, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/.pi/packages.json", .data = registry });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/.pi/settings.json", .data = policy });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "work/vendor/package.json",
+        .data = "{\"name\":\"fictional-base-owner\",\"pi\":{\"skills\":[\"skills/owned-check/SKILL.md\"],\"prompts\":[\"templates/nested/owned-review.md\"]}}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "work/vendor/skills/owned-check/SKILL.md",
+        .data = "---\nname: owned-check\ndescription: Owned check\n---\nFictional held skill.",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/vendor/templates/nested/owned-review.md", .data = "Fictional review $1" });
+
+    var opts: Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "Fictional system.",
+    };
+    for ([_]bool{ false, true }) |typed| {
+        opts.project_package_member_filters = typed;
+        var snap = try Snapshot.load(t.allocator, io, cwd, null, opts);
+        defer snap.deinit();
+        try t.expectEqual(@as(usize, 2), snap.commands.len);
+        const paths = if (typed) [_][]const u8{ held_skills_path, held_prompt_path } else [_][]const u8{ skills_path, prompt_path };
+        const names = [_][]const u8{ "skill:owned-check", "owned-review" };
+        for (snap.commands, paths, names) |command, expected_path, expected_name| {
+            try t.expectEqualStrings(expected_name, command.name);
+            try t.expectEqualStrings(expected_path, command.sourceInfo.path);
+            try t.expectEqualStrings(package_source, command.sourceInfo.source);
+            try t.expectEqualStrings("project", command.sourceInfo.scope);
+            try t.expectEqualStrings("package", command.sourceInfo.origin);
+            const expected_base = if (typed) package_root else (std.fs.path.dirname(expected_path) orelse return error.TestUnexpectedResult);
+            try t.expectEqualStrings(expected_base, command.sourceInfo.baseDir orelse return error.TestUnexpectedResult);
+        }
+        const prompt_body = (try snap.expand(a, "/owned-review topic", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+        try t.expectEqualStrings("Fictional review topic", prompt_body);
+        const manual = (try snap.expand(a, "/skill:owned-check two words", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+        const reference = "References are relative to ";
+        const start = (std.mem.indexOf(u8, manual, reference) orelse return error.TestUnexpectedResult) + reference.len;
+        const end = std.mem.indexOfScalarPos(u8, manual, start, '\n') orelse return error.TestUnexpectedResult;
+        try t.expect(std.mem.endsWith(u8, manual[start..end], "owned-check."));
+        try t.expect(std.mem.endsWith(u8, manual, "\n\nFictional held skill.\n</skill>\n\ntwo words"));
+        // Compare the full old invocation against the exact per-lane leaf,
+        // not the catalog baseDir or a differently spelled legacy path.
+        const expected_manual = try skills.invocation(a, .{
+            .name = "owned-check",
+            .path = paths[0],
+            .content = "---\nname: owned-check\ndescription: Owned check\n---\nFictional held skill.",
+        }, cwd, "two words");
+        try t.expectEqualStrings(expected_manual, manual);
+        try t.expectEqualStrings("Fictional system.", snap.base);
+    }
+
+    opts.trusted = false;
+    var untrusted = try Snapshot.load(t.allocator, io, cwd, null, opts);
+    defer untrusted.deinit();
+    try t.expectEqual(@as(usize, 0), untrusted.commands.len);
 }
 
 test "conventional prompt rules use held settings and preserve the last staged expansion" {

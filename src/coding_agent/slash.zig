@@ -735,6 +735,24 @@ fn handleImpl(ctx: SlashContext, line: []const u8, native_origin: ?*bool) !Slash
                 ctx.owner_palette_auto_rgb
             else
                 null;
+            const project_palettes = if (ctx.themes) |themes|
+                themes.options.project_package_palette_filters and themes.options.package_themes and
+                    !themes.options.disabled and themes.options.project_dir != null
+            else
+                false;
+            const resources_first = if (live.snapshot) |snapshot|
+                project_palettes and snapshot.opts.trusted and snapshot.opts.project_package_member_filters and
+                    snapshot.opts.project_package_palette_filters and (!snapshot.opts.no_skills or !snapshot.opts.no_prompt_templates)
+            else
+                false;
+            // That existing resource plan validates all enabled typed project
+            // categories before either registered-package route opens contents.
+            var staged_resources: ?live_state.StagedReload = if (resources_first)
+                try live_state.stageResourceReload(live)
+            else
+                null;
+            defer if (staged_resources) |*staged| staged.deinit(live.gpa);
+
             var replacement = if (ctx.themes) |themes|
                 (if (owner_auto != null) try themes.reloadForOwnerDepth(ctx.io) else try themes.reload(ctx.io))
             else
@@ -747,7 +765,11 @@ fn handleImpl(ctx: SlashContext, line: []const u8, native_origin: ?*bool) !Slash
             if (owner_auto) |auto_rgb| if (replacement) |*fresh| {
                 try fresh.finishOwnerDepth(ctx.local_presentation.?.stagedPaletteRgb(presentation.?, auto_rgb));
             };
-            const msg = try live_state.applyReload(live);
+            const msg = if (staged_resources) |*staged| committed: {
+                const summary = staged.commit(live);
+                staged_resources = null;
+                break :committed summary;
+            } else try live_state.applyReload(live);
             defer ctx.gpa.free(msg);
             if (bindings) |map| ctx.bindings.?.* = map;
             if (presentation) |profile| ctx.local_presentation.?.commit(profile);
@@ -1150,6 +1172,648 @@ test "handle /reload applies AGENTS.md into live agent_cfg" {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = agents, .data = "reload-v2-APPLIED" });
     try std.testing.expect((try handle(ctx, "/reload")) == .handled);
     try std.testing.expect(std.mem.indexOf(u8, cfg.context_prompt, "reload-v2-APPLIED") != null);
+}
+
+test "combined typed project reload refuses either relative identity before registered package probes" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    const resources = @import("resources.zig");
+    const packages = @import("packages.zig");
+    const keys = @import("../tui/keys.zig");
+
+    tui_render.setSilent(true);
+    defer tui_render.setSilent(false);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    const bundle = "m04-typed-relative-bundle";
+    const relative = "./" ++ bundle;
+    const held = "work/.pi/" ++ bundle;
+    const legacy = "work/" ++ bundle;
+    const prompt = "prompts/m04-typed-relative-picked.md";
+    const other_prompt = "prompts/m04-typed-relative-withheld.md";
+    const palette = "palettes/m04-typed-relative-picked.json";
+    const other_palette = "palettes/m04-typed-relative-withheld.json";
+    const policy_path = "work/.pi/settings.json";
+    const owner_path = "profile/settings.json";
+    const settings_binding_path = "profile/keybindings.json";
+
+    const Selector = struct {
+        source: []const u8,
+        prompts: ?[]const []const u8 = null,
+        themes: ?[]const []const u8 = null,
+    };
+    const Fixture = struct {
+        fn write(dir: Io.Dir, path: []const u8, data: []const u8) !void {
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = data });
+        }
+
+        fn policy(alloc: std.mem.Allocator, dir: Io.Dir, selector: Selector) !void {
+            const data = try std.json.Stringify.valueAlloc(alloc, .{ .packages = [_]Selector{selector} }, .{ .emit_null_optional_fields = false });
+            try write(dir, policy_path, data);
+        }
+
+        fn registry(alloc: std.mem.Allocator, dir: Io.Dir, rows: []const packages.Package) !void {
+            const data = try std.json.Stringify.valueAlloc(alloc, rows, .{ .emit_null_optional_fields = false });
+            try write(dir, "work/.pi/packages.json", data);
+        }
+
+        fn bundleFiles(alloc: std.mem.Allocator, dir: Io.Dir, comptime root: []const u8, name: []const u8, label: []const u8, index: u8, body: []const u8) !void {
+            try dir.createDirPath(t.io, root ++ "/prompts");
+            try dir.createDirPath(t.io, root ++ "/palettes");
+            const manifest = try std.json.Stringify.valueAlloc(alloc, .{
+                .name = name,
+                .pi = .{
+                    .prompts = [_][]const u8{ prompt, other_prompt },
+                    .themes = [_][]const u8{ palette, other_palette },
+                },
+            }, .{});
+            try write(dir, root ++ "/package.json", manifest);
+            try write(dir, root ++ "/" ++ prompt, body);
+            try write(dir, root ++ "/" ++ other_prompt, "Fictional unfiltered prompt.");
+            const payload = try std.json.Stringify.valueAlloc(alloc, .{ .name = label, .colors = .{ .accent = index } }, .{});
+            try write(dir, root ++ "/" ++ palette, payload);
+            try write(dir, root ++ "/" ++ other_palette, "{\"name\":\"withheld-fixture-palette\",\"colors\":{\"accent\":11}}");
+        }
+
+        fn expectPrompt(alloc: std.mem.Allocator, snapshot: *const resources.Snapshot, body: []const u8) !void {
+            const expanded = (try snapshot.expand(alloc, "/m04-typed-relative-picked", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expectEqualStrings(body, expanded);
+            for (snapshot.commands) |command| {
+                if (std.mem.eql(u8, command.name, "m04-typed-relative-picked")) {
+                    try t.expectEqualStrings("m04-held-project", command.sourceInfo.source);
+                    return;
+                }
+            }
+            return error.TestUnexpectedResult;
+        }
+    };
+
+    const Probe = struct {
+        threadlocal var package_ops: [3]usize = .{ 0, 0, 0 };
+        threadlocal var settings_opens: usize = 0;
+        threadlocal var block_packages = false;
+
+        fn reset(block: bool) void {
+            package_ops = .{ 0, 0, 0 };
+            settings_opens = 0;
+            block_packages = block;
+        }
+
+        fn fixturePackagePath(path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            return std.mem.eql(u8, leaf, bundle) or std.mem.eql(u8, leaf, "package.json") or
+                std.mem.startsWith(u8, leaf, "m04-typed-relative-");
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (fixturePackagePath(path)) {
+                package_ops[0] += 1;
+                if (block_packages) return error.AccessDenied;
+            }
+            return t.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn openFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (std.mem.eql(u8, std.fs.path.basename(path), "settings.json")) settings_opens += 1;
+            if (fixturePackagePath(path)) {
+                package_ops[1] += 1;
+                if (block_packages) return error.AccessDenied;
+            }
+            const file = try t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+            // The counted wrapper changes the open function pointer used by
+            // the package reader to recognize Windows 0.16 Threaded handles.
+            const target = @import("builtin");
+            if (comptime target.os.tag == .windows and std.mem.eql(u8, target.zig_version_string, "0.16.0")) {
+                const threaded = Io.Threaded.global_single_threaded.io().vtable;
+                const leaf = std.fs.path.basename(path);
+                if ((std.mem.eql(u8, leaf, "package.json") or
+                    std.mem.eql(u8, leaf, std.fs.path.basename(palette)) or
+                    std.mem.eql(u8, leaf, std.fs.path.basename(other_palette))) and
+                    opts.mode == .read_only and !opts.allow_directory and !opts.follow_symlinks and opts.resolve_beneath and
+                    t.io.vtable.dirOpenFile == threaded.dirOpenFile and t.io.vtable.fileReadPositional == threaded.fileReadPositional)
+                {
+                    var adjusted = file;
+                    adjusted.flags.nonblocking = true;
+                    return adjusted;
+                }
+            }
+            return file;
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (fixturePackagePath(path)) {
+                package_ops[2] += 1;
+                if (block_packages) return error.AccessDenied;
+            }
+            return t.io.vtable.dirOpenDir(userdata, dir, path, opts);
+        }
+    };
+
+    try tmp.dir.createDirPath(plain, "profile");
+    try Fixture.bundleFiles(a, tmp.dir, held, "m04-held-project", "m04-held-choice", 42, "First fictional kept prompt.");
+    try Fixture.bundleFiles(a, tmp.dir, legacy, "m04-legacy-project", "m04-legacy-choice", 67, "Legacy fictional kept prompt.");
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const key_path = try std.fs.path.join(a, &.{ profile, "keybindings.json" });
+    const held_row: packages.Package = .{ .name = "m04-held-project", .path = try tmp.dir.realPathFileAlloc(plain, held, a) };
+    const legacy_row: packages.Package = .{ .name = "m04-legacy-project", .path = try tmp.dir.realPathFileAlloc(plain, legacy, a) };
+    const first: Selector = .{ .source = relative, .prompts = &.{prompt}, .themes = &.{palette} };
+    try Fixture.registry(a, tmp.dir, &.{held_row});
+    try Fixture.policy(a, tmp.dir, first);
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "First fictional system.");
+    try Fixture.write(tmp.dir, owner_path, "{\"autocompleteMaxVisible\":5}");
+    try Fixture.write(tmp.dir, settings_binding_path, "{\"app.message.copy\":\"f6\"}");
+
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.openFile;
+    table.dirOpenDir = Probe.openDir;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    Probe.reset(false);
+    defer Probe.reset(false);
+
+    var snapshot = try resources.Snapshot.load(gpa, io, cwd, profile, .{
+        .trusted = true,
+        .no_context_files = true,
+        .no_skills = true,
+        .project_package_member_filters = true,
+        .project_package_palette_filters = true,
+        .no_default_append_system_prompt = true,
+    });
+    defer snapshot.deinit();
+    var themes = try theme.Snapshot.init(gpa, io, .{
+        .agent_dir = profile,
+        .project_dir = cwd,
+        .paths = &.{},
+        .disabled = false,
+        .package_themes = true,
+        .project_package_palette_filters = true,
+    });
+    defer themes.deinit();
+    defer tui_render.setPalette(.{});
+    try themes.registry.select("m04-held-choice");
+    try t.expectError(error.UnknownTheme, themes.registry.select("withheld-fixture-palette"));
+    try t.expect((try snapshot.expand(a, "/m04-typed-relative-withheld", "offline", "fixture")) == null);
+    try Fixture.expectPrompt(a, &snapshot, "First fictional kept prompt.");
+    try t.expectEqualStrings("\x1b[38;5;42m", themes.registry.get().accent);
+
+    var presentation = try settings_mod.LocalPresentation.stage(gpa, io, profile);
+    const binding_source: keys.Source = .{ .profile = key_path };
+    var bindings = try binding_source.load(gpa, io);
+    try t.expectEqual(@as(usize, 5), presentation.autocomplete_max_visible);
+    try t.expect(bindings.copiesMessage(.f6) and !bindings.copiesMessage(.@"ctrl+x"));
+
+    var sess = try session_mod.Session.init(gpa, "m04-typed-package-reload", cwd);
+    defer sess.deinit();
+    var model: ?[]const u8 = null;
+    var provider: ?[]const u8 = null;
+    var model_owned = false;
+    var owned_system: ?[]u8 = try snapshot.systemPrompt(gpa, null);
+    defer if (owned_system) |memory| gpa.free(memory);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snapshot.context_prompt);
+    defer if (owned_context) |memory| gpa.free(memory);
+    var cfg = @import("../agent/loop.zig").AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var live: LiveState = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snapshot,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &model,
+        .model_display_owned = &model_owned,
+    };
+    const ctx: SlashContext = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .sess = &sess,
+        .session_dir = null,
+        .agent_dir = profile,
+        .model = &model,
+        .provider = &provider,
+        .settings_text = "",
+        .live = &live,
+        .themes = &themes,
+        .local_presentation = &presentation,
+        .local_fullscreen = true,
+        .bindings = &bindings,
+        .keybindings_source = binding_source,
+    };
+
+    const old_system = cfg.system_prompt.ptr;
+    const old_context = cfg.context_prompt.ptr;
+    const old_commands = snapshot.commands.ptr;
+    const old_palette = themes.arena;
+    const old_presentation = presentation;
+    const old_bindings = bindings;
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "Fresh fictional system.");
+    try Fixture.bundleFiles(a, tmp.dir, held, held_row.name, "m04-held-choice", 77, "Fresh fictional kept prompt.");
+    try Fixture.write(tmp.dir, owner_path, "{\"autocompleteMaxVisible\":9}");
+    try Fixture.write(tmp.dir, settings_binding_path, "{\"app.message.copy\":\"ctrl+x\"}");
+    try Fixture.registry(a, tmp.dir, &.{ held_row, legacy_row });
+
+    for ([_]Selector{
+        .{ .source = relative, .prompts = &.{prompt} },
+        .{ .source = relative, .themes = &.{palette} },
+        first,
+    }) |selection| {
+        try Fixture.policy(a, tmp.dir, selection);
+        Probe.reset(true);
+        try t.expectError(error.AmbiguousProjectPackageMemberSource, handle(ctx, "/reload"));
+        try t.expectEqualSlices(usize, &.{ 0, 0, 0 }, &Probe.package_ops);
+        try t.expectEqual(@as(usize, 1), Probe.settings_opens);
+        try t.expect(snapshot.commands.ptr == old_commands and themes.arena == old_palette);
+        try t.expect(cfg.system_prompt.ptr == old_system and cfg.context_prompt.ptr == old_context);
+        try t.expect(std.meta.eql(presentation, old_presentation));
+        try t.expect(std.meta.eql(bindings, old_bindings));
+        try Fixture.expectPrompt(a, &snapshot, "First fictional kept prompt.");
+        try t.expectEqualStrings("\x1b[38;5;42m", themes.registry.get().accent);
+    }
+
+    const explicit = try std.fmt.allocPrint(a, "path:{s}", .{held_row.path});
+    try Fixture.policy(a, tmp.dir, .{ .source = explicit, .prompts = &.{prompt}, .themes = &.{palette} });
+    // A later-stage error must also discard already-staged resources and
+    // palettes as well as the staged keymap, not just fail during selection.
+    try Fixture.write(tmp.dir, owner_path, "{\"autocompleteMaxVisible\":\"fictional invalid value\"}");
+    Probe.reset(false);
+    try t.expectError(error.InvalidAutocompleteSize, handle(ctx, "/reload"));
+    try t.expect(Probe.package_ops[1] != 0);
+    try t.expectEqual(@as(usize, 5), Probe.settings_opens);
+    try t.expect(snapshot.commands.ptr == old_commands and themes.arena == old_palette);
+    try t.expect(cfg.system_prompt.ptr == old_system and cfg.context_prompt.ptr == old_context);
+    try t.expect(std.meta.eql(presentation, old_presentation));
+    try t.expect(std.meta.eql(bindings, old_bindings));
+    try Fixture.expectPrompt(a, &snapshot, "First fictional kept prompt.");
+    try t.expectEqualStrings("\x1b[38;5;42m", themes.registry.get().accent);
+
+    try Fixture.write(tmp.dir, owner_path, "{\"autocompleteMaxVisible\":9}");
+    Probe.reset(false);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 5), Probe.settings_opens);
+    try Fixture.expectPrompt(a, &snapshot, "Fresh fictional kept prompt.");
+    try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Fresh fictional system.") != null);
+    try t.expectEqualStrings("m04-held-choice", themes.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;77m", themes.registry.get().accent);
+    try t.expectEqual(@as(usize, 9), presentation.autocomplete_max_visible);
+    try t.expect(!bindings.copiesMessage(.f6) and bindings.copiesMessage(.@"ctrl+x"));
+
+    // With both Markdown categories off, a Markdown-only selector remains
+    // inert. The existing palette-only route may read its admitted packages.
+    var no_markdown = snapshot.opts;
+    no_markdown.no_prompt_templates = true;
+    try Fixture.policy(a, tmp.dir, .{ .source = relative, .prompts = &.{prompt} });
+    Probe.reset(false);
+    var empty = try resources.Snapshot.load(gpa, io, cwd, profile, no_markdown);
+    defer empty.deinit();
+    try t.expectEqual(@as(usize, 0), empty.commands.len);
+    try t.expectEqualSlices(usize, &.{ 0, 0, 0 }, &Probe.package_ops);
+    live.snapshot = &empty;
+    Probe.reset(false);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 3), Probe.settings_opens);
+    try t.expect(Probe.package_ops[1] != 0);
+    try t.expectEqual(@as(usize, 0), empty.commands.len);
+
+    // With both Markdown categories still off, Theme itself must refuse
+    // the ambiguous palette selector before probing any registered package.
+    try t.expect(empty.opts.no_skills and empty.opts.no_prompt_templates);
+    const before_palette_only_refusal = .{
+        .commands = empty.commands.ptr,
+        .system = cfg.system_prompt.ptr,
+        .context = cfg.context_prompt.ptr,
+        .arena = themes.arena,
+        .name = try a.dupe(u8, themes.registry.get().name),
+        .accent = try a.dupe(u8, themes.registry.get().accent),
+        .presentation = presentation,
+        .bindings = bindings,
+    };
+    try Fixture.policy(a, tmp.dir, .{ .source = relative, .themes = &.{palette} });
+    Probe.reset(true);
+    try t.expectError(error.AmbiguousProjectPackageMemberSource, handle(ctx, "/reload"));
+    try t.expectEqualSlices(usize, &.{ 0, 0, 0 }, &Probe.package_ops);
+    try t.expectEqual(@as(usize, 2), Probe.settings_opens);
+    try t.expect(live.snapshot == @as(?*resources.Snapshot, &empty));
+    try t.expect(empty.commands.ptr == before_palette_only_refusal.commands);
+    try t.expectEqual(@as(usize, 0), empty.commands.len);
+    try t.expect(cfg.system_prompt.ptr == before_palette_only_refusal.system);
+    try t.expect(cfg.context_prompt.ptr == before_palette_only_refusal.context);
+    try t.expect(themes.arena == before_palette_only_refusal.arena);
+    try t.expectEqualStrings(before_palette_only_refusal.name, themes.registry.get().name);
+    try t.expectEqualStrings(before_palette_only_refusal.accent, themes.registry.get().accent);
+    try t.expect(std.meta.eql(presentation, before_palette_only_refusal.presentation));
+    try t.expect(std.meta.eql(bindings, before_palette_only_refusal.bindings));
+}
+
+test "held project identity and personal palette subtraction share the staged resource transaction" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    const resources = @import("resources.zig");
+    const packages = @import("packages.zig");
+    const keys = @import("../tui/keys.zig");
+
+    tui_render.setSilent(true);
+    defer tui_render.setSilent(false);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    const bundle = "m04-unified-typed";
+    const held = "work/.pi/" ++ bundle;
+    const legacy = "work/" ++ bundle;
+    const empty_bundle = "m04-unified-empty";
+    const empty_root = "work/.pi/" ++ empty_bundle;
+    const personal_bundle = "m04-unified-personal";
+    const personal_root = "profile/" ++ personal_bundle;
+    const prompt = "prompts/unified-picked.md";
+    const project_palette = "palettes/unified-project.json";
+    const keep = "palettes/unified-keep.json";
+    const drop = "palettes/unified-drop.json";
+    const empty_palette = "themes/unified-empty.json";
+    const policy_path = "work/.pi/settings.json";
+    const owner_path = "profile/settings.json";
+    const binding_path = "profile/keybindings.json";
+
+    const Selector = struct {
+        source: []const u8,
+        autoload: ?bool = null,
+        prompts: ?[]const []const u8 = null,
+        themes: ?[]const []const u8 = null,
+    };
+    const Fixture = struct {
+        fn write(dir: Io.Dir, path: []const u8, data: []const u8) !void {
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = data });
+        }
+
+        fn policy(alloc: std.mem.Allocator, dir: Io.Dir, entries: []const Selector) !void {
+            const raw = try std.json.Stringify.valueAlloc(alloc, .{ .packages = entries }, .{ .emit_null_optional_fields = false });
+            try write(dir, policy_path, raw);
+        }
+
+        fn registry(alloc: std.mem.Allocator, dir: Io.Dir, path: []const u8, rows: []const packages.Package) !void {
+            const raw = try std.json.Stringify.valueAlloc(alloc, rows, .{ .emit_null_optional_fields = false });
+            try write(dir, path, raw);
+        }
+
+        fn owner(alloc: std.mem.Allocator, dir: Io.Dir, visible: usize) !void {
+            const raw = try std.json.Stringify.valueAlloc(alloc, .{
+                .autocompleteMaxVisible = visible,
+                .packages = [_]Selector{.{ .source = "./" ++ personal_bundle, .prompts = &.{}, .themes = &.{ keep, drop } }},
+            }, .{ .emit_null_optional_fields = false });
+            try write(dir, owner_path, raw);
+        }
+
+        fn projectFiles(alloc: std.mem.Allocator, dir: Io.Dir, comptime root: []const u8, name: []const u8, color: u8, text: []const u8) !void {
+            try dir.createDirPath(t.io, root ++ "/prompts");
+            try dir.createDirPath(t.io, root ++ "/palettes");
+            const raw = try std.json.Stringify.valueAlloc(alloc, .{
+                .name = name,
+                .pi = .{ .prompts = [_][]const u8{prompt}, .themes = [_][]const u8{project_palette} },
+            }, .{});
+            try write(dir, root ++ "/package.json", raw);
+            try write(dir, root ++ "/" ++ prompt, text);
+            const palette_raw = try std.json.Stringify.valueAlloc(alloc, .{ .name = "unified-project-color", .colors = .{ .accent = color } }, .{});
+            try write(dir, root ++ "/" ++ project_palette, palette_raw);
+        }
+
+        fn expectPrompt(alloc: std.mem.Allocator, snapshot: *const resources.Snapshot, body: []const u8) !void {
+            const expanded = (try snapshot.expand(alloc, "/unified-picked", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expectEqualStrings(body, expanded);
+        }
+    };
+
+    const Probe = struct {
+        threadlocal var total: usize = 0;
+        threadlocal var personal: usize = 0;
+        threadlocal var kept: usize = 0;
+        threadlocal var denied: usize = 0;
+        threadlocal var empty_leaf: usize = 0;
+        threadlocal var block = false;
+
+        fn reset(refuse: bool) void {
+            total = 0;
+            personal = 0;
+            kept = 0;
+            denied = 0;
+            empty_leaf = 0;
+            block = refuse;
+        }
+
+        fn observe(path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            if (std.mem.eql(u8, leaf, personal_bundle)) personal += 1;
+            if (std.mem.eql(u8, leaf, std.fs.path.basename(keep))) kept += 1;
+            if (std.mem.eql(u8, leaf, std.fs.path.basename(drop))) denied += 1;
+            if (std.mem.eql(u8, leaf, std.fs.path.basename(empty_palette))) empty_leaf += 1;
+            if (std.mem.eql(u8, leaf, bundle) or std.mem.eql(u8, leaf, empty_bundle) or
+                std.mem.eql(u8, leaf, personal_bundle) or std.mem.eql(u8, leaf, "package.json") or
+                std.mem.startsWith(u8, leaf, "unified-"))
+            {
+                total += 1;
+                return true;
+            }
+            return false;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (observe(path) and block) return error.AccessDenied;
+            return t.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (observe(path) and block) return error.AccessDenied;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, opts);
+        }
+    };
+
+    try Fixture.projectFiles(a, tmp.dir, held, "unified-held", 42, "First fictional unified prompt.");
+    try Fixture.projectFiles(a, tmp.dir, legacy, "unified-legacy", 67, "Legacy fictional prompt.");
+    try tmp.dir.createDirPath(plain, empty_root ++ "/themes");
+    try Fixture.write(tmp.dir, empty_root ++ "/package.json", "{\"name\":\"unified-empty\",\"pi\":{}}");
+    try Fixture.write(tmp.dir, empty_root ++ "/" ++ empty_palette, "{\"name\":\"unified-empty-color\",\"colors\":{\"accent\":51}}");
+    try tmp.dir.createDirPath(plain, personal_root ++ "/palettes");
+    try Fixture.write(tmp.dir, personal_root ++ "/package.json", "{\"name\":\"unified-personal\",\"pi\":{\"themes\":[\"" ++ keep ++ "\",\"" ++ drop ++ "\"]}}");
+    try Fixture.write(tmp.dir, personal_root ++ "/" ++ keep, "{\"name\":\"unified-personal-keep\",\"colors\":{\"accent\":27}}");
+    try Fixture.write(tmp.dir, personal_root ++ "/" ++ drop, "{\"name\":\"unified-personal-drop\",\"colors\":{\"accent\":37}}");
+
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const key_path = try std.fs.path.join(a, &.{ profile, "keybindings.json" });
+    const held_row: packages.Package = .{ .name = "unified-held", .path = try tmp.dir.realPathFileAlloc(plain, held, a) };
+    const legacy_row: packages.Package = .{ .name = "unified-legacy", .path = try tmp.dir.realPathFileAlloc(plain, legacy, a) };
+    const empty_row: packages.Package = .{ .name = "unified-empty", .path = try tmp.dir.realPathFileAlloc(plain, empty_root, a) };
+    const personal_row: packages.Package = .{ .name = "unified-personal", .path = try tmp.dir.realPathFileAlloc(plain, personal_root, a) };
+    const personal_key = try std.fmt.allocPrint(a, "path:{s}", .{personal_row.path});
+    const initial = [_]Selector{
+        .{ .source = "./" ++ bundle, .prompts = &.{prompt}, .themes = &.{project_palette} },
+        .{ .source = "./" ++ empty_bundle, .prompts = &.{} },
+        .{ .source = personal_key, .autoload = false, .themes = &.{"-" ++ drop} },
+    };
+    try Fixture.registry(a, tmp.dir, "work/.pi/packages.json", &.{ held_row, empty_row });
+    try Fixture.registry(a, tmp.dir, "profile/packages.json", &.{personal_row});
+    try Fixture.policy(a, tmp.dir, &initial);
+    try Fixture.owner(a, tmp.dir, 5);
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "First fictional unified system.");
+    try Fixture.write(tmp.dir, binding_path, "{\"app.message.copy\":\"f6\"}");
+
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenDir = Probe.openDir;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    Probe.reset(false);
+    defer Probe.reset(false);
+
+    var snapshot = try resources.Snapshot.load(gpa, io, cwd, profile, .{
+        .trusted = true,
+        .no_context_files = true,
+        .no_skills = true,
+        .project_package_member_filters = true,
+        .project_package_palette_filters = true,
+        .no_default_append_system_prompt = true,
+    });
+    defer snapshot.deinit();
+    const options: theme.Snapshot.Options = .{
+        .agent_dir = profile,
+        .project_dir = cwd,
+        .paths = &.{},
+        .disabled = false,
+        .package_themes = true,
+        .project_package_palette_filters = true,
+    };
+    var themes = try theme.Snapshot.init(gpa, io, options);
+    defer themes.deinit();
+    defer tui_render.setPalette(.{});
+    try Fixture.expectPrompt(a, &snapshot, "First fictional unified prompt.");
+    try themes.registry.select("unified-project-color");
+    try themes.selectExplicitCli("unified-personal-keep");
+    try t.expectError(error.UnknownTheme, themes.registry.select("unified-personal-drop"));
+    try t.expectError(error.UnknownTheme, themes.registry.select("unified-empty-color"));
+    try t.expect(Probe.kept > 0);
+    try t.expectEqual(@as(usize, 0), Probe.denied + Probe.empty_leaf);
+    try t.expectEqualStrings("\x1b[38;5;27m", themes.registry.get().accent);
+
+    var presentation = try settings_mod.LocalPresentation.stage(gpa, io, profile);
+    const binding_source: keys.Source = .{ .profile = key_path };
+    var bindings = try binding_source.load(gpa, io);
+    var sess = try session_mod.Session.init(gpa, "m04-unified-resource-reload", cwd);
+    defer sess.deinit();
+    var model: ?[]const u8 = null;
+    var provider: ?[]const u8 = null;
+    var model_owned = false;
+    var owned_system: ?[]u8 = try snapshot.systemPrompt(gpa, null);
+    defer if (owned_system) |value| gpa.free(value);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snapshot.context_prompt);
+    defer if (owned_context) |value| gpa.free(value);
+    var cfg = @import("../agent/loop.zig").AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var live: LiveState = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snapshot,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &model,
+        .model_display_owned = &model_owned,
+    };
+    const ctx: SlashContext = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .sess = &sess,
+        .session_dir = null,
+        .agent_dir = profile,
+        .model = &model,
+        .provider = &provider,
+        .settings_text = "",
+        .live = &live,
+        .themes = &themes,
+        .local_presentation = &presentation,
+        .local_fullscreen = true,
+        .bindings = &bindings,
+        .keybindings_source = binding_source,
+    };
+    const old_commands = snapshot.commands.ptr;
+    const old_system = cfg.system_prompt.ptr;
+    const old_context = cfg.context_prompt.ptr;
+    const old_arena = themes.arena;
+    const old_presentation = presentation;
+    const old_bindings = bindings;
+
+    try Fixture.projectFiles(a, tmp.dir, held, held_row.name, 77, "Fresh fictional unified prompt.");
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "Fresh fictional unified system.");
+    try Fixture.owner(a, tmp.dir, 9);
+    try Fixture.write(tmp.dir, binding_path, "{\"app.message.copy\":\"ctrl+x\"}");
+
+    for ([_]bool{ true, false }) |ambiguous| {
+        var policy = initial;
+        if (ambiguous) {
+            try Fixture.registry(a, tmp.dir, "work/.pi/packages.json", &.{ held_row, empty_row, legacy_row });
+        } else {
+            try Fixture.registry(a, tmp.dir, "work/.pi/packages.json", &.{ held_row, empty_row });
+            policy[2].themes = &.{"-palettes/unadmitted.json"};
+        }
+        try Fixture.policy(a, tmp.dir, &policy);
+        Probe.reset(true);
+        if (ambiguous)
+            try t.expectError(error.AmbiguousProjectPackageMemberSource, handle(ctx, "/reload"))
+        else
+            try t.expectError(error.InvalidPackagePaletteFilter, handle(ctx, "/reload"));
+        try t.expectEqual(@as(usize, 0), Probe.total);
+        try t.expect(snapshot.commands.ptr == old_commands and cfg.system_prompt.ptr == old_system and cfg.context_prompt.ptr == old_context);
+        try t.expect(themes.arena == old_arena);
+        try t.expect(std.meta.eql(presentation, old_presentation));
+        try t.expect(std.meta.eql(bindings, old_bindings));
+        try Fixture.expectPrompt(a, &snapshot, "First fictional unified prompt.");
+        try t.expectEqualStrings("unified-personal-keep", themes.cli_selection.?);
+        try t.expectEqualStrings("unified-personal-keep", themes.registry.get().name);
+        try t.expectEqualStrings("\x1b[38;5;27m", themes.registry.get().accent);
+    }
+
+    var exhausted = initial;
+    exhausted[2].themes = &.{ "-" ++ keep, "-" ++ drop };
+    try Fixture.policy(a, tmp.dir, &exhausted);
+    Probe.reset(false);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 0), Probe.personal + Probe.kept + Probe.denied + Probe.empty_leaf);
+    try t.expect(Probe.total > 0);
+    try Fixture.expectPrompt(a, &snapshot, "Fresh fictional unified prompt.");
+    try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Fresh fictional unified system.") != null);
+    try t.expectEqual(@as(usize, 9), presentation.autocomplete_max_visible);
+    try t.expect(bindings.copiesMessage(.@"ctrl+x") and !bindings.copiesMessage(.f6));
+    try t.expectEqualStrings("unified-personal-keep", themes.cli_selection.?);
+    try t.expectEqualStrings("system", themes.registry.get().name);
+    try t.expectError(error.UnknownTheme, themes.registry.select("unified-personal-keep"));
+    try t.expectError(error.UnknownTheme, themes.registry.select("unified-personal-drop"));
+    try t.expectError(error.UnknownTheme, themes.registry.select("unified-empty-color"));
+    try themes.registry.select("unified-project-color");
+    try t.expectEqualStrings("\x1b[38;5;77m", themes.registry.get().accent);
+
+    // With only the existing palette opt-in, the same raw project settings
+    // are inert. The retained personal profile list still applies unchanged.
+    var inactive_options = options;
+    inactive_options.project_package_palette_filters = false;
+    Probe.reset(false);
+    var inactive = try theme.Snapshot.init(gpa, io, inactive_options);
+    defer inactive.deinit();
+    try inactive.registry.select("unified-empty-color");
+    try t.expectEqualStrings("\x1b[38;5;51m", inactive.registry.get().accent);
+    try inactive.registry.select("unified-personal-keep");
+    try inactive.registry.select("unified-personal-drop");
+    try t.expect(Probe.kept > 0 and Probe.denied > 0 and Probe.empty_leaf > 0);
 }
 
 test "foreground reload binds typed Markdown to the registered manifest before member probes" {
