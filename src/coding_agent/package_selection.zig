@@ -1377,11 +1377,11 @@ test "held project raw absolute and portable nested aliases narrow only exact re
         try Fixture.refuse(a, try Fixture.settings(a, &pair), cwd, base, &.{held}, error.DuplicateProjectPackageMemberSource);
     }
 
-    for ([_][]const u8{ unknown, "vendor/unregistered", base ++ std.fs.path.sep_str ++ "vendor" ++ std.fs.path.sep_str ++ "Bound" }) |spelling| {
+    for ([_][]const u8{ unknown, "bound", "vendor/unregistered", base ++ std.fs.path.sep_str ++ "vendor" ++ std.fs.path.sep_str ++ "Bound" }) |spelling| {
         try Fixture.refuse(a, try Fixture.settings(a, &.{try Fixture.typed(a, spelling)}), cwd, base, &.{held}, error.UnregisteredProjectPackageMemberSource);
         try Fixture.refuse(a, try Fixture.settings(a, &.{try Fixture.plain(a, spelling)}), cwd, base, &.{held}, error.UnregisteredProjectPackageMemberSource);
     }
-    for ([_][]const u8{ "bound", "vendor/../bound", "vendor//bound", "vendor/*", "vendor\\bound", "https://example.invalid/vendor/bound", base ++ std.fs.path.sep_str ++ ".." ++ suffix }) |spelling| {
+    for ([_][]const u8{ "vendor/../bound", "vendor//bound", "vendor/*", "vendor\\bound", "https://example.invalid/vendor/bound", base ++ std.fs.path.sep_str ++ ".." ++ suffix }) |spelling| {
         try Fixture.refuse(a, try Fixture.settings(a, &.{try Fixture.typed(a, spelling)}), cwd, base, &.{held}, error.UnsupportedProjectPackageMemberSource);
     }
     // No previously unheld route, personal delta, or exact stored spelling
