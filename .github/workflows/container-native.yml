@@ -83,7 +83,7 @@ jobs:
               "Dockerfile.pi-zig": "13c77f1ee69a90851c0b4e5055a72a0db457e9f9e6430a82f03120c4f449b8a1",
               "Dockerfile.pi-zig.dockerignore": "5d434dfdac6437701248eb388ec96932180acceaa49a8a2e255ef6ac78980531",
               "examples/container-offline-answer.json": "549fe548e6592dc24395ce8a163c716fee64ba92070886c4d50258ac74542d1f",
-              "build.zig": "3eb76ffdba628f4878d0e3b085e0082c5b52ac4556b60567446459db932cf0e1",
+              "build.zig": "2834c13d9b79a49b6dbfcbbe5634512d87563d3def1f7304521e779b5bd0f37b",
               "build.zig.zon": "44a59da5c61e04cf9e61abc49500a9eed693514dbb0a7118fe2e27d9a14eefab",
           }
 
