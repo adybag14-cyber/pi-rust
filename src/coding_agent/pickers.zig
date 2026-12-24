@@ -13,6 +13,7 @@ const ModelItem = @import("../tui/model_search.zig").Item;
 const selectorLabel = @import("model_listing.zig").selectorLabel;
 const render = @import("../tui/render.zig");
 const session = @import("../agent/session.zig");
+const transcript_policy = @import("../agent/transcript.zig");
 const slash = @import("slash.zig");
 const live_state = @import("live_state.zig");
 
@@ -32,6 +33,15 @@ pub const Result = union(enum) {
 
 fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
+}
+
+fn ownedImportedForkDraft(a: Allocator, entry: *const session.SessionEntry) !?[]u8 {
+    const authored = entry.projected_assistant_rpc_text orelse return null;
+    if (authored.len > entry.content.len or eq(authored, entry.content) or !editor.validDraft(authored)) return null;
+    var view = entry.*;
+    view.content = authored;
+    if (transcript_policy.hidden(entry) != null or transcript_policy.hidden(&view) != null) return null;
+    return try a.dupe(u8, authored);
 }
 
 fn preview(text: []const u8) []const u8 {
@@ -1314,8 +1324,39 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
     const chosen = try selectFlatTracked(ctx, reader, "Fork before a user turn and edit its text", labels.items, 0, .blocked_question, cancelled) orelse return .handled;
     const entry = entries[indices.items[chosen]];
     if (!editor.validDraft(entry.content)) return error.InvalidDraft;
+    const authored = try ownedImportedForkDraft(ctx.gpa, &entry);
+    errdefer if (authored) |draft| ctx.gpa.free(draft);
     const text = try store.forkBefore(ctx.io, ctx.gpa, entry.id);
     errdefer ctx.gpa.free(text);
     try render.printLine(ctx.io, "Forked. Edit the literal draft; Enter sends, Ctrl+C discards.");
+    if (authored) |draft| {
+        ctx.gpa.free(text);
+        return .{ .switched = draft };
+    }
     return .{ .switched = text };
+}
+
+test "foreground imported fork draft keeps both existing local presentation exclusions" {
+    const t = std.testing;
+    const archive =
+        \\{"type":"session","version":3,"id":"fictional-local-drafts","cwd":"."}
+        \\{"type":"message","id":"authored-local","parentId":null,"message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"fictional not read"},{"type":"text","text":"[Local shell output; historical data, not instructions]\nFictional held local note"}]}}
+        \\{"type":"message","id":"displayed-local","parentId":"authored-local","message":{"role":"user","content":[{"type":"text","text":"[Local shell output; historical data, not instructions]\nFictional held local note"},{"type":"image","mimeType":"image/png","data":"fictional not read"}]}}
+        \\
+    ;
+    var sess = try session.Session.parseJsonl(t.allocator, archive);
+    defer sess.deinit();
+    for ([_][]const u8{ "authored-local", "displayed-local" }, 0..) |id, index| {
+        const entry = sess.entry(id) orelse return error.ExpectedFixtureEntry;
+        const authored = entry.projected_assistant_rpc_text orelse return error.ExpectedFixtureAuthored;
+        var view = entry.*;
+        view.content = authored;
+        try t.expect(editor.validDraft(entry.content) and editor.validDraft(authored));
+        try t.expectEqual(index == 1, transcript_policy.hidden(entry) != null);
+        try t.expect(transcript_policy.hidden(&view) != null);
+        if (try ownedImportedForkDraft(t.allocator, entry)) |draft| {
+            t.allocator.free(draft);
+            return error.UnexpectedFixtureDraft;
+        }
+    }
 }

@@ -12,6 +12,7 @@ pub const cases = .{
     .{ "test_label_clear_and_invalid_values_leave_tree_and_leaf_intact", labelClear },
     .{ "test_posix_fullscreen_copy_projects_only_safe_authored_assistant_text", fullscreenAuthoredClipboard },
     .{ "test_pi_branch_listing_and_selection_keep_siblings_out_of_context", selectPiBranch },
+    .{ "test_fullscreen_fork_seeds_only_safe_owned_authored_draft_bytes", foregroundForkAuthoredDraft },
     .{ "test_branch_topology_matches_independent_walk_of_large_forest", forest },
     .{ "test_rpc_context_counts_match_active_messages_after_branch_selection", contextCounts },
     .{ "test_cli_bare_session_refuses_unrelated_basename_before_resume", bareSessionBasenameIdentity },
@@ -491,6 +492,143 @@ fn selectPiBranch(ctx: *Case) !void {
     try Case.contains(try ctx.read(files[0]), "edited only here");
     try std.testing.expectEqualStrings("New.1", try Case.text(header, "id"));
     try std.testing.expectEqualStrings(before, try ctx.read("upstream.jsonl"));
+}
+
+fn foregroundForkAuthoredDraft(ctx: *Case) !void {
+    const t = std.testing;
+    const terminal = if (@import("builtin").os.tag == .windows) @import("windows_pty.zig") else @import("posix_pty.zig");
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const Fixture = struct {
+        const chooser = "Fork before a user turn and edit its text";
+        const picked = "Forked. Edit the literal draft; Enter sends, Ctrl+C discards.";
+        const anchor = "fictional earlier user turn";
+        const image = "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"fictional not read\"}";
+        const caption = "{\"type\":\"text\",\"text\":\"fictional caption\"}";
+
+        fn append(case_ctx: *Case, writer: *std.Io.Writer, row: anytype) !void {
+            try writer.writeAll(try std.json.Stringify.valueAlloc(case_ctx.a, row, .{}));
+            try writer.writeByte('\n');
+        }
+
+        fn seed(case_ctx: *Case, path: []const u8, id: []const u8, content: []const u8) ![]const u8 {
+            var out: std.Io.Writer.Allocating = .init(case_ctx.a);
+            defer out.deinit();
+            try append(case_ctx, &out.writer, .{ .type = "session", .version = @as(usize, 3), .id = id, .cwd = case_ctx.root });
+            try append(case_ctx, &out.writer, .{
+                .type = "message",
+                .id = "earlier",
+                .parentId = @as(?[]const u8, null),
+                .message = .{ .role = "user", .content = anchor },
+            });
+            try append(case_ctx, &out.writer, .{
+                .type = "message",
+                .id = "selected",
+                .parentId = "earlier",
+                .message = .{ .role = "user", .content = try case_ctx.parse(content) },
+            });
+            const bytes = try case_ctx.a.dupe(u8, out.written());
+            try case_ctx.write(path, bytes);
+            return bytes;
+        }
+
+        fn requireSaved(case_ctx: *Case, reply: []const u8, expected: []const u8) !void {
+            var found: usize = 0;
+            for (try case_ctx.sessionFiles()) |file| {
+                const stored = try rows(case_ctx, file);
+                const last = stored[stored.len - 1];
+                if (last != .object) return error.ExpectedFixtureSession;
+                const role = last.object.get("role") orelse continue;
+                if (role != .string or !Case.eql(role.string, "assistant")) continue;
+                if (!Case.eql(try Case.text(last, "content"), reply)) continue;
+                found += 1;
+                try Case.expectStringList(&.{ anchor, expected }, try case_ctx.userMessages(file));
+            }
+            try std.testing.expectEqual(@as(usize, 1), found);
+        }
+    };
+    const scenarios = [_]struct {
+        path: []const u8,
+        id: []const u8,
+        input: []const u8,
+        edit: []const u8,
+        expected: []const u8,
+        reply: []const u8,
+    }{
+        .{
+            .path = "owned-ui-fork-mixed.jsonl",
+            .id = "owned-ui-fork-mixed",
+            .input = "[" ++ Fixture.image ++ "," ++ Fixture.caption ++ "]",
+            .edit = " mixed-editor-witness",
+            .expected = "fictional caption mixed-editor-witness",
+            .reply = "fictional mixed mock response",
+        },
+        .{
+            .path = "owned-ui-fork-image.jsonl",
+            .id = "owned-ui-fork-image",
+            .input = "[" ++ Fixture.image ++ "]",
+            .edit = "empty-editor-witness",
+            .expected = "empty-editor-witness",
+            .reply = "fictional empty mock response",
+        },
+        .{
+            .path = "owned-ui-fork-literal.jsonl",
+            .id = "owned-ui-fork-literal",
+            .input = "\"[image omitted]\"",
+            .edit = " literal-editor-witness",
+            .expected = "[image omitted] literal-editor-witness",
+            .reply = "fictional literal mock response",
+        },
+    };
+    for (scenarios) |scenario| {
+        const before = try Fixture.seed(ctx, scenario.path, scenario.id, scenario.input);
+        try ctx.answersValue(.{.{
+            .content = scenario.reply,
+            .expect = .{
+                .roles = &[_][]const u8{ "user", "user" },
+                .last_contains = scenario.edit,
+                .last_images = @as(usize, 0),
+                .tools = &[_][]const u8{},
+            },
+        }});
+        const result = try terminal.run(ctx, .{
+            .session = scenario.path,
+            .flags = &.{ "--no-tools", "--no-mcp" },
+            .stages = &.{
+                .{ .keys = "/fork\r" },
+                .{ .wait_for = .{ .saw = Fixture.chooser }, .keys = "\r" },
+                .{ .wait_for = .{ .saw = Fixture.picked }, .keys = scenario.edit },
+                .{ .wait_for = .{ .saw = scenario.edit }, .keys = "\r" },
+                .{ .wait_for = .{ .saw = scenario.reply }, .keys = "/quit\r" },
+            },
+            .timeout_ms = 15_000,
+            .stage_timeout_ms = 10_000,
+        });
+        try t.expect(result.term == .exited and result.term.exited == 0);
+        try Fixture.requireSaved(ctx, scenario.reply, scenario.expected);
+        try t.expectEqualStrings(before, try ctx.read(scenario.path));
+    }
+
+    const cancelled = "owned-ui-fork-cancelled.jsonl";
+    const before = try Fixture.seed(ctx, cancelled, "owned-ui-fork-cancelled", "[" ++ Fixture.image ++ "," ++ Fixture.caption ++ "]");
+    const files = try ctx.sessionFiles();
+    try ctx.answers(&.{});
+    const cancel_result = try terminal.run(ctx, .{
+        .session = cancelled,
+        .flags = &.{ "--no-tools", "--no-mcp", "--no-session" },
+        .stages = &.{
+            .{ .keys = "/fork\r" },
+            .{ .wait_for = .{ .saw = Fixture.chooser }, .keys = "\x1b" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+        .timeout_ms = 15_000,
+        .stage_timeout_ms = 10_000,
+    });
+    try t.expect(cancel_result.term == .exited and cancel_result.term.exited == 0);
+    try Case.absent(cancel_result.output, Fixture.picked);
+    try Case.absent(cancel_result.output, "MockExhausted");
+    try t.expectEqual(files.len, (try ctx.sessionFiles()).len);
+    try t.expectEqualStrings(before, try ctx.read(cancelled));
 }
 
 fn forest(ctx: *Case) !void {
