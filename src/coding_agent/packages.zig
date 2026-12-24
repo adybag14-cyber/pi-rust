@@ -1712,7 +1712,7 @@ fn removeRegistered(gpa: Allocator, io: Io, agent_dir: []const u8, name: []const
     const index = if (try uniqueRegistrySelector(rows, name)) |exact_index|
         exact_index
     else
-        (try directRegistrySelector(rows, cwd, name)) orelse return false;
+        (try directRegistrySelectorWithNested(rows, cwd, name, true)) orelse return false;
     _ = registry.items.orderedRemove(index);
     try registry.save(a, io);
     return true;
@@ -1824,24 +1824,36 @@ pub fn setCategory(gpa: Allocator, io: Io, agent_dir: []const u8, change: Config
 /// Read an alternate selector as registry identity only. Never resolve or
 /// open the spelling. The caller supplies the already selected registry.
 fn directRegistrySelector(rows: []const Package, cwd: ?[]const u8, selector: []const u8) !?usize {
+    return directRegistrySelectorWithNested(rows, cwd, selector, false);
+}
+
+fn directRegistrySelectorWithNested(rows: []const Package, cwd: ?[]const u8, selector: []const u8, allow_nested: bool) !?usize {
     const base = cwd orelse return null;
     if (!std.mem.startsWith(u8, selector, "./")) return null;
-    const leaf = selector[2..];
-    if (std.mem.indexOfScalar(u8, leaf, '/') != null or std.mem.indexOf(u8, leaf, "..") != null or
-        !@import("configured_files.zig").isPortableRelativePath(leaf) or !isLiteralLocalRegistryIdentity(base))
+    const relative = selector[2..];
+    if ((!allow_nested and std.mem.indexOfScalar(u8, relative, '/') != null) or std.mem.indexOf(u8, relative, "..") != null or
+        !@import("configured_files.zig").isPortableRelativePath(relative) or !isLiteralLocalRegistryIdentity(base))
         return null;
     if (@import("builtin").os.tag == .windows and std.mem.indexOfScalar(u8, base, '/') != null)
         return null;
 
     for (rows) |row| {
-        if (row.path.len != base.len + 1 + leaf.len or !std.mem.startsWith(u8, row.path, base) or
-            row.path[base.len] != std.fs.path.sep_str[0] or !eq(row.path[base.len + 1 ..], leaf))
+        if (row.path.len != base.len + 1 + relative.len or !std.mem.startsWith(u8, row.path, base) or
+            row.path[base.len] != std.fs.path.sep_str[0] or !literalRegistryRelativeSuffix(row.path[base.len + 1 ..], relative))
             continue;
         if (!isLiteralLocalRegistryIdentity(row.path)) return null;
         // This is an exact stored path. Retain the old cross-field refusal.
         return uniqueRegistrySelector(rows, row.path);
     }
     return null;
+}
+
+fn literalRegistryRelativeSuffix(stored: []const u8, relative: []const u8) bool {
+    if (stored.len != relative.len) return false;
+    for (stored, relative) |held, spelling| {
+        if (held != (if (spelling == '/') std.fs.path.sep_str[0] else spelling)) return false;
+    }
+    return true;
 }
 
 /// Local packages are referenced by path, so update only revalidates them.

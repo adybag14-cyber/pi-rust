@@ -23,6 +23,7 @@ pub const cases = .{
     .{ "test_local_auth_login_logout_change_only_the_explicit_profile_and_provider", authProfileMutations },
     .{ "test_agent_dir_subcommands_sessions_and_literal_double_dash", profileStorage },
     .{ "test_package_project_local_remove_and_uninstall_preserve_registered_identity_and_rollback", projectLocalUnregisterIdentity },
+    .{ "test_package_remove_and_uninstall_match_only_portable_nested_registered_paths", nestedUnregisterIdentity },
     .{ "test_package_uninstall_unregisters_only_the_selected_local_source", uninstallLocalSource },
     .{ "test_max_thinking_guidance_is_available_and_cycles_back_to_off", thinking },
     .{ "test_settings_layers_and_tool_modifiers", settings },
@@ -1617,6 +1618,184 @@ fn projectLocalUnregisterIdentity(ctx: *Case) !void {
     try eql(personal_before, try ctx.read(default_registry));
     try eql(custom_before, try ctx.read(custom_registry));
     for (fixture_files) |file| try eql(file.data, try ctx.read(file.path));
+}
+
+fn nestedUnregisterIdentity(ctx: *Case) !void {
+    const personal_registry = "agent/packages.json";
+    const local_registry = ".pi/packages.json";
+    const custom_registry = "nested-custom-profile/packages.json";
+    const RegistryRow = struct { name: []const u8, path: []const u8 };
+    const Fixture = struct {
+        fn heldPath(case_ctx: *Case, portable: []const u8) ![]const u8 {
+            var components: std.ArrayList([]const u8) = .empty;
+            defer components.deinit(case_ctx.a);
+            try components.append(case_ctx.a, case_ctx.root);
+            var parts = std.mem.splitScalar(u8, portable, '/');
+            while (parts.next()) |part| try components.append(case_ctx.a, part);
+            return std.fs.path.join(case_ctx.a, components.items);
+        }
+
+        fn refuse(case_ctx: *Case, call_args: []const []const u8, diagnostic: []const u8) !void {
+            const result = try case_ctx.pi(call_args, .{ .mock = false, .success = false });
+            try expect(result.term == .exited and result.term.exited == 1);
+            try eql("", result.stdout);
+            try eql(diagnostic, std.mem.trimEnd(u8, result.stderr, "\r\n"));
+        }
+
+        fn rejected(case_ctx: *Case, local: bool, command: []const u8, operand: []const u8, diagnostic: []const u8) !void {
+            const args: []const []const u8 = if (local) &.{ command, "--local", operand } else &.{ command, operand };
+            try refuse(case_ctx, args, diagnostic);
+        }
+
+        fn removed(case_ctx: *Case, local: bool, command: []const u8, operand: []const u8) !void {
+            const args: []const []const u8 = if (local) &.{ command, "--local", operand } else &.{ command, operand };
+            const result = try case_ctx.pi(args, .{ .mock = false });
+            try eql("Removed.\n", result.stdout);
+            try eql("", result.stderr);
+        }
+
+        fn nearCap(case_ctx: *Case, primary: RegistryRow) ![]const u8 {
+            const cap = 1024 * 1024;
+            var rows: [65]RegistryRow = undefined;
+            rows[0] = primary;
+            for (rows[1..], 1..) |*row, index| {
+                row.* = .{
+                    .name = try std.fmt.allocPrint(case_ctx.a, "nested-rollback-{d}", .{index}),
+                    .path = try case_ctx.path(try std.fmt.allocPrint(case_ctx.a, "nested-owned-{d}", .{index})),
+                };
+            }
+            const initial = try std.json.Stringify.valueAlloc(case_ctx.a, &rows, .{});
+            try expect(initial.len < cap - 1);
+            const padding = try case_ctx.a.alloc(u8, cap - 1 - initial.len + rows[1].name.len);
+            @memset(padding, 'z');
+            rows[1].name = padding;
+            const near_cap = try std.json.Stringify.valueAlloc(case_ctx.a, &rows, .{});
+            try expect(near_cap.len == cap - 1);
+            const rewritten = try std.json.Stringify.valueAlloc(case_ctx.a, rows[1..], .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
+            try expect(rewritten.len >= cap);
+            return near_cap;
+        }
+    };
+    const fixture_files = [_]struct { path: []const u8, bytes: []const u8 }{
+        .{ .path = "owned-folder/project-pkg/package.json", .bytes = "Fictional non-manifest project bytes." },
+        .{ .path = "owned-folder/project-pkg/keep.txt", .bytes = "Project bytes stay." },
+        .{ .path = "owned-folder/personal-pkg/package.json", .bytes = "Fictional non-manifest personal bytes." },
+        .{ .path = "owned-folder/personal-pkg/keep.txt", .bytes = "Personal bytes stay." },
+        .{ .path = "owned-folder/neighbor/package.json", .bytes = "Fictional non-manifest neighbor bytes." },
+    };
+    try ctx.env.put("PI_OFFLINE", "1");
+    for (fixture_files) |file| try ctx.write(file.path, file.bytes);
+    const project: RegistryRow = .{ .name = "@local/shared-nested", .path = try Fixture.heldPath(ctx, "owned-folder/project-pkg") };
+    const personal: RegistryRow = .{ .name = project.name, .path = try Fixture.heldPath(ctx, "owned-folder/personal-pkg") };
+    const neighbor: RegistryRow = .{ .name = "@local/neighbor", .path = try Fixture.heldPath(ctx, "owned-folder/neighbor") };
+    const project_operand = "./owned-folder/project-pkg";
+    const personal_operand = "./owned-folder/personal-pkg";
+    const project_before = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{ project, neighbor }, .{});
+    const personal_before = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{ personal, neighbor }, .{});
+    const custom_before = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{project}, .{});
+    const neighbor_only = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{neighbor}, .{});
+    try ctx.write(custom_registry, custom_before);
+    const long_segment: [96]u8 = @splat('q');
+    const max_relative = try std.fmt.allocPrint(ctx.a, "{s}/{s}/{s}/{s}", .{ long_segment[0..], long_segment[0..], long_segment[0..], long_segment[0..93] });
+    const long_relative = try std.fmt.allocPrint(ctx.a, "{s}q", .{max_relative});
+    try expect(max_relative.len == 384 and long_relative.len == 385);
+    const max_depth = "a/b/c/d/e/f/g/h";
+    const long_depth = max_depth ++ "/i";
+    // These additional rows are inert registered spellings. No directory for
+    // them is created or read, so each limit checks the selector itself.
+    const valid_bounds = [_]RegistryRow{
+        .{ .name = "eight-components", .path = try Fixture.heldPath(ctx, max_depth) },
+        .{ .name = "maximum-relative", .path = try Fixture.heldPath(ctx, max_relative) },
+    };
+    const invalid_bounds = [_]RegistryRow{
+        .{ .name = "nine-components", .path = try Fixture.heldPath(ctx, long_depth) },
+        .{ .name = "overlong-relative", .path = try Fixture.heldPath(ctx, long_relative) },
+        .{ .name = "dot-pair", .path = try Fixture.heldPath(ctx, "owned-folder/with..dots") },
+        .{ .name = "reserved-component", .path = try Fixture.heldPath(ctx, "owned-folder/con") },
+    };
+    const all_bounds = try std.json.Stringify.valueAlloc(ctx.a, try std.mem.concat(ctx.a, RegistryRow, &.{ &valid_bounds, &invalid_bounds }), .{});
+    const invalid_only = try std.json.Stringify.valueAlloc(ctx.a, invalid_bounds, .{});
+    const max_operand = try std.fmt.allocPrint(ctx.a, "./{s}", .{max_relative});
+    const long_operand = try std.fmt.allocPrint(ctx.a, "./{s}", .{long_relative});
+    const scopes = [_]struct {
+        local: bool,
+        selected: []const u8,
+        other: []const u8,
+        before: []const u8,
+        other_before: []const u8,
+        primary: RegistryRow,
+        operand: []const u8,
+        other_operand: []const u8,
+    }{
+        .{ .local = true, .selected = local_registry, .other = personal_registry, .before = project_before, .other_before = personal_before, .primary = project, .operand = project_operand, .other_operand = personal_operand },
+        .{ .local = false, .selected = personal_registry, .other = local_registry, .before = personal_before, .other_before = project_before, .primary = personal, .operand = personal_operand, .other_operand = project_operand },
+    };
+    for (scopes) |scope| {
+        try ctx.write(scope.other, scope.other_before);
+        const priority = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{ scope.primary, .{ .name = scope.operand, .path = neighbor.path } }, .{});
+        const primary_only = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{scope.primary}, .{});
+        const ambiguous = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{ scope.primary, .{ .name = scope.primary.path, .path = neighbor.path } }, .{});
+        const near_cap = try Fixture.nearCap(ctx, scope.primary);
+        const leaf = std.fs.path.basename(scope.primary.path);
+        const dotted = try std.fmt.allocPrint(ctx.a, "./owned-folder/./{s}", .{leaf});
+        const repeated = try std.fmt.allocPrint(ctx.a, "./owned-folder//{s}", .{leaf});
+        const mixed = try std.fmt.allocPrint(ctx.a, "./owned-folder\\{s}", .{leaf});
+        const trailing = try std.fmt.allocPrint(ctx.a, "{s}/", .{scope.operand});
+        const native_alias = try std.fmt.allocPrint(ctx.a, "path:{s}", .{scope.operand});
+        for ([_][]const u8{ "remove", "uninstall" }) |command| {
+            try ctx.write(scope.selected, scope.before);
+            try Fixture.rejected(ctx, scope.local, command, scope.other_operand, "pi: PackageNotFound");
+            try Fixture.rejected(ctx, scope.local, "update", scope.operand, "pi: PackageNotFound");
+            try eql(scope.before, try ctx.read(scope.selected));
+            try Fixture.removed(ctx, scope.local, command, scope.operand);
+            try ctx.expectJson(neighbor_only, try ctx.parse(try ctx.read(scope.selected)));
+            try ctx.write(scope.selected, scope.before);
+            try Fixture.removed(ctx, scope.local, command, scope.primary.path);
+            try ctx.expectJson(neighbor_only, try ctx.parse(try ctx.read(scope.selected)));
+
+            try ctx.write(scope.selected, priority);
+            try Fixture.removed(ctx, scope.local, command, scope.operand);
+            try ctx.expectJson(primary_only, try ctx.parse(try ctx.read(scope.selected)));
+            try Fixture.removed(ctx, scope.local, command, scope.operand);
+            try ctx.expectJson("[]", try ctx.parse(try ctx.read(scope.selected)));
+
+            try ctx.write(scope.selected, ambiguous);
+            try Fixture.rejected(ctx, scope.local, command, scope.operand, "pi: AmbiguousPackageSelector");
+            try Fixture.rejected(ctx, scope.local, command, scope.primary.path, "pi: AmbiguousPackageSelector");
+            try eql(ambiguous, try ctx.read(scope.selected));
+
+            try ctx.write(scope.selected, scope.before);
+            for ([_][]const u8{ dotted, repeated, mixed, trailing, native_alias, "./owned-folder/../neighbor", "./owned-folder/missing" }) |malformed| {
+                try Fixture.rejected(ctx, scope.local, command, malformed, "pi: PackageNotFound");
+                try eql(scope.before, try ctx.read(scope.selected));
+            }
+            try ctx.write(scope.selected, all_bounds);
+            try Fixture.removed(ctx, scope.local, command, "./" ++ max_depth);
+            try Fixture.removed(ctx, scope.local, command, max_operand);
+            try ctx.expectJson(invalid_only, try ctx.parse(try ctx.read(scope.selected)));
+            const held_invalid = try ctx.read(scope.selected);
+            for ([_][]const u8{ "./" ++ long_depth, long_operand, "./owned-folder/with..dots", "./owned-folder/con" }) |malformed| {
+                try Fixture.rejected(ctx, scope.local, command, malformed, "pi: PackageNotFound");
+                try eql(held_invalid, try ctx.read(scope.selected));
+            }
+
+            try ctx.write(scope.selected, near_cap);
+            try Fixture.rejected(ctx, scope.local, command, scope.operand, "pi: TooManyPackages");
+            try eql(near_cap, try ctx.read(scope.selected));
+            try eql(scope.other_before, try ctx.read(scope.other));
+            try eql(custom_before, try ctx.read(custom_registry));
+        }
+        try ctx.write(scope.selected, scope.before);
+    }
+    const custom = try ctx.path("nested-custom-profile");
+    for ([_][]const u8{ "remove", "uninstall" }) |command| {
+        try Fixture.refuse(ctx, &.{ "--agent-dir", custom, command, project_operand }, "pi: PackageNotFound");
+        try Fixture.refuse(ctx, &.{ "--agent-dir", custom, command, "--local", project_operand }, "pi: PackageNotFound");
+    }
+    try eql(project_before, try ctx.read(local_registry));
+    try eql(personal_before, try ctx.read(personal_registry));
+    try eql(custom_before, try ctx.read(custom_registry));
+    for (fixture_files) |file| try eql(file.bytes, try ctx.read(file.path));
 }
 
 fn uninstallLocalSource(ctx: *Case) !void {
