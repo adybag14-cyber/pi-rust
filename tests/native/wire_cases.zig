@@ -1029,8 +1029,8 @@ fn heldThinkingCycle(ctx: *Case) !void {
     };
     for (scenarios) |scenario| {
         const result = try ctx.pi(&.{
-            "--provider", "openai", "--model", scenario.model, "--api-key", "dummy",
-            "--mode", "rpc", "--no-session", "--no-tools", "--no-mcp", "--rpc-state-events",
+            "--provider", "openai",       "--model",      scenario.model, "--api-key", "dummy",
+            "--mode",     "rpc",          "--no-session", "--no-tools",   "--no-mcp",  "--rpc-state-events",
             "--thinking", scenario.start,
         }, .{ .mock = false, .input = try Fixture.input(ctx, scenario.next.len) });
         try t.expectEqualStrings("", result.stderr);
