@@ -1635,9 +1635,9 @@ fn projectPlainPackageOptIns(ctx: *Case) !void {
     const policy = ".pi/settings.json";
     const selected = "{\"packages\":[\"./" ++ bundle ++ "\"]}";
     const RegistryRow = struct { name: []const u8, path: []const u8 };
-    const held_row: RegistryRow = .{ .name = "plain-native-held", .path = try ctx.path(held) };
+    const held_row: RegistryRow = .{ .name = "plain-native-held", .path = try ctx.path(".pi" ++ std.fs.path.sep_str ++ bundle) };
     const legacy_row: RegistryRow = .{ .name = "plain-native-legacy", .path = try ctx.path(legacy) };
-    const other_row: RegistryRow = .{ .name = "plain-native-other", .path = try ctx.path(other) };
+    const other_row: RegistryRow = .{ .name = "plain-native-other", .path = try ctx.path(".pi" ++ std.fs.path.sep_str ++ "plain-project-other") };
     for ([_]struct { root: []const u8, row: RegistryRow, prompt: []const u8 }{
         .{ .root = held, .row = held_row, .prompt = "plain-held" },
         .{ .root = legacy, .row = legacy_row, .prompt = "plain-legacy" },
