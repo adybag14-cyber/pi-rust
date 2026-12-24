@@ -771,6 +771,19 @@ pub const Listener = struct {
     }
 };
 
+/// An explicit per-call observation of a newly committed custom record.
+/// The entry ID and message strings borrow that record during this callback only.
+pub const CustomCommitEvent = struct {
+    kind: enum { message_start, message_end },
+    entry_id: []const u8,
+    message: CustomMessage,
+};
+
+pub const CustomCommitListener = struct {
+    context: ?*anyopaque = null,
+    receive: *const fn (?*anyopaque, CustomCommitEvent) void,
+};
+
 pub const PerCallListenerDecision = enum { continue_receiving, stop_receiving };
 
 pub const PerCallListener = struct {
@@ -3634,6 +3647,41 @@ pub const AgentSession = struct {
     /// command. The previous tree remains live until persistence succeeds.
     pub fn sendCustomMessage(self: *AgentSession, message: CustomMessage) !void {
         try self.ensureSwitchable();
+        _ = try self.commitCustomMessage(message);
+    }
+
+    /// Deliver a pair only after this call's custom record has committed.
+    /// The listener is not registered or retained, and cannot start a prompt
+    /// or mutate this owner during either notification.
+    pub fn sendCustomMessageWithCommitListener(self: *AgentSession, message: CustomMessage, listener: CustomCommitListener) !void {
+        try self.ensureSwitchable();
+        try self.queue.requireIdleModes();
+        const id = try self.commitCustomMessage(message);
+        const committed = self.store.session.entry(id).?;
+
+        // Use the existing non-run read-only callback fence. The Inbox is
+        // idle and empty and neither notification begins a turn.
+        self.running = true;
+        self.reading_archive = true;
+        defer {
+            self.reading_archive = false;
+            self.running = false;
+        }
+        var event: CustomCommitEvent = .{
+            .kind = .message_start,
+            .entry_id = committed.id,
+            .message = .{
+                .custom_type = committed.custom_type.?,
+                .content = committed.content,
+                .display = committed.display,
+            },
+        };
+        listener.receive(listener.context, event);
+        event.kind = .message_end;
+        listener.receive(listener.context, event);
+    }
+
+    fn commitCustomMessage(self: *AgentSession, message: CustomMessage) ![]const u8 {
         try message.validateForStorage();
 
         const original = &self.store.session;
@@ -3641,7 +3689,7 @@ pub const AgentSession = struct {
         errdefer staged.deinit();
         staged.saved_hash = original.saved_hash;
         staged.foreign_source = original.foreign_source;
-        _ = try staged.append(.{
+        const id = try staged.append(.{
             .id = "",
             .parent_id = staged.lastEntryId(),
             .role = "custom",
@@ -3651,6 +3699,9 @@ pub const AgentSession = struct {
             .timestamp_ms = @intCast(Io.Timestamp.now(self.io, .real).toMilliseconds()),
         });
         try self.store.commitProjection(self.io, staged);
+        // append returns the stable row ID, not the separately owned tip.
+        // commitProjection adopts this row's allocation without copying it.
+        return id;
     }
 
     const NativePreflight = union(enum) {
@@ -5379,6 +5430,194 @@ test "SDK guidance is copied, non-stacking, reversible and follows scoped model 
     var third = try session.prompt("three", null);
     defer third.deinit(a);
     try std.testing.expectEqualStrings("third", third.final_text);
+}
+
+test "SDK explicit custom commit listener emits committed pairs only after successful save" {
+    const t = std.testing;
+    const a = t.allocator;
+    const CustomCommitWitness = struct {
+        const expected_kind = "commit-kind";
+        const expected_content = "literal custom fixture";
+        owner: *AgentSession,
+        submitted_kind: []u8,
+        submitted_content: []u8,
+        subscription: ?Subscription = null,
+        calls: usize = 0,
+        ordinary_events: usize = 0,
+        clean: bool = true,
+
+        fn ordinary(raw: ?*anyopaque, _: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.ordinary_events += 1;
+        }
+
+        fn delivery(raw: ?*anyopaque, event: CustomCommitEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            self.check(event) catch {
+                self.clean = false;
+            };
+        }
+
+        fn check(self: *@This(), event: CustomCommitEvent) !void {
+            const owner = self.owner;
+            try t.expect(self.calls <= 2);
+            try t.expect(if (self.calls == 1) event.kind == .message_start else event.kind == .message_end);
+            try t.expect(owner.state().running and owner.reading_archive and !owner.queue.busy());
+            if (owner.store.path != null) {
+                try t.expect(owner.store.exists and !owner.store.session.dirty);
+            } else {
+                try t.expect(!owner.store.exists and owner.store.session.dirty);
+            }
+            try t.expectEqualStrings(event.entry_id, owner.state().active_leaf.?);
+            const entry = owner.store.session.entry(event.entry_id) orelse return error.MissingCustomCommitFixture;
+            try t.expectEqualStrings("custom", entry.role);
+            try t.expectEqualStrings(expected_kind, event.message.custom_type);
+            try t.expectEqualStrings(expected_content, event.message.content);
+            try t.expect(event.message.display and entry.display);
+            try t.expect(event.entry_id.ptr == entry.id.ptr);
+            try t.expect(event.message.custom_type.ptr == entry.custom_type.?.ptr);
+            try t.expect(event.message.content.ptr == entry.content.ptr);
+            try t.expect(event.message.content.ptr != self.submitted_content.ptr);
+
+            // The real saved fixture, not just a staged or in-memory row, is
+            // already updated at each notification.
+            if (owner.store.path) |path| {
+                var persisted = try agent.session.Session.load(t.allocator, t.io, path);
+                defer persisted.deinit();
+                const saved = persisted.entry(event.entry_id) orelse return error.MissingSavedCustomFixture;
+                try t.expectEqualStrings("custom", saved.role);
+                try t.expectEqualStrings(event.message.custom_type, saved.custom_type.?);
+                try t.expectEqualStrings(event.message.content, saved.content);
+                try t.expectEqual(event.message.display, saved.display);
+            }
+            if (self.calls == 1) {
+                @memset(self.submitted_kind, '!');
+                @memset(self.submitted_content, '!');
+            }
+
+            const inventory = owner.inspectPendingQueue(null).?;
+            try t.expectEqual(@as(usize, 0), owner.pending());
+            try t.expectEqual(QueueMode.@"one-at-a-time", owner.queueMode(.steer));
+            try t.expectError(error.AgentBusy, owner.prompt("nested fixture", null));
+            try t.expectError(error.AgentBusy, owner.sendCustomMessage(.{ .custom_type = "nested", .content = "fixture", .display = true }));
+            try t.expectError(error.AgentBusy, owner.setSessionName("nested fixture"));
+            try t.expectError(error.DeferredCustomNotInLocalListener, owner.stageCustomMessageAfterRun(.{ .custom_type = "nested", .content = "fixture", .display = false }));
+            try t.expectError(error.TurnAlreadyFinished, owner.steer("nested draft"));
+            try t.expectError(error.AgentBusy, owner.clearQueue());
+            try t.expectError(error.AgentBusy, owner.movePendingLane(.steer, .followUp));
+            owner.setQueueMode(.steer, .all);
+            try t.expectEqual(QueueMode.@"one-at-a-time", owner.queueMode(.steer));
+            try t.expect(!owner.abort() and !owner.abortRetry());
+            if (self.subscription) |key| try t.expect(!owner.unsubscribe(key));
+
+            var all_drafts = try owner.takePendingQueue(t.allocator);
+            defer all_drafts.deinit();
+            var one_lane = try owner.takePendingTextDrafts(t.allocator, .steer);
+            defer one_lane.deinit();
+            var both_lanes = try owner.takePendingPlainTextDrafts(t.allocator);
+            defer both_lanes.deinit();
+            for ([_]*const QueueSnapshot{ &all_drafts, &one_lane, &both_lanes }) |snapshot| {
+                try t.expect(snapshot.steering.len == 0 and snapshot.follow_up.len == 0);
+            }
+            try t.expectEqual(@as(usize, 0), owner.discardPendingLane(.steer));
+            try t.expectEqualDeep(inventory, owner.inspectPendingQueue(null).?);
+            try t.expect(!owner.queue.busy() and owner.pending() == 0);
+            try t.expectEqualStrings(event.entry_id, owner.state().active_leaf.?);
+            try t.expectEqualStrings(expected_content, event.message.content);
+        }
+    };
+
+    var temporary = t.tmpDir(.{});
+    defer temporary.cleanup();
+    var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const directory = path_buffer[0..try temporary.dir.realPath(t.io, &path_buffer)];
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    const options: Options = .{ .client = mock.client(), .cwd = directory, .directory = directory, .id = "custom-commit-events" };
+    var live = try createAgentSession(a, t.io, options);
+    defer live.deinit();
+
+    var kind = CustomCommitWitness.expected_kind.*;
+    var content = CustomCommitWitness.expected_content.*;
+    var witness: CustomCommitWitness = .{ .owner = &live, .submitted_kind = &kind, .submitted_content = &content };
+    const listener: CustomCommitListener = .{ .context = &witness, .receive = CustomCommitWitness.delivery };
+    const submitted: CustomMessage = .{ .custom_type = &kind, .content = &content, .display = true };
+    {
+        live.running = true;
+        defer live.running = false;
+        live.queue.begin(0);
+        defer live.queue.finish();
+        try live.followUp("existing queued fixture");
+        try t.expectError(error.AgentBusy, live.sendCustomMessageWithCommitListener(submitted, listener));
+    }
+    const queued = live.inspectPendingQueue(null).?;
+    try t.expectEqual(@as(usize, 1), live.pending());
+    try t.expectError(error.PendingMessages, live.sendCustomMessageWithCommitListener(submitted, listener));
+    try t.expectEqualDeep(queued, live.inspectPendingQueue(null).?);
+    try t.expectEqual(@as(usize, 0), witness.calls);
+    try t.expectEqual(@as(usize, 0), try live.getEntryCount());
+    try live.clearQueue();
+
+    const subscription = try live.subscribe(.{ .context = &witness, .receive = CustomCommitWitness.ordinary });
+    witness.subscription = subscription;
+    try live.sendCustomMessageWithCommitListener(submitted, listener);
+    try t.expect(witness.clean and witness.calls == 2 and witness.ordinary_events == 0);
+    try t.expectEqualStrings("!" ** CustomCommitWitness.expected_kind.len, &kind);
+    try t.expectEqualStrings("!" ** CustomCommitWitness.expected_content.len, &content);
+    try t.expect(!live.running and !live.reading_archive and !live.queue.busy());
+    try t.expectEqual(@as(usize, 1), try live.getEntryCount());
+    try t.expectEqualStrings("m1", live.state().active_leaf.?);
+
+    var stale = try createAgentSession(a, t.io, options);
+    defer stale.deinit();
+    try live.sendCustomMessage(.{ .custom_type = "legacy", .content = "ordinary inert fixture", .display = false });
+    try t.expectEqual(@as(usize, 2), try live.getEntryCount());
+    try t.expect(witness.calls == 2 and witness.ordinary_events == 0);
+
+    const memory_before = try stale.store.session.toJsonl(a);
+    defer a.free(memory_before);
+    const next_before = stale.store.session.next_seq;
+    const dirty_before = stale.store.session.dirty;
+    const basename = std.fs.path.basename(stale.state().session_file.?);
+    const disk_before = try temporary.dir.readFileAlloc(t.io, basename, a, .limited(64 * 1024));
+    defer a.free(disk_before);
+    var refused_kind = CustomCommitWitness.expected_kind.*;
+    var refused_content = CustomCommitWitness.expected_content.*;
+    var refused: CustomCommitWitness = .{ .owner = &stale, .submitted_kind = &refused_kind, .submitted_content = &refused_content };
+    const refused_listener: CustomCommitListener = .{ .context = &refused, .receive = CustomCommitWitness.delivery };
+    try t.expectError(error.SessionChanged, stale.sendCustomMessageWithCommitListener(.{
+        .custom_type = &refused_kind,
+        .content = &refused_content,
+        .display = true,
+    }, refused_listener));
+    const memory_after = try stale.store.session.toJsonl(a);
+    defer a.free(memory_after);
+    const disk_after = try temporary.dir.readFileAlloc(t.io, basename, a, .limited(64 * 1024));
+    defer a.free(disk_after);
+    try t.expectEqualStrings(memory_before, memory_after);
+    try t.expectEqualStrings(disk_before, disk_after);
+    try t.expectEqual(next_before, stale.store.session.next_seq);
+    try t.expectEqual(dirty_before, stale.store.session.dirty);
+    try t.expect(refused.calls == 0 and witness.calls == 2 and witness.ordinary_events == 0);
+    try t.expect(!stale.running and !stale.reading_archive and !stale.queue.busy());
+    try t.expectEqual(@as(usize, 0), mock.index);
+    try t.expect(live.unsubscribe(subscription));
+
+    var memory_only = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "custom-commit-memory" });
+    defer memory_only.deinit();
+    var memory_kind = CustomCommitWitness.expected_kind.*;
+    var memory_content = CustomCommitWitness.expected_content.*;
+    var memory_witness: CustomCommitWitness = .{ .owner = &memory_only, .submitted_kind = &memory_kind, .submitted_content = &memory_content };
+    try memory_only.sendCustomMessageWithCommitListener(.{
+        .custom_type = &memory_kind,
+        .content = &memory_content,
+        .display = true,
+    }, .{ .context = &memory_witness, .receive = CustomCommitWitness.delivery });
+    try t.expect(memory_witness.clean and memory_witness.calls == 2);
+    try t.expect(memory_only.state().session_file == null and !memory_only.running and !memory_only.reading_archive);
+    try t.expectEqual(@as(usize, 1), try memory_only.getEntryCount());
+    try t.expectEqual(@as(usize, 0), mock.index);
 }
 
 test "SDK idle custom messages append atomically, copy input and never trigger the provider" {
