@@ -332,3 +332,16 @@ The current [protected CI](https://github.com/adybag14-cyber/pi-rust/actions/run
 Ambiguous malformed/absent historical diagnostic usage intentionally remains unknown. This evidence does not claim live billing, provider equivalence, recovered lost historical lineage, repricing, adjacent SDK criteria or fresh macOS coverage.
 
 Reconciliation after this second append: **195 Verified / 331 Partial / 231 Missing / 14 Not applicable**, with the original 771 rows unchanged.
+
+
+### SES-008: supported Pi v3 JSONL export and read-only round trip
+
+The original supported tool/history subset and unknown usage behavior is demonstrated by [#311](https://github.com/adybag14-cyber/pi-rust/pull/311), independently accepted as 07f51e5705034e5e674ee1449818d2c17ddcf541 (tree 756dfce9605e2678e84420be593a39e5963e3eb6). The direct named non-resume JSONL input with selected leaf now uses the existing named selected writer. Two real synthetic native/Pi v3 input variants preserve legacy assistant error and explicit length, exclude inactive alternatives through selected ancestry, keep source bytes unchanged, and refuse invalid leaves, conflicting resume and existing output without writes.
+
+Four exact historical local native controls on both Windows and genuine Linux WSL were individually selected on bf8465bf886e667bd645d8f9cb601ce30c2086fb (tree 0d265135992101f1c04700b91087abc10de3bea7). Each was an actual PASS with one selected. The existing offline mock supported round trip exercises linked user/assistant history, tool-call arguments, tool use/results, model and name, and a known usage receipt of 17 tokens with usageComplete=false and cost null. Unknown historical usage is not manufactured. Replay filters failed assistant content; ordinary convenience exports, including no-leaf and saved/omit-hidden routes, retain their existing mapping.
+
+Current [protected Windows/Ubuntu](https://github.com/adybag14-cyber/pi-rust/actions/runs/51538165942) and [independent main Windows/Ubuntu](https://github.com/adybag14-cyber/pi-rust/actions/runs/51539495519) log all four exact native names, with protected Windows job 159280364867 lines 826/827/828/971; Ubuntu 159280364399 lines 809/810/811/954; independent Windows 159284708788 lines 811/812/813/956; Ubuntu 159284708355 lines 790/791/792/935. These respectively cover direct named leaf, selected legacy failure, Pi v3 supported round trip and local safe defaults. All 586 named native outcomes match protected versus independently accepted main; Windows 536 passed/0 failed/50 skipped and Ubuntu 581/0/5. Stock roots 955/957 and 956/957 respectively are aggregate only. Supporting independent Nix job 159284708795 also passed.
+
+This evidence is limited to the original bounded supported tools/history JSONL round trip, unknown usage and cost preservation, source preservation and overwrite refusal. It does not claim universal format identity, edited-tree fidelity, SES-007 migration, provider parity or new access.
+
+Reconciliation after this single append: **196 Verified / 330 Partial / 231 Missing / 14 Not applicable**, with the original 771 rows unchanged.
