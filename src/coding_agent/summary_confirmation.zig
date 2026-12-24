@@ -60,7 +60,7 @@ pub const Owner = struct {
 
     /// Create an inert owned offer. No raw callback, transport, request
     /// client or cancellation control is constructed. Only the affirmative
-    /// owner action on this exact offer may expose its one-shot factory.
+    /// owner action on this exact offer may expose its scoped one-shot capability.
     pub fn prepare(self: *Owner, a: Allocator, purpose: summary.Purpose) !*Confirmation {
         if (self.exhausted or self.grant == null) return error.SummaryProviderUnavailable;
         const model_revision = self.live.summary_selection_revision orelse return error.SummaryConfirmationGenerationExhausted;
@@ -124,7 +124,8 @@ pub const Confirmation = struct {
         };
     }
 
-    /// Dispose only after no previously returned factory may be opened.
+    /// Dispose only after no previously returned one-shot copy may be opened
+    /// or abandoned.
     /// An already-open lease owns its own clone and is independent of this
     /// offer; it follows its existing active AttemptControl lifetime.
     pub fn deinit(self: *Confirmation, a: Allocator) void {
@@ -144,14 +145,19 @@ pub const Confirmation = struct {
             self.model_revision == model_revision;
     }
 
-    pub fn affirm(self: *Confirmation) !attempts.Factory {
+    pub fn affirm(self: *Confirmation) !attempts.OneShot {
         if (self.phase != .offered) return error.SummaryConfirmationUsed;
         if (!self.generationCurrent()) {
             self.phase = .consumed;
             return error.StaleSummaryConfirmation;
         }
         self.phase = .affirmed;
-        return .{ .context = self, .open = open };
+        return .{ .context = self, .open_once = open, .abandon_once = abandon };
+    }
+
+    fn abandon(ctx: ?*anyopaque) void {
+        const self: *Confirmation = @ptrCast(@alignCast(ctx.?));
+        self.decline();
     }
 
     fn sameSelection(a: *const dedicated.Snapshot, b: *const dedicated.Snapshot) bool {
@@ -354,7 +360,7 @@ test "offline summary confirmation binds owned selected identity purpose limits 
             const confirmed = try withdrawn.affirm();
             withdrawn.decline();
             var control: summary.AttemptControl = .{};
-            try t.expectError(error.SummaryConfirmationUsed, confirmed.open(confirmed.context, a, io, &control));
+            try t.expectError(error.SummaryConfirmationUsed, confirmed.open(a, io, &control));
         }
         {
             const cancelled = try owner.prepare(a, .branch);
@@ -362,9 +368,9 @@ test "offline summary confirmation binds owned selected identity purpose limits 
             const confirmed = try cancelled.affirm();
             var control: summary.AttemptControl = .{};
             try t.expectEqual(summary.AttemptControl.CancelResult.requested, control.requestCancel());
-            try t.expectError(error.Aborted, confirmed.open(confirmed.context, a, io, &control));
+            try t.expectError(error.Aborted, confirmed.open(a, io, &control));
             control = .{};
-            try t.expectError(error.SummaryConfirmationUsed, confirmed.open(confirmed.context, a, io, &control));
+            try t.expectError(error.SummaryConfirmationUsed, confirmed.open(a, io, &control));
         }
         {
             // Revocation/regrant of byte-identical metadata invalidates the
@@ -375,8 +381,8 @@ test "offline summary confirmation binds owned selected identity purpose limits 
             try owner.revoke();
             try owner.replaceGrant(grant);
             var control: summary.AttemptControl = .{};
-            try t.expectError(error.StaleSummaryConfirmation, confirmed.open(confirmed.context, a, io, &control));
-            try t.expectError(error.SummaryConfirmationUsed, confirmed.open(confirmed.context, a, io, &control));
+            try t.expectError(error.StaleSummaryConfirmation, confirmed.open(a, io, &control));
+            try t.expectError(error.SummaryConfirmationUsed, confirmed.open(a, io, &control));
         }
         {
             const unconfirmed = try owner.prepare(a, .branch);
@@ -395,7 +401,7 @@ test "offline summary confirmation binds owned selected identity purpose limits 
             // The actual model setter automatically advances the selected
             // metadata revision. No manual owner notification is needed.
             try t.expect(stale.details().model_revision != live.summary_selection_revision.?);
-            try t.expectError(error.StaleSummaryConfirmation, confirmed.open(confirmed.context, a, io, &control));
+            try t.expectError(error.StaleSummaryConfirmation, confirmed.open(a, io, &control));
         }
         {
             // Exact A→B→A round trip through the actual setters: no manual
@@ -417,7 +423,7 @@ test "offline summary confirmation binds owned selected identity purpose limits 
             defer current.deinit(a);
             try t.expect(Confirmation.sameSelection(&stale.selected, &current));
             var control: summary.AttemptControl = .{};
-            try t.expectError(error.StaleSummaryConfirmation, confirmed.open(confirmed.context, a, io, &control));
+            try t.expectError(error.StaleSummaryConfirmation, confirmed.open(a, io, &control));
             try live_state.applyModel(&live, "fictional-b");
         }
         {
@@ -430,7 +436,7 @@ test "offline summary confirmation binds owned selected identity purpose limits 
             try owner.selectionChanged();
             try t.expectEqual(detail.model_revision, live.summary_selection_revision.?);
             var control: summary.AttemptControl = .{};
-            try t.expectError(error.StaleSummaryConfirmation, confirmed.open(confirmed.context, a, io, &control));
+            try t.expectError(error.StaleSummaryConfirmation, confirmed.open(a, io, &control));
         }
         {
             // Compare actual effective limits again even if a changed
@@ -442,7 +448,7 @@ test "offline summary confirmation binds owned selected identity purpose limits 
             live.requested_output_limit = 5;
             try t.expectEqual(stale.details().model_revision, live.summary_selection_revision.?);
             var control: summary.AttemptControl = .{};
-            try t.expectError(error.StaleSummaryConfirmation, confirmed.open(confirmed.context, a, io, &control));
+            try t.expectError(error.StaleSummaryConfirmation, confirmed.open(a, io, &control));
             live.applyMetadata(physical);
         }
         try t.expectEqual(@as(usize, 0), witness.calls);
@@ -461,12 +467,12 @@ test "offline summary confirmation binds owned selected identity purpose limits 
             try t.expectError(error.SummaryConfirmationUsed, fresh.affirm());
             var control: summary.AttemptControl = .{};
             {
-                const lease = try confirmed.open(confirmed.context, a, io, &control);
+                const lease = try confirmed.open(a, io, &control);
                 defer lease.release(a);
                 // A second open on the same approval is rejected even
                 // before the first client dispatches anything.
                 var second_control: summary.AttemptControl = .{};
-                try t.expectError(error.SummaryConfirmationUsed, confirmed.open(confirmed.context, a, io, &second_control));
+                try t.expectError(error.SummaryConfirmationUsed, confirmed.open(a, io, &second_control));
                 var adapter: model.Adapter = .{ .allocator = a, .client = lease.host.client, .attempt = &control, .observation_sink = lease.host.observation_sink };
                 const provider = adapter.provider();
                 defer provider.finishAttempt();
@@ -490,7 +496,7 @@ test "offline summary confirmation binds owned selected identity purpose limits 
                     try t.expectEqual(@as(u64, 16), receipt.observation.numeric.reported.normalized.?.totalTokens);
             }
             try t.expectEqual(index + 1, witness.receipts);
-            try t.expectError(error.SummaryConfirmationUsed, confirmed.open(confirmed.context, a, io, &control));
+            try t.expectError(error.SummaryConfirmationUsed, confirmed.open(a, io, &control));
         }
         try t.expectEqual(@as(usize, 1), witness.raw_receipts);
         // Check ordinary fixture state was not modified by confirmation.
@@ -514,7 +520,7 @@ test "offline summary confirmation binds owned selected identity purpose limits 
             try t.expectEqual(@as(?usize, 5), effective_output);
             try t.expectEqual(@as(?usize, 1024), effective_input.maxRequestBytes);
             var control: summary.AttemptControl = .{};
-            try t.expectError(error.StaleSummaryConfirmation, confirmed.open(confirmed.context, a, io, &control));
+            try t.expectError(error.StaleSummaryConfirmation, confirmed.open(a, io, &control));
             try t.expectError(error.SummaryConfirmationGenerationExhausted, owner.prepare(a, .branch));
             try live_state.applyModel(&live, "fictional-a");
             try t.expect(live.summary_selection_revision == null);
