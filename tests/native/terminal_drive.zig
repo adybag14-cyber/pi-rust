@@ -30,6 +30,7 @@ pub const Options = struct {
     fixture_url: ?[]const u8 = null,
     mapped_thinking_fixture: ?MappedThinkingFixture = null,
     windows_fork_escape: bool = false,
+    owned_tree_escape: bool = false,
     session: []const u8 = "windows.jsonl",
     no_session: bool = false,
     flags: []const []const u8 = &.{},
@@ -66,6 +67,41 @@ pub fn isWindowsForkEscapeFixture(options: Options) bool {
         options.flags.len == 2 and std.mem.eql(u8, options.flags[0], "--no-tools") and
         std.mem.eql(u8, options.flags[1], "--no-mcp") and options.timeout_ms == 20000 and
         options.stage_timeout_ms == 5000 and options.report_timeout_state;
+}
+
+pub const owned_tree_escape_archive = "owned-tree-escape-fixture.jsonl";
+pub const owned_tree_escape_query = "TREE-ESC-NEEDLE-421";
+const owned_tree_escape_tape = [_]Stage{
+    .{ .keys = "/tree\r" },
+    .{ .wait_for = .{ .saw = "[4/4] default Filter:" }, .keys = "\x1b[A" },
+    .{ .wait_for = .{ .saw = "[3/4] default Filter:" }, .keys = "\x1b[B" },
+    .{ .wait_for = .{ .saw = "[4/4] default Filter:" }, .keys = owned_tree_escape_query },
+    .{ .wait_for = .{ .saw = "[1/2] default Filter: " ++ owned_tree_escape_query }, .keys = "\x1b[1;5D" },
+    .{ .wait_for = .{ .saw = "[1/1] default Filter: " ++ owned_tree_escape_query }, .keys = "\x1b[200~/quit\nignored paste\x1b[201~" },
+    .{ .wait_for = .{ .saw = "[1/1] default Filter: " ++ owned_tree_escape_query }, .keys = "\x1b" },
+    // The first standalone Escape clears the query and folds and retains
+    // the exact selected original row. Only the second closes the picker.
+    .{ .wait_for = .{ .saw = "[2/4] default Filter:" }, .keys = "\x1b" },
+    .{ .wait_for = .prompt, .keys = "/tree\r" },
+    .{ .wait_for = .{ .saw = "[4/4] default Filter:" }, .keys = owned_tree_escape_query },
+    .{ .wait_for = .{ .saw = "[1/2] default Filter: " ++ owned_tree_escape_query }, .keys = "\x03" },
+    .{ .wait_for = .prompt, .keys = "/quit\r" },
+};
+
+pub fn ownedTreeEscapeStages() []const Stage {
+    return &owned_tree_escape_tape;
+}
+
+/// Both native harnesses can split a single fixed CSI sequence and prove
+/// post-Escape raw composer ownership only for this exact scratch tape.
+pub fn isOwnedTreeEscapeFixture(options: Options) bool {
+    const tape = ownedTreeEscapeStages();
+    return options.owned_tree_escape and options.stages.len == tape.len and options.stages.ptr == tape.ptr and
+        options.keys.len == 0 and !options.resume_mode and !options.force_stream and !options.no_session and
+        options.fixture_url == null and options.mapped_thinking_fixture == null and !options.windows_fork_escape and
+        std.mem.eql(u8, options.session, owned_tree_escape_archive) and
+        options.flags.len == 2 and std.mem.eql(u8, options.flags[0], "--no-tools") and std.mem.eql(u8, options.flags[1], "--no-mcp") and
+        options.timeout_ms == 20_000 and options.stage_timeout_ms == 5_000 and options.report_timeout_state;
 }
 
 const mapped_thinking_runtime = [_]Stage{

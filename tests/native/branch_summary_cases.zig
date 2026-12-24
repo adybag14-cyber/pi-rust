@@ -149,6 +149,7 @@ pub const cases = .{
     .{ "test_offline_injected_tree_summary_rejected_truncated_next_key", rejectedTruncatedNextKey },
     .{ "test_offline_injected_tree_summary_restore_failure_fatal", restoreFailureFatal },
     .{ "test_offline_injected_tree_summary_factory_fresh_retries", factoryTerminal },
+    .{ "test_owned_tree_standalone_escape_clears_query_then_closes", ownedTreeEscape },
 };
 
 fn realTerminalDispatch(ctx: *Case) !void {
@@ -592,6 +593,48 @@ fn factoryTerminal(ctx: *Case) !void {
             if (!arm.plain()) try Case.absent(result.output, "Branch selected");
         }
         if (arm == .factory_skip_prompt or arm == .factory_tree_cancel) try Case.absent(result.output, modal);
+    }
+}
+
+fn ownedTreeEscape(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    const drive = @import("terminal_drive.zig");
+    const archive = drive.owned_tree_escape_archive;
+    const source = "{\"type\":\"header\",\"id\":\"fictional-tree-escape\",\"cwd\":\".\",\"tipId\":\"m4\",\"next_seq\":5}\n" ++
+        "{\"type\":\"message\",\"id\":\"m1\",\"role\":\"user\",\"content\":\"fictional root\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"m1\",\"role\":\"assistant\",\"content\":\"" ++ drive.owned_tree_escape_query ++ " parent\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m3\",\"parentId\":\"m2\",\"role\":\"user\",\"content\":\"" ++ drive.owned_tree_escape_query ++ " child\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m4\",\"parentId\":\"m3\",\"role\":\"assistant\",\"content\":\"fictional active reply\"}\n";
+    try ctx.write(archive, source);
+    try ctx.answers(&.{});
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "0");
+    for ([_][]const u8{ "PI_TUI_ESC_TIMEOUT", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "TMUX", "STY" }) |key|
+        try std.testing.expect(ctx.env.get(key) == null);
+    const before_files = (try ctx.sessionFiles()).len;
+    // Both the missing setting (10 ms) and the admitted 35 ms override
+    // exercise the same real, separately held terminal tape.
+    for ([_]?[]const u8{ null, "35" }) |timeout| {
+        if (timeout) |ms| try ctx.env.put("PI_TUI_ESC_TIMEOUT", ms);
+        const result = try terminal.run(ctx, .{
+            .session = archive,
+            .flags = &.{ "--no-tools", "--no-mcp" },
+            .owned_tree_escape = true,
+            .stages = drive.ownedTreeEscapeStages(),
+            .timeout_ms = 20_000,
+            .stage_timeout_ms = 5_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        try Case.contains(result.output, "[1/2] default Filter: " ++ drive.owned_tree_escape_query);
+        try Case.contains(result.output, "[1/1] default Filter: " ++ drive.owned_tree_escape_query);
+        try Case.contains(result.output, "[2/4] default Filter:");
+        try Case.absent(result.output, "Branch selected");
+        try Case.absent(result.output, "Turn failed:");
+        try std.testing.expectEqualStrings(source, try ctx.read(archive));
+        try std.testing.expectEqual(before_files, (try ctx.sessionFiles()).len);
     }
 }
 
