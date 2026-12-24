@@ -688,6 +688,34 @@ const MigrationFile = struct {
     }
 };
 
+fn migrationBackupIdentity(io: Io, file: Io.File) !Io.File.INode {
+    const target = @import("builtin");
+    // Pinned Windows Atomic creates a synchronous write-only file. Its
+    // FileAllInformation stat requires broader access than the identity
+    // query. Query the same held native handle; do not reopen it, grant
+    // read access, or change its link/name or sharing mode.
+    if (comptime target.os.tag == .windows and std.mem.eql(u8, target.zig_version_string, "0.16.0")) {
+        const threaded = Io.Threaded.global_single_threaded.io().vtable;
+        if (io.vtable.fileStat == threaded.fileStat and !file.flags.nonblocking) {
+            const w = std.os.windows;
+            var iosb: w.IO_STATUS_BLOCK = undefined;
+            var info: w.FILE.INTERNAL_INFORMATION = undefined;
+            // Native Atomic's dirCreateFileWindows uses SYNCHRONOUS_NONALERT.
+            // The handle identity operation needs no FILE_READ_DATA.
+            switch (w.ntdll.NtQueryInformationFile(file.handle, &iosb, &info, @sizeOf(w.FILE.INTERNAL_INFORMATION), .Internal)) {
+                .SUCCESS => {
+                    if (iosb.Information != @sizeOf(w.FILE.INTERNAL_INFORMATION)) return error.MigrationFileChanged;
+                    return info.IndexNumber;
+                },
+                .ACCESS_DENIED => return error.AccessDenied,
+                .CANCELLED => return error.Canceled,
+                else => |err| return w.unexpectedStatus(err),
+            }
+        }
+    }
+    return (try file.stat(io)).inode;
+}
+
 fn migrationDigest(bytes: []const u8) [32]u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
@@ -737,7 +765,7 @@ fn migrateInPlaceAt(gpa: Allocator, io: Io, dir: Io.Dir, parents: ?*const Migrat
     defer original.deinit(io);
     try original.file.writePositionalAll(io, raw, 0);
     try original.file.sync(io);
-    const backup_inode = (try original.file.stat(io)).inode;
+    const backup_inode = try migrationBackupIdentity(io, original.file);
     try source.verify(io, dir, leaf, raw);
     if (parents) |held| try held.verify(io);
     try original.link(io);
@@ -769,6 +797,63 @@ fn publish(io: Io, path: []const u8, bytes: []const u8) !void {
     try file.file.writePositionalAll(io, bytes, 0);
     try file.file.sync(io);
     try file.link(io);
+}
+
+test "held backup identity matches its verified linked copy and Windows refuses an actual readonly source" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const fixture =
+        \\{"type":"session","version":1,"id":"fictional-identity","cwd":"."}
+        \\{"type":"message","message":{"role":"user","content":"fictional backup witness"}}
+    ;
+    var original = try tmp.dir.createFileAtomic(t.io, "identity.bak", .{
+        .replace = false,
+        .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600),
+    });
+    defer original.deinit(t.io);
+    try original.file.writePositionalAll(t.io, fixture, 0);
+    try original.file.sync(t.io);
+    const inode = try migrationBackupIdentity(t.io, original.file);
+    try original.link(t.io);
+    const saved = try MigrationFile.open(t.io, tmp.dir, "identity.bak", false);
+    defer saved.file.close(t.io);
+    try t.expectEqual(inode, saved.before.inode);
+    try t.expect(migrationRegular(saved.before));
+    try saved.verify(t.io, tmp.dir, "identity.bak", fixture);
+
+    if (comptime @import("builtin").os.tag == .windows) {
+        // The pinned Windows stat reports default_file permissions. Force
+        // a real readonly attribute on this throwaway file only, so the
+        // actual read-write open refusal, rather than a mocked stat, proves
+        // that no backup or migration can be created for it.
+        const Native = struct {
+            extern "kernel32" fn GetFileAttributesW(path: [*:0]const u16) callconv(.winapi) u32;
+            extern "kernel32" fn SetFileAttributesW(path: [*:0]const u16, attributes: u32) callconv(.winapi) i32;
+        };
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "readonly.jsonl", .data = fixture });
+        const abs = try tmp.dir.realPathFileAlloc(t.io, "readonly.jsonl", t.allocator);
+        defer t.allocator.free(abs);
+        const wide = try std.unicode.utf8ToUtf16LeAllocZ(t.allocator, abs);
+        defer t.allocator.free(wide);
+        const readonly: u32 = @bitCast(std.os.windows.FILE.ATTRIBUTE{ .READONLY = true });
+        const original_attributes = Native.GetFileAttributesW(wide.ptr);
+        if (original_attributes == 0xffffffff) return error.TestUnexpectedResult;
+        if (Native.SetFileAttributesW(wide.ptr, original_attributes | readonly) == 0) return error.TestUnexpectedResult;
+        var restore_attributes = true;
+        defer if (restore_attributes) {
+            _ = Native.SetFileAttributesW(wide.ptr, original_attributes);
+        };
+        const observed_attributes = Native.GetFileAttributesW(wide.ptr);
+        try t.expect(observed_attributes != 0xffffffff and observed_attributes & readonly != 0);
+        try t.expectError(error.AccessDenied, migrateInPlaceAt(t.allocator, t.io, tmp.dir, null, "readonly.jsonl", "readonly.bak", migrationDigest(fixture)));
+        const same = try tmp.dir.readFileAlloc(t.io, "readonly.jsonl", t.allocator, .limited(4096));
+        defer t.allocator.free(same);
+        try t.expectEqualStrings(fixture, same);
+        try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "readonly.bak", .{ .follow_symlinks = false }));
+        try t.expect(Native.SetFileAttributesW(wide.ptr, original_attributes) != 0);
+        restore_attributes = false;
+    }
 }
 
 test "explicit legacy migration preserves predecessor bytes across prepare and replace refusals" {
