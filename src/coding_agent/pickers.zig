@@ -1529,9 +1529,10 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             if (cancelled == null and ctx.local_fullscreen and ctx.local_transcript_viewport) {
                 const target = ownedTreeUserParent(store, ctx.sess, chosen_entry) orelse chosen_entry.id;
                 if (branchSummaryContext(ctx, store, target)) |configured_summary| {
-                    // Reopen the configured filter and retain this original
-                    // row when visible. No leaf or draft has yet been taken.
-                    initial = chosen;
+                    // Reopen the configured filter at this original row, its
+                    // nearest visible ancestor, or the last visible fallback.
+                    // Navigation still needs a fresh selection and confirmation.
+                    initial = picker.summaryReopenInitial(layout, chosen);
                     switch (try chooseBranchSummary(BranchSummaryUI{ .ctx = ctx, .reader = reader, .a = a })) {
                         .closed => return .handled,
                         .back => continue,

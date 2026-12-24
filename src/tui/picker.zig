@@ -1649,6 +1649,33 @@ pub const Layout = union(enum) {
     models: struct { enabled: []bool, order: []usize, items: ?[]const model_search.Item = null, keys: keymap.ModelScopeBindings = .{} },
 };
 
+/// Only a summary modal reopen uses this original-row anchor. The freshly
+/// reopened tree has no query or folds, so use exactly its configured strict
+/// visibility predicate, then walk parent-before-child links. An invisible
+/// selection falls back to the last visible original if no ancestor survives.
+/// Ordinary picker initial selection, motion, filtering and keys are unchanged.
+pub fn summaryReopenInitial(layout: Layout, original: usize) usize {
+    const view = switch (layout) {
+        .tree_with_filter => |configured| configured,
+        else => return original,
+    };
+    var current: ?usize = if (original < view.nodes.len) original else null;
+    while (current) |row| {
+        const node = view.nodes[row];
+        if (view.initial.includes(node, true)) return row;
+        // Validated preorder parents always decrease. Fail closed to the
+        // ordinary last-visible fallback if given an invalid scratch link.
+        current = if (node.parent) |parent| if (parent < row) parent else null else null;
+    }
+    var row = view.nodes.len;
+    while (row != 0) {
+        row -= 1;
+        if (view.initial.includes(view.nodes[row], true)) return row;
+    }
+    // An empty filtered view has no selected row and still needs a new choice.
+    return 0;
+}
+
 pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout) !?usize {
     return selectMenuWithTreeKeys(a, io, reader, title, labels, initial, layout, .{});
 }
