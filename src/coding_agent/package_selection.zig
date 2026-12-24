@@ -3870,6 +3870,191 @@ test "held personal parent delta selects only retained CWD identity in both proj
     try Fixture.refuse(a, wrong_mode, cwd, base, plan, error.UnsupportedProjectPackageAutoload);
 }
 
+test "held owner typed sibling identity requires all explicit categories and exact registered row" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sep = std.fs.path.sep_str;
+    const parent = comptime std.fs.path.dirname(fixture_base).?;
+    const target: packages.Package = .{ .name = "registered-sibling", .path = parent ++ sep ++ "packages" ++ sep ++ "local-global-pkg" };
+    const single: packages.Package = .{ .name = "registered-single", .path = parent ++ sep ++ "single" };
+    const withheld: packages.Package = .{ .name = "withheld-sibling", .path = parent ++ sep ++ "packages" ++ sep ++ "other" };
+    const inside: packages.Package = .{ .name = "inside", .path = fixture_base ++ sep ++ "inside" };
+    const target_prefixed = try std.fmt.allocPrint(a, "path:{s}", .{target.path});
+    const portable = "../packages/local-global-pkg";
+    const native = "..\\packages\\local-global-pkg";
+    const rows = [_]packages.Package{ target, single, withheld, inside };
+    const Fixture = struct {
+        const Base = struct {
+            path: ?[]const u8,
+            calls: *usize,
+
+            fn resolve(self: @This(), _: []u8) ![]const u8 {
+                self.calls.* += 1;
+                return self.path orelse error.FixtureHeldBaseDenied;
+            }
+        };
+        const Entry = struct {
+            source: []const u8,
+            skills: ?[]const []const u8 = &.{"skills/keep.md"},
+            prompts: ?[]const []const u8 = &.{"prompts/keep.md"},
+            themes: ?[]const []const u8 = &.{"themes/keep.json"},
+        };
+
+        fn raw(alloc: Allocator, entries: []const Entry) ![]const u8 {
+            return std.json.Stringify.valueAlloc(alloc, .{ .packages = entries }, .{ .emit_null_optional_fields = false });
+        }
+
+        fn held(alloc: Allocator, bytes: []const u8, base: Base, comptime markdown: bool) !Policy {
+            const decoded = try decode(alloc, bytes);
+            defer decoded.deinit();
+            return profilePolicyForCaptured(alloc, decoded.value, base, markdown);
+        }
+
+        fn selected(alloc: Allocator, policy: Policy, registered: []const packages.Package, expected: []const u8) !void {
+            try t.expect(policy == .only_with_members);
+            try t.expectEqual(@as(usize, 1), policy.only_with_members.len);
+            try t.expect(policy.only_with_members[0].exact_registry_path);
+            const plan = try selectRegistered(alloc, &.{}, registered, policy);
+            try t.expectEqual(@as(usize, 1), plan.user.len);
+            try t.expectEqualStrings(expected, plan.user[0].path);
+            try t.expectEqual(@as(usize, 1), plan.personalSkillMembers(expected).?.len);
+            try t.expectEqual(@as(usize, 1), plan.personalPromptMembers(expected).?.len);
+            try t.expectEqual(@as(usize, 1), plan.personalPaletteMembers(expected).?.len);
+            try t.expectEqualStrings("skills/keep.md", plan.personalSkillMembers(expected).?[0]);
+            try t.expectEqualStrings("prompts/keep.md", plan.personalPromptMembers(expected).?[0]);
+            try t.expectEqualStrings("themes/keep.json", plan.personalPaletteMembers(expected).?[0]);
+        }
+    };
+    var calls: usize = 0;
+    const held: Fixture.Base = .{ .path = fixture_base, .calls = &calls };
+    const aliases: []const []const u8 = if (builtin.os.tag == .windows) &.{ portable, native } else &.{portable};
+    inline for (.{ false, true }) |markdown| {
+        for (aliases) |identity| {
+            const raw = try Fixture.raw(a, &.{.{ .source = identity }});
+            const before = calls;
+            const policy = try Fixture.held(a, raw, held, markdown);
+            defer policy.deinit(a);
+            try t.expectEqual(before + 1, calls);
+            try Fixture.selected(a, policy, &rows, target.path);
+            // The unheld pure parser never receives this new spelling.
+            try t.expectError(error.UnsupportedPackageSelectionSource, parse(a, raw, fixture_base));
+        }
+        const one = try Fixture.raw(a, &.{.{ .source = "../single" }});
+        const one_policy = try Fixture.held(a, one, held, markdown);
+        defer one_policy.deinit(a);
+        try Fixture.selected(a, one_policy, &rows, single.path);
+        if (builtin.os.tag == .windows) {
+            const native_one = try Fixture.raw(a, &.{.{ .source = "..\\single" }});
+            const native_policy = try Fixture.held(a, native_one, held, markdown);
+            defer native_policy.deinit(a);
+            try Fixture.selected(a, native_policy, &rows, single.path);
+        } else {
+            try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, try Fixture.raw(a, &.{.{ .source = native }}), held, markdown));
+        }
+    }
+
+    // Empty arrays still type the owner policy and cannot trigger any
+    // omitted-category default. Unknown sibling keys select no registration.
+    const empty_raw = try Fixture.raw(a, &.{.{ .source = portable, .skills = &.{}, .prompts = &.{}, .themes = &.{} }});
+    const empty = try Fixture.held(a, empty_raw, held, true);
+    defer empty.deinit(a);
+    const empty_plan = try selectRegistered(a, &.{}, &rows, empty);
+    try t.expectEqual(@as(usize, 1), empty_plan.user.len);
+    try t.expectEqualStrings(target.path, empty_plan.user[0].path);
+    try t.expect(empty_plan.personalHasTypedMembers(target.path));
+    try t.expectEqual(@as(usize, 0), empty_plan.personalSkillMembers(target.path).?.len);
+    try t.expectEqual(@as(usize, 0), empty_plan.personalPromptMembers(target.path).?.len);
+    try t.expectEqual(@as(usize, 0), empty_plan.personalPaletteMembers(target.path).?.len);
+    for ([_][]const u8{ "../packages/unregistered", "../Packages/local-global-pkg", "../packages/LOCAL-GLOBAL-PKG" }) |identity| {
+        const unknown = try Fixture.held(a, try Fixture.raw(a, &.{.{ .source = identity }}), held, false);
+        defer unknown.deinit(a);
+        const absent = try selectRegistered(a, &.{}, &rows, unknown);
+        try t.expectEqual(@as(usize, 0), absent.user.len);
+    }
+    // An exact disabled project row still shadows the whole personal row.
+    var disabled = target;
+    disabled.skills_enabled = false;
+    disabled.prompts_enabled = false;
+    const normal_raw = try Fixture.raw(a, &.{.{ .source = portable }});
+    const normal = try Fixture.held(a, normal_raw, held, true);
+    defer normal.deinit(a);
+    const shadowed = try selectRegistered(a, &.{disabled}, &rows, normal);
+    try t.expectEqual(@as(usize, 1), shadowed.project.len);
+    try t.expectEqual(@as(usize, 0), shadowed.user.len);
+    const unregistered = try selectRegistered(a, &.{}, &.{ withheld, inside }, normal);
+    try t.expectEqual(@as(usize, 0), unregistered.user.len);
+    if (builtin.os.tag == .windows) {
+        const alternate: packages.Package = .{ .name = "alternate", .path = parent ++ "/packages/local-global-pkg" };
+        const exact = try selectRegistered(a, &.{}, &.{ target, alternate }, normal);
+        try t.expectEqual(@as(usize, 1), exact.user.len);
+        try t.expectEqualStrings(target.path, exact.user[0].path);
+        const alternate_only = try selectRegistered(a, &.{}, &.{alternate}, normal);
+        try t.expectEqual(@as(usize, 0), alternate_only.user.len);
+    }
+
+    const equivalent: []const []const u8 = if (builtin.os.tag == .windows) &.{ portable, native, target_prefixed } else &.{ portable, target_prefixed };
+    for (equivalent) |left| {
+        for (equivalent) |right| {
+            const duplicate = try Fixture.raw(a, &.{ .{ .source = left }, .{ .source = right } });
+            try t.expectError(error.DuplicateFilteredPackageSelection, Fixture.held(a, duplicate, held, true));
+        }
+    }
+    // Existing exact path: and ./ typed policies do not need all three
+    // lists. Their compatibility and unheld entry points remain unchanged.
+    const previous_exact = try Fixture.raw(a, &.{.{ .source = target_prefixed, .skills = null, .themes = null }});
+    const old_exact = try parse(a, previous_exact, fixture_base);
+    defer old_exact.deinit(a);
+    const old_plan = try selectRegistered(a, &.{}, &rows, old_exact);
+    try t.expectEqual(@as(usize, 1), old_plan.user.len);
+    try t.expectEqualStrings(target.path, old_plan.user[0].path);
+    try t.expect(old_plan.personalSkillMembers(target.path) == null);
+    const previous_relative = try Fixture.raw(a, &.{.{ .source = "./inside", .prompts = null, .themes = null }});
+    const old_relative = try parse(a, previous_relative, fixture_base);
+    defer old_relative.deinit(a);
+    const old_relative_plan = try selectRegistered(a, &.{}, &rows, old_relative);
+    try t.expectEqual(@as(usize, 1), old_relative_plan.user.len);
+    try t.expectEqualStrings(inside.path, old_relative_plan.user[0].path);
+
+    for ([_]Fixture.Entry{
+        .{ .source = portable, .skills = null },
+        .{ .source = portable, .prompts = null },
+        .{ .source = portable, .themes = null },
+        .{ .source = portable, .skills = null, .prompts = null, .themes = null },
+    }) |incomplete| {
+        try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, try Fixture.raw(a, &.{incomplete}), held, true));
+    }
+    for ([_][]const u8{
+        "{\"packages\":[\"../packages/local-global-pkg\"]}",
+        "{\"packages\":[{\"source\":\"./inside\",\"skills\":[]},\"../packages/local-global-pkg\"]}",
+    }) |raw| try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, raw, held, true));
+    try t.expectError(error.InvalidPackagePaletteFilter, Fixture.held(a, "{\"packages\":[{\"source\":\"../packages/local-global-pkg\",\"skills\":[],\"prompts\":[],\"themes\":null}]}", held, false));
+    try t.expectError(error.InvalidPackagePromptFilter, Fixture.held(a, "{\"packages\":[{\"source\":\"../packages/local-global-pkg\",\"skills\":[],\"prompts\":false,\"themes\":[]}]}", held, true));
+    try t.expectError(error.InvalidPackageSkillFilter, Fixture.held(a, "{\"packages\":[{\"source\":\"../packages/local-global-pkg\",\"skills\":null,\"prompts\":[],\"themes\":[]}]}", held, true));
+
+    const part = "b" ** 96;
+    for ([_][]const u8{
+        "packages/local-global-pkg",         "local-global-pkg",              "packages\\local-global-pkg",      target.path,
+        "path:../packages/local-global-pkg", "../",                           "../../packages/local-global-pkg", ".././packages/local-global-pkg",
+        "../packages/../local-global-pkg",   "../packages//local-global-pkg", "../packages/local-global-pkg/",   "../packages\\local-global-pkg",
+        "../agent/inside",                   "../agent",                      "../packages/NUL.md",              "../.hidden",
+        "../packages/*",                     "../a/b/c/d/e/f/g/h/i",          "../packages/" ++ ("a" ** 97),     "../" ++ part ++ "/" ++ part ++ "/" ++ part ++ "/" ++ part,
+        "..\\",                              "..\\..\\pkg",                   "..\\packages/local-global-pkg",   "..\\packages\\..\\pkg",
+        "..\\packages\\pkg\\",               "..\\agent\\inside",             "..\\agent",                       "..\\packages\\NUL.md",
+        "..\\packages\\*",                   "..\\a\\b\\c\\d\\e\\f\\g\\h\\i",
+    }) |invalid| {
+        try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, try Fixture.raw(a, &.{.{ .source = invalid }}), held, true));
+    }
+    const root_profile = if (builtin.os.tag == .windows) "C:\\agent" else "/agent";
+    const root_held: Fixture.Base = .{ .path = root_profile, .calls = &calls };
+    try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, normal_raw, root_held, true));
+    const refused_base: Fixture.Base = .{ .path = null, .calls = &calls };
+    const before = calls;
+    try t.expectError(error.FixtureHeldBaseDenied, Fixture.held(a, normal_raw, refused_base, true));
+    try t.expectEqual(before + 1, calls);
+}
+
 test "registered local package plan keeps whole project winners and distinct same-name paths" {
     const t = std.testing;
     const shared = fixture_base ++ std.fs.path.sep_str ++ "shared";

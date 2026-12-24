@@ -4390,6 +4390,430 @@ test "held personal parent-relative identity narrows CWD registration across sta
     try t.expectEqualStrings("[]", try tmp.dir.readFileAlloc(plain, project_registry_path, a, .limited(16 * 1024)));
 }
 
+test "held owner sibling identity preserves explicit membership across startup and reload" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    const resources = @import("resources.zig");
+    const packages = @import("packages.zig");
+    const builtin = @import("builtin");
+    tui_render.setSilent(true);
+    defer tui_render.setSilent(false);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    const profile_root = "owner-tree/agent";
+    const sibling_root = "owner-tree/packages/local-global-pkg";
+    const withheld_root = "owner-tree/packages/withheld-sibling";
+    const unknown_root = "owner-tree/packages/unregistered-sibling";
+    const inside_root = profile_root ++ "/inside";
+    const owner_path = profile_root ++ "/settings.json";
+    const owner_registry = profile_root ++ "/packages.json";
+    const project_registry = "work/.pi/packages.json";
+    const project_settings = "work/.pi/settings.json";
+    const portable = "../packages/local-global-pkg";
+    const native = "..\\packages\\local-global-pkg";
+    const keep_skill = "skills/owner-sibling-keep-skill.md";
+    const drop_skill = "skills/owner-sibling-drop-skill.md";
+    const keep_prompt = "prompts/owner-sibling-keep.md";
+    const drop_prompt = "prompts/owner-sibling-drop.md";
+    const keep_palette = "palettes/owner-sibling-keep.json";
+    const drop_palette = "palettes/owner-sibling-drop.json";
+
+    const Owner = struct {
+        source: []const u8,
+        skills: ?[]const []const u8 = &.{keep_skill},
+        prompts: ?[]const []const u8 = &.{keep_prompt},
+        themes: ?[]const []const u8 = &.{keep_palette},
+    };
+    const Fixture = struct {
+        fn write(dir: Io.Dir, path: []const u8, bytes: []const u8) !void {
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = bytes });
+        }
+
+        fn policy(alloc: std.mem.Allocator, dir: Io.Dir, entries: []const Owner) ![]const u8 {
+            const raw = try std.json.Stringify.valueAlloc(alloc, .{ .packages = entries }, .{ .emit_null_optional_fields = false });
+            try write(dir, owner_path, raw);
+            return raw;
+        }
+
+        fn hasColor(palettes: *const theme.Snapshot, name: []const u8) bool {
+            for (palettes.registry.items.items) |palette| if (std.mem.eql(u8, palette.name, name)) return true;
+            return false;
+        }
+
+        fn check(alloc: std.mem.Allocator, snap: *const resources.Snapshot, palettes: *const theme.Snapshot) !void {
+            try t.expectEqualStrings("Explicit fictional sibling prompt.", (try snap.expand(alloc, "/owner-sibling-keep", "offline", "fixture")).?);
+            const skill = (try snap.expand(alloc, "/skill:owner-sibling-keep-skill", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expect(std.mem.indexOf(u8, skill, "Explicit fictional sibling skill.") != null);
+            try t.expect((try snap.expand(alloc, "/owner-sibling-drop", "offline", "fixture")) == null);
+            try t.expectError(error.UnknownSkill, snap.expand(alloc, "/skill:owner-sibling-drop-skill", "offline", "fixture"));
+            try t.expectEqual(@as(usize, 1), snap.found.len);
+            try t.expectEqual(@as(usize, 2), snap.commands.len);
+            for (snap.commands) |command| {
+                try t.expectEqualStrings("user", command.sourceInfo.scope);
+                try t.expectEqualStrings("package", command.sourceInfo.origin);
+            }
+            try t.expect(hasColor(palettes, "owner-sibling-keep-color"));
+            try t.expect(!hasColor(palettes, "owner-sibling-drop-color"));
+        }
+
+        fn empty(snap: *const resources.Snapshot, palettes: *const theme.Snapshot) !void {
+            try t.expectEqual(@as(usize, 0), snap.found.len);
+            try t.expectEqual(@as(usize, 0), snap.commands.len);
+            try t.expect(!hasColor(palettes, "owner-sibling-keep-color"));
+            try t.expect(!hasColor(palettes, "owner-sibling-drop-color"));
+        }
+    };
+    const Probe = struct {
+        threadlocal var target: []const u8 = "";
+        threadlocal var withheld: []const u8 = "";
+        threadlocal var unknown: []const u8 = "";
+        threadlocal var inside: []const u8 = "";
+        threadlocal var block_all = false;
+        threadlocal var total: usize = 0;
+        threadlocal var denied: usize = 0;
+        threadlocal var selected_ops: usize = 0;
+
+        fn reset(all: bool) void {
+            block_all = all;
+            total = 0;
+            denied = 0;
+            selected_ops = 0;
+        }
+
+        fn under(path: []const u8, root: []const u8) bool {
+            return root.len != 0 and std.mem.startsWith(u8, path, root) and
+                (path.len == root.len or std.fs.path.isSep(path[root.len]));
+        }
+
+        fn blocked(path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            const outside = under(path, withheld) or under(path, unknown) or under(path, inside) or
+                std.mem.eql(u8, leaf, "withheld-sibling") or std.mem.eql(u8, leaf, "unregistered-sibling") or std.mem.eql(u8, leaf, "inside") or
+                std.mem.eql(u8, leaf, "withheld.md") or std.mem.eql(u8, leaf, "inside.md");
+            const owner_unselected = std.mem.eql(u8, leaf, std.fs.path.basename(drop_skill)) or std.mem.eql(u8, leaf, std.fs.path.basename(drop_prompt)) or std.mem.eql(u8, leaf, std.fs.path.basename(drop_palette));
+            const selected = under(path, target) or std.mem.startsWith(u8, leaf, "owner-sibling-") or std.mem.eql(u8, leaf, "local-global-pkg");
+            if (selected) selected_ops += 1;
+            const observed = outside or owner_unselected or selected or std.mem.eql(u8, leaf, "package.json");
+            if (observed) total += 1;
+            if (outside or owner_unselected) {
+                denied += 1;
+                return true;
+            }
+            return observed and block_all;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (blocked(path)) return error.AccessDenied;
+            return t.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn openFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (blocked(path)) return error.AccessDenied;
+            var file = try t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+            // Test-only exact native pinned Windows snapshot wrapper.
+            if (comptime builtin.os.tag == .windows and std.mem.eql(u8, builtin.zig_version_string, "0.16.0")) {
+                const native_vtable = Io.Threaded.global_single_threaded.io().vtable;
+                const leaf = std.fs.path.basename(path);
+                if ((std.mem.eql(u8, leaf, "package.json") or std.mem.eql(u8, leaf, std.fs.path.basename(keep_palette))) and
+                    opts.mode == .read_only and !opts.allow_directory and !opts.follow_symlinks and opts.resolve_beneath and
+                    t.io.vtable.dirOpenFile == native_vtable.dirOpenFile and t.io.vtable.fileReadPositional == native_vtable.fileReadPositional)
+                    file.flags.nonblocking = true;
+            }
+            return file;
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (blocked(path)) return error.AccessDenied;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, opts);
+        }
+    };
+
+    try tmp.dir.createDirPath(plain, sibling_root ++ "/skills");
+    try tmp.dir.createDirPath(plain, sibling_root ++ "/prompts");
+    try tmp.dir.createDirPath(plain, sibling_root ++ "/palettes");
+    try tmp.dir.createDirPath(plain, withheld_root ++ "/prompts");
+    try tmp.dir.createDirPath(plain, inside_root ++ "/prompts");
+    try tmp.dir.createDirPath(plain, unknown_root);
+    try tmp.dir.createDirPath(plain, "work/.pi");
+    const manifest = try std.json.Stringify.valueAlloc(a, .{ .name = "owner-sibling", .pi = .{
+        .skills = [_][]const u8{ keep_skill, drop_skill },
+        .prompts = [_][]const u8{ keep_prompt, drop_prompt },
+        .themes = [_][]const u8{ keep_palette, drop_palette },
+    } }, .{});
+    try Fixture.write(tmp.dir, sibling_root ++ "/package.json", manifest);
+    try Fixture.write(tmp.dir, sibling_root ++ "/" ++ keep_skill, "---\nname: owner-sibling-keep-skill\ndescription: explicit fictional skill\n---\nExplicit fictional sibling skill.");
+    try Fixture.write(tmp.dir, sibling_root ++ "/" ++ drop_skill, "---\nname: owner-sibling-drop-skill\ndescription: never selected\n---\nUnselected fictional skill.");
+    try Fixture.write(tmp.dir, sibling_root ++ "/" ++ keep_prompt, "Explicit fictional sibling prompt.");
+    try Fixture.write(tmp.dir, sibling_root ++ "/" ++ drop_prompt, "Unselected fictional prompt.");
+    try Fixture.write(tmp.dir, sibling_root ++ "/" ++ keep_palette, "{\"name\":\"owner-sibling-keep-color\",\"colors\":{\"accent\":31}}");
+    try Fixture.write(tmp.dir, sibling_root ++ "/" ++ drop_palette, "{\"name\":\"owner-sibling-drop-color\",\"colors\":{\"accent\":41}}");
+    try Fixture.write(tmp.dir, withheld_root ++ "/package.json", "{\"name\":\"withheld-sibling\",\"pi\":{\"prompts\":[\"prompts/withheld.md\"]}}");
+    try Fixture.write(tmp.dir, withheld_root ++ "/prompts/withheld.md", "Never selected sibling registration.");
+    try Fixture.write(tmp.dir, inside_root ++ "/package.json", "{\"name\":\"inside-profile\",\"pi\":{\"prompts\":[\"prompts/inside.md\"]}}");
+    try Fixture.write(tmp.dir, inside_root ++ "/prompts/inside.md", "Never selected redundant profile reentry.");
+
+    const profile = try tmp.dir.realPathFileAlloc(plain, profile_root, a);
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const target: packages.Package = .{ .name = "owner-sibling", .path = try tmp.dir.realPathFileAlloc(plain, sibling_root, a) };
+    const withheld: packages.Package = .{ .name = "withheld-sibling", .path = try tmp.dir.realPathFileAlloc(plain, withheld_root, a) };
+    const inside: packages.Package = .{ .name = "inside-profile", .path = try tmp.dir.realPathFileAlloc(plain, inside_root, a) };
+    const exact = try std.fmt.allocPrint(a, "path:{s}", .{target.path});
+    const registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{ target, withheld, inside }, .{ .emit_null_optional_fields = false });
+    try Fixture.write(tmp.dir, owner_registry, registry);
+    try Fixture.write(tmp.dir, project_registry, "[]");
+    try Fixture.write(tmp.dir, project_settings, "{}");
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "First fictional owner sibling system.");
+    _ = try Fixture.policy(a, tmp.dir, &.{.{ .source = portable }});
+
+    Probe.target = target.path;
+    Probe.withheld = withheld.path;
+    Probe.inside = inside.path;
+    Probe.unknown = try tmp.dir.realPathFileAlloc(plain, unknown_root, a);
+    defer {
+        Probe.target = "";
+        Probe.withheld = "";
+        Probe.inside = "";
+        Probe.unknown = "";
+        Probe.reset(false);
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.openFile;
+    table.dirOpenDir = Probe.openDir;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    const resource_opts: resources.Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .project_package_member_filters = true,
+        .project_package_palette_filters = true,
+        .no_default_append_system_prompt = true,
+    };
+    const theme_opts: theme.Snapshot.Options = .{
+        .agent_dir = profile,
+        .project_dir = cwd,
+        .paths = &.{},
+        .disabled = false,
+        .package_themes = true,
+        .project_package_palette_filters = true,
+    };
+    const aliases: []const []const u8 = if (builtin.os.tag == .windows) &.{ portable, native, exact } else &.{ portable, exact };
+    for (aliases) |identity| {
+        _ = try Fixture.policy(a, tmp.dir, &.{.{ .source = identity }});
+        Probe.reset(false);
+        var startup = try resources.Snapshot.load(gpa, io, cwd, profile, resource_opts);
+        defer startup.deinit();
+        var colors = try theme.Snapshot.init(gpa, io, theme_opts);
+        defer colors.deinit();
+        try Fixture.check(a, &startup, &colors);
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+        try t.expect(Probe.selected_ops > 0);
+    }
+    if (builtin.os.tag != .windows) {
+        _ = try Fixture.policy(a, tmp.dir, &.{.{ .source = native }});
+        Probe.reset(true);
+        try t.expectError(error.UnsupportedPackageSelectionSource, resources.Snapshot.load(gpa, io, cwd, profile, resource_opts));
+        try t.expectError(error.UnsupportedPackageSelectionSource, theme.Snapshot.init(gpa, io, theme_opts));
+        try t.expectEqual(@as(usize, 0), Probe.total);
+    }
+    // Unlike a project delta, this existing owner profile selection keeps
+    // its authority with the project untrusted; no project route is needed.
+    _ = try Fixture.policy(a, tmp.dir, &.{.{ .source = portable }});
+    var no_trust = resource_opts;
+    no_trust.trusted = false;
+    var no_project = theme_opts;
+    no_project.project_dir = null;
+    Probe.reset(false);
+    {
+        var startup = try resources.Snapshot.load(gpa, io, cwd, profile, no_trust);
+        defer startup.deinit();
+        var colors = try theme.Snapshot.init(gpa, io, no_project);
+        defer colors.deinit();
+        try Fixture.check(a, &startup, &colors);
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+    }
+
+    for ([_]Owner{
+        .{ .source = portable, .skills = &.{}, .prompts = &.{}, .themes = &.{} },
+        .{ .source = "../packages/unregistered-sibling" },
+    }) |entry| {
+        _ = try Fixture.policy(a, tmp.dir, &.{entry});
+        Probe.reset(true);
+        var empty_resources = try resources.Snapshot.load(gpa, io, cwd, profile, resource_opts);
+        defer empty_resources.deinit();
+        var empty_colors = try theme.Snapshot.init(gpa, io, theme_opts);
+        defer empty_colors.deinit();
+        try Fixture.empty(&empty_resources, &empty_colors);
+        try t.expectEqual(@as(usize, 0), Probe.total + Probe.denied);
+    }
+
+    for ([_]struct { entries: []const Owner, failure: anyerror }{
+        .{ .entries = &.{ .{ .source = portable }, .{ .source = exact } }, .failure = error.DuplicateFilteredPackageSelection },
+        .{ .entries = &.{.{ .source = portable, .themes = null }}, .failure = error.UnsupportedPackageSelectionSource },
+        .{ .entries = &.{.{ .source = "../agent/inside" }}, .failure = error.UnsupportedPackageSelectionSource },
+    }) |attempt| {
+        _ = try Fixture.policy(a, tmp.dir, attempt.entries);
+        Probe.reset(true);
+        try t.expectError(attempt.failure, resources.Snapshot.load(gpa, io, cwd, profile, resource_opts));
+        try t.expectError(attempt.failure, theme.Snapshot.init(gpa, io, theme_opts));
+        try t.expectEqual(@as(usize, 0), Probe.total);
+    }
+
+    _ = try Fixture.policy(a, tmp.dir, &.{.{ .source = portable }});
+    Probe.reset(false);
+    var snapshot = try resources.Snapshot.load(gpa, io, cwd, profile, resource_opts);
+    defer snapshot.deinit();
+    var themes = try theme.Snapshot.init(gpa, io, theme_opts);
+    defer themes.deinit();
+    defer tui_render.setPalette(.{});
+    try themes.selectExplicitCli("owner-sibling-keep-color");
+    var sess = try session_mod.Session.init(gpa, "held-owner-sibling-reload", cwd);
+    defer sess.deinit();
+    var model: ?[]const u8 = null;
+    var provider: ?[]const u8 = null;
+    var model_owned = false;
+    var owned_system: ?[]u8 = try snapshot.systemPrompt(gpa, null);
+    defer if (owned_system) |bytes| gpa.free(bytes);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snapshot.context_prompt);
+    defer if (owned_context) |bytes| gpa.free(bytes);
+    var cfg = @import("../agent/loop.zig").AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var live: LiveState = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snapshot,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &model,
+        .model_display_owned = &model_owned,
+    };
+    const ctx: SlashContext = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .sess = &sess,
+        .session_dir = null,
+        .agent_dir = profile,
+        .model = &model,
+        .provider = &provider,
+        .settings_text = "",
+        .live = &live,
+        .themes = &themes,
+    };
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "Fresh fictional owner sibling system.");
+    for (aliases) |identity| {
+        _ = try Fixture.policy(a, tmp.dir, &.{.{ .source = identity }});
+        Probe.reset(false);
+        try t.expectEqual(.handled, try handle(ctx, "/reload"));
+        try Fixture.check(a, &snapshot, &themes);
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+        try t.expect(Probe.selected_ops > 0);
+        try t.expectEqualStrings("owner-sibling-keep-color", themes.registry.get().name);
+        try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Fresh fictional owner sibling system.") != null);
+    }
+
+    const last = .{ .commands = snapshot.commands.ptr, .system = cfg.system_prompt.ptr, .context = cfg.context_prompt.ptr, .theme_arena = themes.arena };
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "Next fictional owner sibling system.");
+    for (aliases) |identity| {
+        for ([_]bool{ false, true }) |reverse| {
+            const first = if (reverse) identity else portable;
+            const second = if (reverse) portable else identity;
+            _ = try Fixture.policy(a, tmp.dir, &.{ .{ .source = first }, .{ .source = second } });
+            Probe.reset(true);
+            try t.expectError(error.DuplicateFilteredPackageSelection, handle(ctx, "/reload"));
+            try t.expectEqual(@as(usize, 0), Probe.total + Probe.denied);
+            try t.expect(snapshot.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context and themes.arena == last.theme_arena);
+            try Fixture.check(a, &snapshot, &themes);
+        }
+    }
+    for ([_]Owner{
+        .{ .source = portable, .skills = null },
+        .{ .source = portable, .prompts = null },
+        .{ .source = portable, .themes = null },
+        .{ .source = "../agent/inside" },
+        .{ .source = "../../packages/local-global-pkg" },
+        .{ .source = "../packages\\local-global-pkg" },
+        .{ .source = "..\\packages/local-global-pkg" },
+        .{ .source = "packages/local-global-pkg" },
+        .{ .source = target.path },
+    }) |entry| {
+        _ = try Fixture.policy(a, tmp.dir, &.{entry});
+        Probe.reset(true);
+        try t.expectError(error.UnsupportedPackageSelectionSource, handle(ctx, "/reload"));
+        try t.expectEqual(@as(usize, 0), Probe.total + Probe.denied);
+        try t.expect(snapshot.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context and themes.arena == last.theme_arena);
+        try Fixture.check(a, &snapshot, &themes);
+    }
+    try Fixture.write(tmp.dir, owner_path, "{\"packages\":[\"../packages/local-global-pkg\"]}");
+    Probe.reset(true);
+    try t.expectError(error.UnsupportedPackageSelectionSource, handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 0), Probe.total + Probe.denied);
+    try t.expect(snapshot.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context and themes.arena == last.theme_arena);
+    try Fixture.check(a, &snapshot, &themes);
+
+    // A valid but unknown exact sibling and an explicitly empty retained
+    // sibling both yield no loaded resources, not implicit default-all.
+    for ([_]Owner{
+        .{ .source = "../packages/unregistered-sibling" },
+        .{ .source = portable, .skills = &.{}, .prompts = &.{}, .themes = &.{} },
+    }) |entry| {
+        _ = try Fixture.policy(a, tmp.dir, &.{entry});
+        Probe.reset(true);
+        try t.expectEqual(.handled, try handle(ctx, "/reload"));
+        try Fixture.empty(&snapshot, &themes);
+        try t.expectEqual(@as(usize, 0), Probe.total + Probe.denied);
+    }
+
+    const final_owner = try Fixture.policy(a, tmp.dir, &.{.{ .source = portable }});
+    var shadow = target;
+    shadow.skills_enabled = false;
+    shadow.prompts_enabled = false;
+    try Fixture.write(tmp.dir, project_registry, try std.json.Stringify.valueAlloc(a, [_]packages.Package{shadow}, .{ .emit_null_optional_fields = false }));
+    Probe.reset(true);
+    {
+        var disabled = try resources.Snapshot.load(gpa, io, cwd, profile, resource_opts);
+        defer disabled.deinit();
+        var colors = try theme.Snapshot.init(gpa, io, theme_opts);
+        defer colors.deinit();
+        try Fixture.empty(&disabled, &colors);
+        try t.expectEqual(@as(usize, 0), Probe.total + Probe.denied);
+    }
+    Probe.reset(true);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try Fixture.empty(&snapshot, &themes);
+    try t.expectEqual(@as(usize, 0), Probe.total + Probe.denied);
+    // An untrusted project cannot shadow the retained owner registration.
+    Probe.reset(false);
+    {
+        var untrusted = try resources.Snapshot.load(gpa, io, cwd, profile, no_trust);
+        defer untrusted.deinit();
+        var colors = try theme.Snapshot.init(gpa, io, no_project);
+        defer colors.deinit();
+        try Fixture.check(a, &untrusted, &colors);
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+    }
+
+    try Fixture.write(tmp.dir, project_registry, "[]");
+    Probe.reset(false);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try Fixture.check(a, &snapshot, &themes);
+    try t.expectEqual(@as(usize, 0), Probe.denied);
+    try t.expect(Probe.selected_ops > 0);
+    try t.expectEqualStrings("owner-sibling-keep-color", themes.registry.get().name);
+    try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Next fictional owner sibling system.") != null);
+    try t.expectEqualStrings(final_owner, try tmp.dir.readFileAlloc(plain, owner_path, a, .limited(16 * 1024)));
+    try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, owner_registry, a, .limited(16 * 1024)));
+    try t.expectEqualStrings("[]", try tmp.dir.readFileAlloc(plain, project_registry, a, .limited(16 * 1024)));
+    try t.expectEqualStrings("{}", try tmp.dir.readFileAlloc(plain, project_settings, a, .limited(16 * 1024)));
+}
+
 test "plain registered project identities validate before both reload routes and keep last good" {
     const t = std.testing;
     const gpa = t.allocator;
