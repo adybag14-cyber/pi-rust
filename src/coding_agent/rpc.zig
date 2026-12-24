@@ -3702,6 +3702,266 @@ test "successive explicit manual RPC factory attempts each own a new request and
     try t.expectEqual(@as(usize, 1), abort_replies);
 }
 
+test "typed manual RPC strict factory retains distinct raw receipts through refusal decoded cancellation and explicit retry" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const strict = @import("../agent/summary_attempt_factory.zig");
+    const wire = @import("../agent/summary_decode.zig");
+    const receipts = @import("../agent/summary_receipt.zig");
+    const plans = [_]strict.Plan{
+        .{ .format = .chat, .raw = "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"fictional withheld missing text\",\"refusal\":\"fictional refusal\"}}]}" },
+        .{ .format = .responses, .raw = "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional withheld zero text\"},{\"type\":\"refusal\",\"refusal\":\"fictional refusal\"}]}],\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"total_tokens\":0,\"input_tokens_details\":{\"cached_tokens\":0}}}" },
+        .{ .format = .chat, .waiting = true, .raw = "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"fictional discarded decoded response\"}}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}" },
+        .{ .format = .responses, .raw = "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional successful strict summary\"}]}],\"usage\":{\"input_tokens\":20,\"output_tokens\":5,\"total_tokens\":25,\"input_tokens_details\":{\"cached_tokens\":2}}}" },
+    };
+    var releases = [_]?strict.Released{null} ** plans.len;
+    var factory: strict.FixtureFactory = .{ .plans = &plans, .releases = &releases };
+    const Witness = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        fn forbidden(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.calls.fetchAdd(1, .release);
+            return error.UnexpectedOrdinaryModelCall;
+        }
+    };
+    var fake: Witness = .{};
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var store = try session.Store.open(a, io, dir, dir, .{});
+    defer store.deinit();
+    for (0..5) |_| {
+        const question = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional historical question", null, null);
+        _ = try store.session.append(.{ .id = "", .parent_id = question, .role = "assistant", .content = "fictional historical answer", .usage = .{ .input = 4, .output = 1 } });
+    }
+    try store.save(io);
+    const path = try a.dupe(u8, store.path.?);
+    defer a.free(path);
+    const memory_before = try store.session.toJsonl(a);
+    defer a.free(memory_before);
+    const bytes_before = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(bytes_before);
+    const totals = store.session.usageTotals();
+    var cfg = loop.AgentConfig{ .system_prompt = "", .tool_filter = .{ .no_tools = true } };
+    var owned_system: ?[]u8 = null;
+    var owned_context: ?[]u8 = null;
+    var model: ?[]const u8 = null;
+    var model_owned = false;
+    var live: live_state.LiveState = .{
+        .gpa = a,
+        .io = io,
+        .cwd = dir,
+        .agent_dir = null,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &model,
+        .model_display_owned = &model_owned,
+    };
+    var output: Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    const forbidden: ai.ModelClient = .{ .ptr = &fake, .completeFn = Witness.forbidden };
+    var server: Server = .{
+        .live = &live,
+        .store = &store,
+        .client = forbidden,
+        .provider = "fictional-disabled",
+        .manual_summary_host = .{ .client = forbidden },
+        .manual_summary_factory = factory.factory(),
+        .test_request_output = &output.writer,
+        .concurrent = true,
+        .queue = .{ .gpa = a, .io = io },
+    };
+    defer server.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+    var picture: ai.images.Builder = .{};
+    try picture.add(sa, "GIF89a0000");
+    try server.queue.push(.steer, "fictional steering draft", false);
+    try server.queue.pushInput(.followUp, "fictional attachment draft", picture.items.items, false);
+    const inventory = server.queue.inspect(null).?;
+    const pending = try server.queue.snapshot(sa, false);
+    const pending_bytes = server.queue.bytes;
+    try t.expect(try server.line("{\"id\":\"strict-preview\",\"type\":\"get_compaction_preview\"}"));
+    try t.expectEqual(@as(usize, 0), factory.attempted);
+    const commands = [_][]const u8{
+        "{\"id\":\"strict-missing-refused\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"fictional unknown usage\"}",
+        "{\"id\":\"strict-zero-refused\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"fictional zero usage\"}",
+        "{\"id\":813,\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"fictional decoded cancellation\"}",
+        "{\"id\":\"strict-success\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"fictional explicit retry\"}",
+    };
+    for (commands, 0..) |command, i| {
+        try t.expect(try server.line(command));
+        try t.expectEqual(i + 1, factory.attempted);
+        try t.expectEqual(i + 1, factory.opened);
+        try t.expectEqual(i, factory.closed);
+        try t.expect(factory.active and releases[i] == null);
+        if (i == 2) {
+            const manual = server.current.?.manual.?;
+            // Observe the actual wait event, which is reached only AFTER
+            // strict decoding, without invoking the fixture's cancellation
+            // bridge or reading its worker-owned raw receipt.
+            for (0..500) |_| {
+                if (strict.FixtureFactory.waiting(manual.attempt)) break;
+                if (!server.queue.busy()) return error.StrictClientDidNotBlock;
+                try io.sleep(.fromMilliseconds(5), .awake);
+            }
+            try t.expect(strict.FixtureFactory.waiting(manual.attempt));
+            try t.expect(!manual.control.cancelled());
+            try t.expect(server.queue.busy() and server.queue.compacting.load(.acquire));
+            try t.expect(try server.line("{\"id\":\"strict-wait-state\",\"type\":\"get_state\"}"));
+            try t.expect(try server.line("{\"id\":\"strict-wait-queue\",\"type\":\"get_queue\"}"));
+            try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+            try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+            try t.expect(releases[i] == null);
+            try t.expect(try server.line("{\"id\":\"strict-abort\",\"type\":\"abort\"}"));
+        }
+        try server.join();
+        try server.join(); // no duplicate factory release
+        try t.expectEqual(i + 1, factory.closed);
+        try t.expect(!factory.active and server.worker == null and server.current == null);
+        try t.expect(!server.queue.busy() and !server.queue.compacting.load(.acquire) and !server.queue.aborted());
+        const record = releases[i].?;
+        try t.expectEqual(i, record.index);
+        try t.expectEqual(@as(usize, 1), record.calls);
+        try t.expectEqual(@as(usize, 1), record.exits);
+        try t.expect(record.decoded);
+        try t.expectEqual(i == 2, record.cancel_seen);
+        try t.expectEqual(i == 2, record.control_cancelled);
+        try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+        try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+        try t.expectEqual(pending_bytes, server.queue.bytes);
+        try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+        if (i != plans.len - 1) {
+            const memory_after = try store.session.toJsonl(a);
+            defer a.free(memory_after);
+            try t.expectEqualStrings(memory_before, memory_after);
+            const bytes_after = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+            defer a.free(bytes_after);
+            try t.expectEqualStrings(bytes_before, bytes_after);
+        }
+    }
+    try t.expectEqual(plans.len, factory.closed);
+    try t.expectEqual(@as(usize, 0), fake.calls.load(.acquire));
+    const unknown = releases[0].?.receipt.?;
+    try t.expectEqual(receipts.ClientState.invoked_response_unknown, unknown.client);
+    try t.expect(unknown.numeric == .missing);
+    const zero = releases[1].?.receipt.?;
+    try t.expectEqual(receipts.ClientState.invoked_response_unknown, zero.client);
+    try t.expect(zero.numeric == .reported);
+    try t.expectEqual(@as(u64, 0), zero.numeric.reported.input_total);
+    try t.expectEqual(@as(u64, 0), zero.numeric.reported.output_total);
+    try t.expectEqual(@as(?u64, 0), zero.numeric.reported.cached_tokens);
+    try t.expectEqual(@as(?u64, 0), zero.numeric.reported.total_tokens);
+    try t.expectEqual(wire.TotalValidity.consistent, zero.numeric.reported.total_validity);
+    try t.expect(std.meta.eql(ai.Usage{}, zero.numeric.reported.normalized.?));
+    const cancelled = releases[2].?.receipt.?;
+    try t.expectEqual(receipts.ClientState.response_observed, cancelled.client);
+    try t.expect(cancelled.numeric == .reported);
+    try t.expectEqual(@as(u64, 7), cancelled.numeric.reported.input_total);
+    try t.expectEqual(@as(u64, 2), cancelled.numeric.reported.output_total);
+    try t.expect(cancelled.numeric.reported.cached_tokens == null and cancelled.numeric.reported.total_tokens == null and cancelled.numeric.reported.normalized == null);
+    try t.expectEqual(wire.TotalValidity.missing, cancelled.numeric.reported.total_validity);
+    const success = releases[3].?.receipt.?;
+    try t.expectEqual(receipts.ClientState.response_observed, success.client);
+    try t.expect(success.numeric == .reported);
+    try t.expectEqual(@as(u64, 20), success.numeric.reported.input_total);
+    try t.expectEqual(@as(u64, 5), success.numeric.reported.output_total);
+    try t.expectEqual(@as(?u64, 2), success.numeric.reported.cached_tokens);
+    try t.expectEqual(@as(?u64, 25), success.numeric.reported.total_tokens);
+    try t.expectEqual(wire.TotalValidity.consistent, success.numeric.reported.total_validity);
+    const normalized = success.numeric.reported.normalized.?;
+    try t.expectEqual(@as(u64, 18), normalized.input);
+    try t.expectEqual(@as(u64, 5), normalized.output);
+    try t.expectEqual(@as(u64, 2), normalized.cacheRead);
+    try t.expectEqual(@as(u64, 25), normalized.totalTokens);
+    try t.expect(normalized.cost == null);
+    // The receipt is separate from the persisted original usage and no
+    // failed/refused response text was projected into the session.
+    var reopened = try session.Session.load(a, io, path);
+    defer reopened.deinit();
+    try t.expectEqualStrings(store.session.lastEntryId().?, reopened.lastEntryId().?);
+    try t.expect(std.meta.eql(totals, reopened.usageTotals()));
+    const active = try reopened.branchEntries(a);
+    defer a.free(active);
+    try t.expectEqual(.summary, active[0].kind);
+    try t.expect(std.mem.endsWith(u8, active[0].content, "fictional successful strict summary"));
+    const final_bytes = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(final_bytes);
+    for ([_][]const u8{ "fictional withheld missing text", "fictional withheld zero text", "fictional discarded decoded response", "\"prompt_tokens\"" }) |marker| {
+        try t.expect(std.mem.indexOf(u8, final_bytes, marker) == null);
+        try t.expect(std.mem.indexOf(u8, output.written(), marker) == null);
+    }
+    // Verify the fictional attachment content after the preservation checks.
+    const steering = (try server.queue.pop(false)).?;
+    defer steering.deinit();
+    const follow = (try server.queue.pop(true)).?;
+    defer follow.deinit();
+    try t.expectEqual(@as(usize, 1), steering.items.len);
+    try t.expectEqual(@as(usize, 1), follow.items.len);
+    try t.expectEqualStrings("fictional steering draft", steering.items[0].text);
+    try t.expectEqualStrings("fictional attachment draft", follow.items[0].text);
+    try t.expectEqual(@as(usize, 1), follow.items[0].images.len);
+    try t.expectEqual(picture.items.items[0].format, follow.items[0].images[0].format);
+    try t.expectEqualStrings(picture.items.items[0].data, follow.items[0].images[0].data);
+
+    // Actual typed response envelopes must remain correlated to their
+    // independently owned IDs; numeric receipts never become RPC retries.
+    var lines = std.mem.splitScalar(u8, output.written(), '\n');
+    var starts: usize = 0;
+    var ends: usize = 0;
+    var completed: usize = 0;
+    var controls: usize = 0;
+    var abort_replies: usize = 0;
+    while (lines.next()) |line_text| {
+        if (line_text.len == 0) continue;
+        const row = try std.json.parseFromSliceLeaky(Value, sa, line_text, .{});
+        const kind = try str(row, "type");
+        if (eq(kind, "compaction_start")) {
+            try t.expectEqual(starts, completed);
+            starts += 1;
+        } else if (eq(kind, "compaction_end")) {
+            ends += 1;
+            try t.expectEqual(starts, ends);
+            try t.expectEqual(ends == 3, (try field(row, "aborted")).bool);
+            try t.expect(!(try field(row, "willRetry")).bool);
+        } else {
+            try t.expectEqualStrings("response", kind);
+            const id = try field(row, "id");
+            if (id == .integer) {
+                try t.expectEqual(@as(i64, 813), id.integer);
+                try t.expectEqual(@as(usize, 2), completed);
+                completed += 1;
+                try t.expectEqualStrings("Aborted", try str(row, "error"));
+            } else if (eq(id.string, "strict-missing-refused") or eq(id.string, "strict-zero-refused")) {
+                try t.expectEqual(@as(usize, if (eq(id.string, "strict-missing-refused")) 0 else 1), completed);
+                completed += 1;
+                try t.expectEqualStrings("SummaryProviderRefused", try str(row, "error"));
+            } else if (eq(id.string, "strict-success")) {
+                try t.expectEqual(@as(usize, 3), completed);
+                completed += 1;
+                try t.expect((try field(row, "success")).bool);
+            } else if (eq(id.string, "strict-abort")) {
+                abort_replies += 1;
+                const data = try field(row, "data");
+                try t.expect((try field(data, "abortRequested")).bool);
+                try t.expect(!(try field(data, "commitmentBegun")).bool);
+            } else if (eq(id.string, "strict-preview") or eq(id.string, "strict-wait-state") or eq(id.string, "strict-wait-queue")) {
+                controls += 1;
+                try t.expect((try field(row, "success")).bool);
+            } else return error.UnexpectedStrictFactoryFrame;
+        }
+    }
+    try t.expectEqual(@as(usize, 4), starts);
+    try t.expectEqual(@as(usize, 4), ends);
+    try t.expectEqual(@as(usize, 4), completed);
+    try t.expectEqual(@as(usize, 3), controls);
+    try t.expectEqual(@as(usize, 1), abort_replies);
+}
+
 test "typed RPC line executes an injected fictional summary with exact success and cancellation frames" {
     const t = std.testing;
     const a = t.allocator;
