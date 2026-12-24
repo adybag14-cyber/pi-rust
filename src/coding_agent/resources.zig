@@ -2476,6 +2476,8 @@ test "configured skill directory children apply negative basename rules before p
         "{\"skills\":[\"training\",\"explicit/isolated/SKILL.md\",\"!review\",\"!flat-denied.md\",\"!flat-keep.md\",\"+training/flat-keep.md\"]}",
         "{\"skills\":[\"training\",\"explicit/isolated/SKILL.md\",\"!SKILL.md\",\"+training/review-extra/SKILL.md\",\"!flat-denied.md\"]}",
         "{\"skills\":[\"training\",\"explicit/isolated/SKILL.md\",\"!flat-denied.md\",\"+training/review-extra/SKILL.md\",\"!SKILL.md\"]}",
+        "{\"skills\":[\"training\",\"explicit/isolated/SKILL.md\",\"!SKILL.md\",\"!flat-keep.md\",\"-training/review/SKILL.md\",\"+training/review/SKILL.md\",\"-training/flat-denied.md\",\"+training/flat-denied.md\",\"+training/review-extra/SKILL.md\",\"+training/flat-keep.md\"]}",
+        "{\"skills\":[\"training\",\"explicit/isolated/SKILL.md\",\"+training/flat-keep.md\",\"+training/review-extra/SKILL.md\",\"+training/flat-denied.md\",\"-training/flat-denied.md\",\"+training/review/SKILL.md\",\"-training/review/SKILL.md\",\"!flat-keep.md\",\"!SKILL.md\"]}",
     };
     for (policies, 0..) |policy, index| {
         try tmp.dir.writeFile(plain, .{ .sub_path = owner_setting, .data = policy });
