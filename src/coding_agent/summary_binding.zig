@@ -53,6 +53,12 @@ pub const Binding = struct {
         return factory.open(factory.context, a, io, control);
     }
 
+    /// Inert owned metadata for an explicit confirmation offer. No attempt,
+    /// raw invocation or provider selection. The caller disposes the copy.
+    pub fn confirmationSnapshot(self: *const Binding, a: Allocator) !dedicated.Snapshot {
+        return self.currentSnapshot(a, self.grant orelse return error.SummaryProviderUnavailable);
+    }
+
     fn currentSnapshot(self: *const Binding, a: Allocator, grant: OfflineGrant) !dedicated.Snapshot {
         const state = self.live;
         if (state.custom) return error.UnsupportedSummaryModel;

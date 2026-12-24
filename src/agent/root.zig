@@ -37,5 +37,6 @@ test {
     _ = @import("summary_attempt_factory.zig");
     _ = @import("summary_dedicated.zig");
     _ = @import("../coding_agent/summary_binding.zig");
+    _ = @import("../coding_agent/summary_confirmation.zig");
     std.testing.refAllDecls(@This());
 }
