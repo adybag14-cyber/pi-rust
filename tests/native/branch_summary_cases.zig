@@ -147,8 +147,16 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     if (!(if (builtin.os.tag == .windows) std.ascii.eqlIgnoreCase(raw[3], mock_path) else Case.eql(raw[3], mock_path)))
         return error.InvalidTreeSummaryFixture;
     if (!(try Io.File.stdin().isTty(io)) or !(try Io.File.stdout().isTty(io))) return error.ExpectedFixtureTerminal;
-    const marker_file = try Io.Dir.cwd().openFile(io, marker_name, .{ .follow_symlinks = false, .allow_directory = false });
+    var marker_file = try Io.Dir.cwd().openFile(io, marker_name, .{ .follow_symlinks = false, .allow_directory = false });
     defer marker_file.close(io);
+    // Pinned Zig's native Windows no-follow open uses an asynchronous
+    // handle but does not report that mode in File.flags. Match the actual
+    // mode on this one already-owned, read-only fixture handle only.
+    if (comptime builtin.os.tag == .windows and std.mem.eql(u8, builtin.zig_version_string, "0.16.0")) {
+        const native = Io.Threaded.global_single_threaded.io().vtable;
+        if (io.vtable.dirOpenFile == native.dirOpenFile and io.vtable.fileReadPositional == native.fileReadPositional)
+            marker_file.flags.nonblocking = true;
+    }
     const stat = try marker_file.stat(io);
     if (stat.kind != .file or stat.nlink != 1 or stat.size != marker_content.len) return error.InvalidTreeSummaryFixture;
     var marker_buffer: [128]u8 = undefined;
