@@ -1161,6 +1161,7 @@ fn start(init: std.process.Init) !void {
         server.queue.setMode(.steer, settings.steering_mode);
         server.queue.setMode(.followUp, settings.follow_up_mode);
         try runRpcMode(gpa, io, &server);
+        _ = server.cancelManualSummary();
         try server.join();
         return;
     }
