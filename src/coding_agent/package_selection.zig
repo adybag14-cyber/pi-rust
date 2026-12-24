@@ -2803,6 +2803,118 @@ test "trusted project palette deltas subtract only exact retained typed personal
     try Fixture.rejected(a, relative, project_path, plan, error.UnsupportedProjectPackageMemberSource);
 }
 
+test "held raw absolute personal package delta keeps both projections subtract-only" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sep = std.fs.path.sep_str;
+    const cwd = fixture_base ++ sep ++ "work";
+    const base = cwd ++ sep ++ ".pi";
+    const personal: packages.Package = .{ .name = "retained-fixture", .path = fixture_base ++ sep ++ "personal" };
+    const other: packages.Package = .{ .name = "other-fixture", .path = fixture_base ++ sep ++ "other" };
+    const skill_names = [_][]const u8{ "skills/drop.md", "skills/keep.md" };
+    const prompt_names = [_][]const u8{ "prompts/drop.md", "prompts/keep.md" };
+    const palette_names = [_][]const u8{ "themes/drop.json", "themes/keep.json" };
+    const source = try std.fmt.allocPrint(a, "path:{s}", .{personal.path});
+    const plan: RegisteredPlan = .{
+        .user = &.{ personal, other },
+        .personal_filters = &.{.{
+            .path = personal.path,
+            .members = &palette_names,
+            .skill_members = &skill_names,
+            .prompt_members = &prompt_names,
+            .exact_registry_path = true,
+        }},
+    };
+    const Fixture = struct {
+        const Entry = struct {
+            source: []const u8,
+            autoload: bool = false,
+            skills: ?[]const []const u8 = &.{"-skills/drop.md"},
+            prompts: ?[]const []const u8 = &.{"-./prompts/drop.md"},
+            themes: []const []const u8 = &.{"-themes/drop.json"},
+        };
+
+        fn settings(alloc: Allocator, entries: []const Entry) !std.json.Value {
+            const raw = try std.json.Stringify.valueAlloc(alloc, .{ .packages = entries }, .{ .emit_null_optional_fields = false });
+            return std.json.parseFromSliceLeaky(std.json.Value, alloc, raw, .{});
+        }
+
+        fn reject(alloc: Allocator, value: std.json.Value, work: []const u8, scope: ?[]const u8, selected: RegisteredPlan, failure: anyerror) !void {
+            try t.expectError(failure, compileProjectPackagePolicyWithPlan(alloc, value, work, selected.project, selected.user, true, scope, selected));
+            try t.expectError(failure, projectPaletteFilterProjection(alloc, value, work, scope, selected.project, selected));
+        }
+    };
+
+    // Exactly the same retained row and member denial result for both
+    // spellings. A second retained identity is unaffected.
+    for ([_][]const u8{ source, personal.path }) |spelling| {
+        const value = try Fixture.settings(a, &.{.{ .source = spelling }});
+        const policy = try compileProjectPackagePolicyWithPlan(a, value, cwd, plan.project, plan.user, true, base, plan);
+        try t.expectEqual(@as(usize, 0), policy.installed.len);
+        try t.expectEqual(@as(usize, 1), policy.personal.len);
+        try t.expectEqualStrings(personal.path, policy.personal[0].path);
+        try t.expectEqualStrings(skill_names[0], policy.personalDenials(personal.path).skills[0]);
+        try t.expectEqualStrings(prompt_names[0], policy.personalDenials(personal.path).prompts[0]);
+        try t.expectEqual(@as(usize, 0), policy.personalDenials(other.path).skills.len);
+        try t.expectEqual(@as(usize, 0), policy.personalDenials(other.path).prompts.len);
+        try t.expect(!policy.hasPaletteMembers(personal.path));
+        const palette = try projectPaletteFilterProjection(a, value, cwd, base, plan.project, plan);
+        try t.expect(palette.forPath(personal.path) == null);
+        try t.expectEqual(@as(usize, 1), palette.forPersonalPath(plan, personal.path).?.len);
+        try t.expectEqualStrings(palette_names[1], palette.forPersonalPath(plan, personal.path).?[0]);
+        try t.expect(palette.forPersonalPath(plan, other.path) == null);
+    }
+    const omitted = try Fixture.settings(a, &.{.{ .source = personal.path, .skills = null, .prompts = null, .themes = &.{} }});
+    const no_denials = try compileProjectPackagePolicyWithPlan(a, omitted, cwd, plan.project, plan.user, true, base, plan);
+    try t.expectEqual(@as(usize, 0), no_denials.personalDenials(personal.path).skills.len);
+    try t.expectEqual(@as(usize, 0), no_denials.personalDenials(personal.path).prompts.len);
+    try t.expectEqual(@as(usize, 2), (try projectPaletteFilterProjection(a, omitted, cwd, base, plan.project, plan)).forPersonalPath(plan, personal.path).?.len);
+    const complete = try Fixture.settings(a, &.{.{ .source = personal.path, .themes = &.{ "-themes/drop.json", "-themes/keep.json" } }});
+    try t.expectEqual(@as(usize, 0), (try projectPaletteFilterProjection(a, complete, cwd, base, plan.project, plan)).forPersonalPath(plan, personal.path).?.len);
+    _ = try compileProjectPackagePolicyWithPlan(a, complete, cwd, plan.project, plan.user, true, base, plan);
+    try t.expectEqual(@as(usize, 2), plan.personalPaletteMembers(personal.path).?.len);
+
+    const raw = try Fixture.settings(a, &.{.{ .source = personal.path }});
+    for ([_]?[]const u8{ null, cwd, base ++ "-other" }) |wrong_base| {
+        try Fixture.reject(a, raw, cwd, wrong_base, plan, error.UnsupportedProjectPackageMemberSource);
+    }
+    // The established exact path: compatibility lane is not held-base-only.
+    const old = try Fixture.settings(a, &.{.{ .source = source }});
+    _ = try projectPoliciesFromSettingsWithPalettes(a, old, cwd, plan);
+    _ = try projectPaletteFiltersFromPlan(a, old, cwd, plan);
+
+    for ([_][]const u8{ "../personal", "./personal", "personal", "vendor/pkg", "..\\personal", cwd ++ sep ++ ".." ++ sep ++ "personal" }) |invalid| {
+        try Fixture.reject(a, try Fixture.settings(a, &.{.{ .source = invalid }}), cwd, base, plan, error.UnsupportedProjectPackageMemberSource);
+    }
+    for ([_][]const u8{ fixture_base ++ sep ++ "unknown", fixture_base ++ sep ++ "Personal" }) |unbound| {
+        try Fixture.reject(a, try Fixture.settings(a, &.{.{ .source = unbound }}), cwd, base, plan, error.UnboundPersonalPackageDelta);
+    }
+    for ([_][2][]const u8{ .{ source, personal.path }, .{ personal.path, source }, .{ personal.path, personal.path } }) |pair| {
+        const duplicate = try Fixture.settings(a, &.{ .{ .source = pair[0] }, .{ .source = pair[1] } });
+        try Fixture.reject(a, duplicate, cwd, base, plan, error.DuplicateProjectPackageMemberSource);
+    }
+    const mode = try Fixture.settings(a, &.{.{ .source = personal.path, .autoload = true }});
+    try Fixture.reject(a, mode, cwd, base, plan, error.UnsupportedProjectPackageAutoload);
+    for ([_][]const u8{ "themes/drop.json", "+themes/drop.json", "!themes/drop.json", "-themes/unlisted.json" }) |member| {
+        try Fixture.reject(a, try Fixture.settings(a, &.{.{ .source = personal.path, .themes = &.{member} }}), cwd, base, plan, error.InvalidPackagePaletteFilter);
+    }
+    try Fixture.reject(a, try Fixture.settings(a, &.{.{ .source = personal.path, .themes = &.{"-themes/*.json"} }}), cwd, base, plan, error.InvalidPackagePalettePath);
+    var withheld = plan;
+    withheld.user = &.{other};
+    try Fixture.reject(a, raw, cwd, base, withheld, error.UnboundPersonalPackageDelta);
+    var untyped = plan;
+    untyped.personal_filters = &.{};
+    try Fixture.reject(a, raw, cwd, base, untyped, error.ProjectPackageDeltaRequiresTypedMembers);
+    var disabled = personal;
+    disabled.skills_enabled = false;
+    disabled.prompts_enabled = false;
+    var shadowed = withheld;
+    shadowed.project = &.{disabled};
+    try Fixture.reject(a, raw, cwd, base, shadowed, error.UnsupportedProjectPackageMemberField);
+}
+
 test "registered local package plan keeps whole project winners and distinct same-name paths" {
     const t = std.testing;
     const shared = fixture_base ++ std.fs.path.sep_str ++ "shared";

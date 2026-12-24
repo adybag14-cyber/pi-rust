@@ -3782,6 +3782,19 @@ test "trusted autoload-false package delta only subtracts retained typed persona
     const Probe = struct {
         const Mark = enum { drop_skill, drop_prompt, stored_deny };
         threadlocal var deny = false;
+        threadlocal var deny_packages = false;
+        threadlocal var package_attempts: usize = 0;
+
+        fn blocked(path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            if (eq(leaf, "shared") or eq(leaf, "unregistered") or eq(leaf, "package.json") or
+                std.mem.startsWith(u8, leaf, "delta-"))
+            {
+                package_attempts += 1;
+                return deny_packages or eq(leaf, "unregistered");
+            }
+            return false;
+        }
         threadlocal var stats: [3]usize = .{ 0, 0, 0 };
         threadlocal var opens: [3]usize = .{ 0, 0, 0 };
 
@@ -3795,6 +3808,8 @@ test "trusted autoload-false package delta only subtracts retained typed persona
 
         fn begin(block: bool) void {
             deny = block;
+            deny_packages = false;
+            package_attempts = 0;
             stats = .{ 0, 0, 0 };
             opens = .{ 0, 0, 0 };
         }
@@ -3804,6 +3819,7 @@ test "trusted autoload-false package delta only subtracts retained typed persona
                 stats[@intFromEnum(mark)] += 1;
                 if (deny or mark == .stored_deny or options.follow_symlinks) return error.AccessDenied;
             }
+            if (blocked(path)) return error.AccessDenied;
             return t.io.vtable.dirStatFile(userdata, dir, path, options);
         }
 
@@ -3812,7 +3828,13 @@ test "trusted autoload-false package delta only subtracts retained typed persona
                 opens[@intFromEnum(mark)] += 1;
                 if (deny or mark == .stored_deny) return error.AccessDenied;
             }
+            if (blocked(path)) return error.AccessDenied;
             return t.io.vtable.dirOpenFile(userdata, dir, path, options);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (blocked(path)) return error.AccessDenied;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, options);
         }
 
         fn expectNone() !void {
@@ -3844,7 +3866,8 @@ test "trusted autoload-false package delta only subtracts retained typed persona
         .path = shared,
         .excluded_prompts = &.{"prompts/delta-registry-denied.md"},
     };
-    try Fixture.write(tmp.dir, "profile/packages.json", try std.json.Stringify.valueAlloc(a, [_]packages.Package{row}, .{}));
+    const registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{row}, .{});
+    try Fixture.write(tmp.dir, "profile/packages.json", registry);
     const Typed = struct { source: []const u8, skills: []const []const u8, prompts: []const []const u8 };
     const profile_policy = try std.json.Stringify.valueAlloc(a, .{ .packages = [_]Typed{.{
         .source = identity,
@@ -3860,6 +3883,7 @@ test "trusted autoload-false package delta only subtracts retained typed persona
     var table = plain.vtable.*;
     table.dirStatFile = Probe.stat;
     table.dirOpenFile = Probe.open;
+    table.dirOpenDir = Probe.openDir;
     const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
     var opts: Options = .{
         .no_context_files = true,
@@ -3877,6 +3901,27 @@ test "trusted autoload-false package delta only subtracts retained typed persona
         try t.expectEqual([3]usize{ 1, 1, 0 }, Probe.opens);
     }
 
+    opts.project_package_member_filters = true;
+    // Keep the original path: witness and then exercise the byte-identical
+    // raw absolute key from the same held trusted settings base.
+    Probe.begin(true);
+    {
+        var prefixed = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+        defer prefixed.deinit();
+        try Probe.expectNone();
+        try Fixture.check(a, &prefixed, true);
+    }
+    const raw_delta = try Fixture.settings(a, shared, &.{"-skills/delta-drop-skill.md"}, &.{ "-prompts/delta-drop.md", "-prompts/delta-registry-denied.md" });
+    try Fixture.write(tmp.dir, project_settings, raw_delta);
+    for ([_]bool{ false, true }) |trusted| {
+        Probe.begin(false);
+        opts.trusted = trusted;
+        opts.project_package_member_filters = !trusted;
+        var inert = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+        defer inert.deinit();
+        try Fixture.check(a, &inert, false);
+        try t.expectEqual([3]usize{ 1, 1, 0 }, Probe.opens);
+    }
     opts.project_package_member_filters = true;
     Probe.begin(true);
     var current = try Snapshot.load(t.allocator, io, cwd, profile, opts);
@@ -3897,7 +3942,7 @@ test "trusted autoload-false package delta only subtracts retained typed persona
     opts.no_skills = false;
 
     // Unlike a positive member list, omitted and empty delta lists do nothing.
-    try Fixture.write(tmp.dir, project_settings, try Fixture.settings(a, identity, null, &.{}));
+    try Fixture.write(tmp.dir, project_settings, try Fixture.settings(a, shared, null, &.{}));
     Probe.begin(false);
     {
         var staged = try Snapshot.load(t.allocator, io, cwd, profile, opts);
@@ -3907,20 +3952,46 @@ test "trusted autoload-false package delta only subtracts retained typed persona
     try t.expectEqual([3]usize{ 1, 1, 0 }, Probe.opens);
 
     const invalid = try Fixture.settings(a, identity, null, &.{"+prompts/delta-drop.md"});
+    const raw_invalid = try Fixture.settings(a, shared, null, &.{"+prompts/delta-drop.md"});
+    const raw_bang = try Fixture.settings(a, shared, null, &.{"!prompts/delta-drop.md"});
+    const raw_unknown = try Fixture.settings(a, unregistered, null, &.{"-prompts/delta-drop.md"});
+    const relative = try Fixture.settings(a, "../shared", null, &.{"-prompts/delta-drop.md"});
+    const Duplicate = struct { source: []const u8, autoload: bool = false, prompts: []const []const u8 };
+    const duplicate = try std.json.Stringify.valueAlloc(a, .{ .packages = [_]Duplicate{
+        .{ .source = shared, .prompts = &.{"-prompts/delta-drop.md"} },
+        .{ .source = identity, .prompts = &.{"-prompts/delta-keep.md"} },
+    } }, .{});
     const unrelated = try Fixture.settings(a, unrelated_identity, null, &.{"-prompts/delta-drop.md"});
     for ([_]struct { settings: []const u8, reason: anyerror }{
         .{ .settings = invalid, .reason = error.InvalidPackagePromptFilter },
         .{ .settings = unrelated, .reason = error.UnboundPersonalPackageDelta },
+        .{ .settings = raw_invalid, .reason = error.InvalidPackagePromptFilter },
+        .{ .settings = raw_bang, .reason = error.InvalidPackagePromptFilter },
+        .{ .settings = raw_unknown, .reason = error.UnboundPersonalPackageDelta },
+        .{ .settings = relative, .reason = error.UnsupportedProjectPackageMemberSource },
+        .{ .settings = duplicate, .reason = error.DuplicateProjectPackageMemberSource },
     }) |attempt| {
         try Fixture.write(tmp.dir, project_settings, attempt.settings);
         Probe.begin(true);
+        Probe.deny_packages = true;
         try t.expectError(attempt.reason, Snapshot.load(t.allocator, io, cwd, profile, opts));
         try Probe.expectNone();
+        try t.expectEqual(@as(usize, 0), Probe.package_attempts);
         try Fixture.check(a, &current, true);
     }
 
+    // A registered personal row withheld by owner policy stays unavailable.
+    try Fixture.write(tmp.dir, project_settings, raw_delta);
+    try Fixture.write(tmp.dir, "profile/settings.json", "{\"packages\":[]}");
+    Probe.begin(true);
+    Probe.deny_packages = true;
+    try t.expectError(error.UnboundPersonalPackageDelta, Snapshot.load(t.allocator, io, cwd, profile, opts));
+    try Probe.expectNone();
+    try t.expectEqual(@as(usize, 0), Probe.package_attempts);
+    try Fixture.check(a, &current, true);
+    try Fixture.write(tmp.dir, "profile/settings.json", profile_policy);
+
     // A still-admitted sibling keeps validation of the original manifest.
-    try Fixture.write(tmp.dir, project_settings, delta);
     try Fixture.write(tmp.dir, "shared/package.json", "{\"name\":\"changed-fixture\",\"pi\":{}}");
     Probe.begin(true);
     try t.expectError(error.PackageNameChanged, Snapshot.load(t.allocator, io, cwd, profile, opts));
@@ -3941,9 +4012,23 @@ test "trusted autoload-false package delta only subtracts retained typed persona
     shadow.prompts_enabled = false;
     try Fixture.write(tmp.dir, "work/.pi/packages.json", try std.json.Stringify.valueAlloc(a, [_]packages.Package{shadow}, .{}));
     Probe.begin(true);
+    Probe.deny_packages = true;
     try t.expectError(error.UnsupportedProjectPackageMemberField, Snapshot.load(t.allocator, io, cwd, profile, opts));
     try Probe.expectNone();
+    try t.expectEqual(@as(usize, 0), Probe.package_attempts);
     try Fixture.check(a, &current, true);
+
+    // Remove the synthetic shadow and recover the same retained typed rule.
+    try Fixture.write(tmp.dir, "work/.pi/packages.json", "[]");
+    Probe.begin(true);
+    var recovered = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+    defer recovered.deinit();
+    try Probe.expectNone();
+    try Fixture.check(a, &recovered, true);
+    try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, "profile/packages.json", a, .limited(16 * 1024)));
+    try t.expectEqualStrings(profile_policy, try tmp.dir.readFileAlloc(plain, "profile/settings.json", a, .limited(16 * 1024)));
+    try t.expectEqualStrings("[]", try tmp.dir.readFileAlloc(plain, "work/.pi/packages.json", a, .limited(16 * 1024)));
+    try t.expectEqualStrings(raw_delta, try tmp.dir.readFileAlloc(plain, project_settings, a, .limited(16 * 1024)));
 }
 
 test "held explicit prompt leaf uses its exact byte cap without widening the shared ordinary reader" {
