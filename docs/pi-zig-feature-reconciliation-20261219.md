@@ -345,3 +345,14 @@ Current [protected Windows/Ubuntu](https://github.com/adybag14-cyber/pi-rust/act
 This evidence is limited to the original bounded supported tools/history JSONL round trip, unknown usage and cost preservation, source preservation and overwrite refusal. It does not claim universal format identity, edited-tree fidelity, SES-007 migration, provider parity or new access.
 
 Reconciliation after this single append: **196 Verified / 330 Partial / 231 Missing / 14 Not applicable**, with the original 771 rows unchanged.
+
+
+### CLI-025: offline format selection and saved-profile resolution
+
+CLI-025 (original L26, `pi --export`; offline format selection, rendering independent) is demonstrated within that bounded contract on [#313](https://github.com/adybag14-cyber/pi-rust/pull/313), independently accepted as edc79141d662de175aeb09720a672eaf7ffde36c (tree f24325308ee43925db080cfe5228dfab49eaa5c8). Main eea01819 lines 282–319 selects direct or saved-profile-resolved input and output format before provider setup; inferred HTML is exclusive, explicit destinations retain their existing writer policy, and rejected paths cannot fall through to provider requests. The original named test verifies saved-profile-resolved JSONL/HTML outputs without a provider. The additional named controls cover non-replacing inferred outputs, explicit replacement only under its existing policy, saved archive identity, zero-provider typo refusal, selected leaf export, redirected HTML, and literal path/default behavior.
+
+The [protected Windows/Ubuntu run](https://github.com/adybag14-cyber/pi-rust/actions/runs/51545080316) and [fresh independent main](https://github.com/adybag14-cyber/pi-rust/actions/runs/51546612554) each log all seven actual named native PASS controls: protected Windows job 159303119396 lines 900/901/902/903/822/915/967; Ubuntu 159303120224 lines 883/884/885/886/805/898/950; independent Windows 159308234032 lines 882/883/884/885/804/897/949; Ubuntu 159308233545 lines 868/869/870/871/790/883/935. The line order matches the seven listed native controls in the overlay. Earlier independently accepted #312 Windows 159298120655 and Ubuntu 159298120289 separately recorded the same seven positive names. Protected stock roots 959/961 and 960/961 are aggregate only.
+
+This evidence is limited to original local offline format selection, saved-profile resolution and destination safeguards. It does not claim CSS or broader rendering parity, cross-branch disclosure, in-place archive migration, a change to explicit overwrite policy, provider access, or adjacent RPC-023 promotion.
+
+Reconciliation after this single append: **197 Verified / 329 Partial / 231 Missing / 14 Not applicable**, with the original 771 rows unchanged.
