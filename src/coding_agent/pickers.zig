@@ -1041,7 +1041,9 @@ test "tree custom summary terminal restoration is attempted once and fatal takes
     };
     for (scenarios) |scenario| {
         for ([_]bool{ false, true }) |restore_fails| {
+            var read_failure_buffer: [1]u8 = undefined;
             var reader = if (scenario.mode == .read_failed) Io.Reader.failing else Io.Reader.fixed(scenario.keys);
+            if (scenario.mode == .read_failed) reader.buffer = &read_failure_buffer;
             var trace: Trace = .{};
             var fixture: Fixture = .{
                 .allocator = t.allocator,
