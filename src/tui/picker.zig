@@ -1465,17 +1465,19 @@ const Menu = struct {
         self.threaded = self.initial_threaded;
         self.owned_tree_original = null;
         self.filter();
-        if (self.configured_tree) {
-            // Initial is an original preorder row, not a filtered position.
-            // Keep it if visible; otherwise choose the nearest remaining row.
+        if (self.owned_tree_all_toggle and self.tree != null) {
+            // Ordinary owned tree initial is an original preorder row.
+            // Keep it if visible, otherwise use the nearest visible ancestor
+            // or last visible entry. An empty view retains the original for
+            // its next filter/query change. A summary reopen already supplies
+            // its own visible original and therefore retains its behavior.
+            self.restoreOwnedTreeOriginal(initial);
+        } else if (self.configured_tree) {
+            // Legacy and parked menus retain their existing initial rule.
             while (self.pos + 1 < self.count and self.matches[self.pos] < initial) self.pos += 1;
         } else {
             self.pos = @min(initial, self.count -| 1);
         }
-        // The initial picker and summary-modal reopen keep their existing
-        // selection rules; new filter/query transitions retain this row.
-        if (self.owned_tree_all_toggle and self.tree != null)
-            self.owned_tree_original = if (self.pos < self.count) self.matches[self.pos] else initial;
         var first = true;
         var columns = width;
         var wrapped_footprint: transcript_view.Footprint = .{};
