@@ -333,6 +333,7 @@ pub fn runIdleWrappedPicker(ctx: *Case, options: Options, open_frame: []const u8
 }
 
 fn runMode(ctx: *Case, options: Options, job: bool, idle: ?*IdleComposer) !Result {
+    if (options.mapped_thinking_fixture != null and (job or idle != null)) return error.InvalidMappedThinkingFixture;
     // XNU revokes the controlling tty when our session-leader supervisor
     // exits. The supervisor checks the exact saved settings while the tty is
     // still live, both at the real stop and after reaping Pi. Keep the outer
@@ -545,7 +546,9 @@ pub fn ownedJobSupervisor(a: std.mem.Allocator, io: Io, args: anytype) !void {
 fn terminalArgs(ctx: *const Case, options: Options) ![]const []const u8 {
     var args: std.ArrayList([]const u8) = .empty;
     try args.append(ctx.a, ctx.binary);
-    if (options.fixture_url) |url| {
+    if (try driving.mappedThinkingArgs(ctx, options)) |mapped| {
+        try args.appendSlice(ctx.a, mapped);
+    } else if (options.fixture_url) |url| {
         if (!Case.localBase(url)) return error.NonLoopbackFixture;
         try args.appendSlice(ctx.a, &.{
             "--provider", "openai", "--base-url", url, "--api-key", "dummy",

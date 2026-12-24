@@ -56,7 +56,7 @@ fn selectFlatWithStatus(ctx: slash.SlashContext, reader: *Io.Reader, title: []co
 fn selectFlatTracked(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, state: @import("../tui/capabilities.zig").ProgramState, cancelled: ?*bool) !?usize {
     const status = if (labels.len != 0) ctx.program_status else null;
     if (status) |active| active.report(state);
-    defer if (status) |active| active.report(.idle);
+    defer if (status) |active| active.restoreSettled();
     return selectTracked(ctx, reader, title, labels, initial, .flat, .{ .moves = profileMoves(ctx) }, cancelled);
 }
 
@@ -880,7 +880,11 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
 
     if (eq(menu, "/thinking")) {
         const live = ctx.live orelse return .skip;
-        const levels = &@import("resources.zig").thinking_levels;
+        const levels = (try @import("thinking_selection.zig").mappedLevels(a, live)) orelse &@import("resources.zig").thinking_levels;
+        if (levels.len == 0) {
+            try render.printLine(ctx.io, "No supported thinking levels for this model.");
+            return .handled;
+        }
         var current: usize = 0;
         for (levels, 0..) |level, i| if (eq(level, live.thinking orelse "off")) {
             current = i;

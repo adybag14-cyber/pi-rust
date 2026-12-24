@@ -717,9 +717,19 @@ fn handleImpl(ctx: SlashContext, line: []const u8, native_origin: ?*bool) !Slash
     }
     if (std.mem.eql(u8, cmd, "thinking")) {
         if (ctx.live) |live| {
-            if (std.mem.eql(u8, arg, "next")) {
-                _ = try live_state.cycleThinking(live);
-            } else if (arg.len != 0) try live_state.applyThinking(live, arg);
+            if (arg.len != 0) {
+                const selection = @import("thinking_selection.zig");
+                if (try selection.mappedLevels(ctx.gpa, live)) |levels| {
+                    defer ctx.gpa.free(levels);
+                    const chosen = if (std.mem.eql(u8, arg, "next"))
+                        selection.next(levels, live.thinking orelse "off")
+                    else
+                        selection.canonical(levels, arg);
+                    try live_state.applyThinking(live, chosen orelse return error.InvalidThinkingLevel);
+                } else if (std.mem.eql(u8, arg, "next")) {
+                    _ = try live_state.cycleThinking(live);
+                } else try live_state.applyThinking(live, arg);
+            }
             const msg = try std.fmt.allocPrint(ctx.gpa, "Thinking (prompt guidance): {s}", .{live.thinking orelse "off"});
             defer ctx.gpa.free(msg);
             try tui_render.printLine(ctx.io, msg);

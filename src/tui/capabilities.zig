@@ -45,6 +45,7 @@ pub const ProgramState = enum {
 pub const ProgramStatus = struct {
     io: Io,
     enabled: bool,
+    settled: ?*ProgramState = null,
 
     /// Manual opt-in only. Multiplexers and dumb/redirected terminals are
     /// inert, and no identity, prompt, reply or error text can be encoded.
@@ -56,7 +57,20 @@ pub const ProgramStatus = struct {
     }
 
     pub fn report(self: ProgramStatus, state: ProgramState) void {
-        if (self.enabled) render.writeAll(self.io, state.encode()) catch {};
+        if (!self.enabled) return;
+        if (self.settled) |settled| switch (state) {
+            .idle, .done, .failed => settled.* = state,
+            else => {},
+        };
+        render.writeAll(self.io, state.encode()) catch {};
+    }
+
+    pub fn restoreSettled(self: ProgramStatus) void {
+        const state: ProgramState = if (self.settled) |settled| switch (settled.*) {
+            .idle, .done, .failed => settled.*,
+            else => .idle,
+        } else .idle;
+        self.report(state);
     }
 };
 

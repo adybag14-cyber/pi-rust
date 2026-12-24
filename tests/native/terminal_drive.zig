@@ -13,12 +13,22 @@ pub const Stage = struct {
     confirm_windows_resize: bool = false,
 };
 
+pub const MappedThinkingFixture = enum { runtime, saved };
+
+pub const mapped_thinking_catalogue_path = "mapped-thinking-fixture.json";
+pub const mapped_thinking_provider = "fixture-thinking";
+pub const mapped_thinking_model = "fixture-gpt5-map";
+pub const mapped_thinking_catalogue = "{\"providers\":{\"fixture-thinking\":{\"baseUrl\":\"http://127.0.0.1:1\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"fixture-gpt5-map\",\"name\":\"Fictional mapped thinking\",\"input\":[\"text\"],\"reasoning\":true,\"thinkingLevelMap\":{\"off\":null,\"minimal\":\"minimal\",\"low\":\"low\",\"medium\":\"medium\",\"high\":\"high\",\"xhigh\":null,\"max\":null}}]}}}";
+pub const mapped_thinking_profile = "{\"defaultProvider\":\"fixture-thinking\",\"defaultThinkingLevel\":\"off\",\"unchanged\":true}";
+pub const mapped_thinking_bindings = "{\"app.thinking.save\":\"f6\",\"app.thinking.cycle\":\"f7\"}";
+
 pub const Options = struct {
     keys: []const u8 = "",
     stages: []const Stage = &.{},
     resume_mode: bool = false,
     force_stream: bool = false,
     fixture_url: ?[]const u8 = null,
+    mapped_thinking_fixture: ?MappedThinkingFixture = null,
     session: []const u8 = "windows.jsonl",
     no_session: bool = false,
     flags: []const []const u8 = &.{},
@@ -26,6 +36,84 @@ pub const Options = struct {
     stage_timeout_ms: i64 = 5000,
     report_timeout_state: bool = false,
 };
+
+const mapped_thinking_runtime = [_]Stage{
+    .{ .keys = "/thinking\r" },
+    .{ .wait_for = .{ .saw = "f6 review startup save" }, .keys = "\x03" },
+    .{ .wait_for = .prompt, .keys = "/thinking next\r" },
+    .{ .wait_for = .{ .saw = "Thinking (prompt guidance): minimal" }, .keys = "/thinking LoW\r" },
+    .{ .wait_for = .{ .saw = "Thinking (prompt guidance): low" }, .keys = "/thinking\r" },
+    .{ .wait_for = .{ .saw = "f6 review startup save" }, .keys = "off" },
+    .{ .wait_for = .{ .saw = "[0/0] Filter: off" }, .keys = "\r\x03" },
+    .{ .wait_for = .prompt, .keys = "/thinking off\r" },
+    .{ .wait_for = .{ .saw = "InvalidThinkingLevel" }, .keys = "/thinking XHIGH\r" },
+    .{ .wait_for = .{ .saw = "InvalidThinkingLevel" }, .keys = "/thinking next\r" },
+    .{ .wait_for = .{ .saw = "Thinking (prompt guidance): medium" }, .keys = "\x1b[18~" },
+    .{ .wait_for = .{ .saw = "Thinking (prompt guidance): high" }, .keys = "/thinking next\r" },
+    .{ .wait_for = .{ .saw = "Thinking (prompt guidance): minimal" }, .keys = "/thinking\r" },
+    .{ .wait_for = .{ .saw = "f6 review startup save" }, .keys = "high" },
+    .{ .wait_for = .{ .saw = "[1/1] Filter: high" }, .keys = "\r" },
+    .{ .wait_for = .{ .saw = "Thinking (prompt guidance): high" }, .keys = "/thinking\r" },
+    .{ .wait_for = .{ .saw = "f6 review startup save" }, .keys = "medium" },
+    .{ .wait_for = .{ .saw = "Filter: medium" }, .keys = "\x1b[17~" },
+    .{ .wait_for = .{ .saw = "Save startup thinking guidance: medium?" }, .keys = "\r" },
+    .{ .wait_for = .{ .saw = "Profile unchanged." }, .keys = "/thinking next\r" },
+    .{ .wait_for = .{ .saw = "Thinking (prompt guidance): minimal" }, .keys = "/quit\r" },
+};
+
+const mapped_thinking_saved = [_]Stage{
+    .{ .keys = "/thinking\r" },
+    .{ .wait_for = .{ .saw = "f6 review startup save" }, .keys = "\r" },
+    .{ .wait_for = .{ .saw = "Thinking (prompt guidance): minimal" }, .keys = "/thinking\r" },
+    .{ .wait_for = .{ .saw = "f6 review startup save" }, .keys = "medium" },
+    .{ .wait_for = .{ .saw = "Filter: medium" }, .keys = "\x1b[17~" },
+    .{ .wait_for = .{ .saw = "Save startup thinking guidance: medium?" }, .keys = "\x1b[A\r" },
+    .{ .wait_for = .{ .saw = "Startup choice saved to your user profile." }, .keys = "/thinking next\r" },
+    .{ .wait_for = .{ .saw = "Thinking (prompt guidance): low" }, .keys = "/quit\r" },
+};
+
+pub fn mappedThinkingStages(mode: MappedThinkingFixture) []const Stage {
+    return switch (mode) {
+        .runtime => &mapped_thinking_runtime,
+        .saved => &mapped_thinking_saved,
+    };
+}
+
+// This test-only launch is not a general way to bypass mock mode. The
+// exact two local command/picker tapes and one owned catalogue are fixed.
+pub fn mappedThinkingArgs(ctx: *const @import("case.zig"), options: Options) !?[]const []const u8 {
+    const mode = options.mapped_thinking_fixture orelse return null;
+    const stages = mappedThinkingStages(mode);
+    const timeout: i64 = switch (mode) {
+        .runtime => 20000,
+        .saved => 16000,
+    };
+    if (options.keys.len != 0 or options.stages.len != stages.len or options.stages.ptr != stages.ptr or
+        options.resume_mode or options.force_stream or options.fixture_url != null or !options.no_session or
+        !std.mem.eql(u8, options.session, "windows.jsonl") or options.flags.len != 0 or
+        options.timeout_ms != timeout or options.stage_timeout_ms != 5000 or !options.report_timeout_state)
+        return error.InvalidMappedThinkingFixture;
+
+    if (!std.mem.eql(u8, try ctx.read(mapped_thinking_catalogue_path), mapped_thinking_catalogue) or
+        !std.mem.eql(u8, try ctx.read("agent/settings.json"), mapped_thinking_profile) or
+        !std.mem.eql(u8, try ctx.read("agent/keybindings.json"), mapped_thinking_bindings))
+        return error.InvalidMappedThinkingFixture;
+
+    return try ctx.a.dupe([]const u8, &.{
+        "--models-file",
+        try ctx.path(mapped_thinking_catalogue_path),
+        "--provider",
+        mapped_thinking_provider,
+        "--model",
+        mapped_thinking_model,
+        "--api-key",
+        "dummy",
+        "--thinking",
+        "off",
+        "--no-tools",
+        "--no-mcp",
+    });
+}
 
 pub const Drive = struct {
     options: Options,

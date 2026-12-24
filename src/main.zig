@@ -1255,8 +1255,10 @@ fn start(init: std.process.Init) !void {
         screen_open = true;
     }
     defer if (screen_open) tui.render.writeAll(io, exit_screen) catch {};
+    var settled_program_state: tui.capabilities.ProgramState = .idle;
     const program_status: tui.capabilities.ProgramStatus = .{
         .io = io,
+        .settled = &settled_program_state,
         .enabled = tui.capabilities.ProgramStatus.allowed(
             interactive_terminal,
             environ.get("PI_PROGRAM_STATUS"),
