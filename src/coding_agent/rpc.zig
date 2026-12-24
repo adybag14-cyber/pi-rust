@@ -754,14 +754,92 @@ pub const ManualSummaryCompletionSink = struct {
     complete: *const fn (?*anyopaque, ManualSummaryCompletion) void,
 };
 
+/// Local-only proof of the exact designated submission, captured by the
+/// input owner when affirming. The seal contains no retained prompt,
+/// historical text, request ID or archive path. Refuse rather than truncate
+/// a frontier that cannot fit the bounded serialization scratch.
+pub const ManualSummaryBinding = struct {
+    const max_frontier_scratch = 8 * 1024 * 1024;
+    const Sha = std.crypto.hash.sha2.Sha256;
+    seal: [32]u8,
+
+    fn number(hash: *Sha, value: u64) void {
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &bytes, value, .little);
+        hash.update(&bytes);
+    }
+
+    fn put(hash: *Sha, bytes: []const u8) void {
+        number(hash, @intCast(bytes.len));
+        hash.update(bytes);
+    }
+
+    fn optional(hash: *Sha, bytes: ?[]const u8) void {
+        number(hash, @intFromBool(bytes != null));
+        if (bytes) |value| put(hash, value);
+    }
+
+    fn capture(a: Allocator, store: *const session.Store, session_generation: u32, id: ?ManualSummaryRequestId, literal_focus: ?[]const u8, purpose: agent.compaction.summary_provider.Purpose) !ManualSummaryBinding {
+        if (session_generation == std.math.maxInt(u32)) return error.SummaryConfirmationFrontierLimit;
+        if (literal_focus) |focus| {
+            if (focus.len > agent.compaction.summary_provider.max_instructions_bytes) return error.InvalidCompactionFocus;
+        }
+        var hash = Sha.init(.{});
+        hash.update("pi-zig scoped manual summary submission v1");
+        number(&hash, session_generation);
+        put(&hash, @tagName(purpose));
+        if (id) |value| switch (value) {
+            .string => |text| {
+                if (text.len > 1024 * 1024) return error.InvalidRequestId;
+                number(&hash, 1);
+                put(&hash, text);
+            },
+            .integer => |integer| {
+                number(&hash, 2);
+                number(&hash, @bitCast(integer));
+            },
+        } else number(&hash, 0); // absent ID is neither empty text nor zero
+        optional(&hash, literal_focus); // absent is distinct from explicit ""
+        put(&hash, store.dir);
+        optional(&hash, store.path);
+        number(&hash, @intFromBool(store.exists));
+        number(&hash, @intFromBool(store.defer_generated_title_only));
+        put(&hash, @tagName(store.origin));
+        number(&hash, @intFromBool(store.session.dirty));
+        number(&hash, @intFromBool(store.session.foreign_source));
+        optional(&hash, if (store.session.saved_hash) |*saved| saved else null);
+        // The existing native serializer includes the full session's
+        // identity, leaf, sequence, entries and original usage metadata.
+        // Its temporary allocations have NO fallback beyond this cap.
+        const storage = try a.alloc(u8, max_frontier_scratch);
+        defer a.free(storage);
+        defer @memset(storage, 0);
+        var bounded = std.heap.FixedBufferAllocator.init(storage);
+        const bytes = store.session.toJsonl(bounded.allocator()) catch return error.SummaryConfirmationFrontierLimit;
+        put(&hash, bytes);
+        var seal: [32]u8 = undefined;
+        hash.final(&seal);
+        return .{ .seal = seal };
+    }
+};
+
+/// One explicitly designated embedding submission, not a reusable host
+/// factory. Copies of approval share the SDK consumption state.
+pub const ScopedSubmission = struct {
+    approval: summary_attempt.OneShot,
+    binding: ManualSummaryBinding,
+};
+
 const ManualSource = union(enum) {
     host: ManualSummaryHost,
     factory: ManualSummaryFactory,
+    one_shot: summary_attempt.OneShot,
 
     fn open(self: ManualSource, a: Allocator, io: Io, control: *ManualSummaryControl) !ManualSummaryAttempt {
         return switch (self) {
             .host => |host| .{ .host = host },
             .factory => |factory| try factory.open(factory.context, a, io, control),
+            .one_shot => |approval| try approval.open(a, io, control),
         };
     }
 };
@@ -1295,8 +1373,35 @@ pub const Server = struct {
         return .{ .provider = self.provider, .id = id, .name = id, .api = self.live.agent_cfg.api };
     }
 
+    /// Capture locally on the serialized input owner at affirmation.
+    /// Never read a session while even an unjoined worker still owns it.
+    pub fn captureManualSummaryBinding(self: *const Server, a: Allocator, id: ?ManualSummaryRequestId, literal_focus: ?[]const u8, purpose: agent.compaction.summary_provider.Purpose) !ManualSummaryBinding {
+        if (self.worker != null or self.current != null or self.queue.busy()) return error.AgentBusy;
+        return ManualSummaryBinding.capture(a, self.store, self.entry_page_generation, id, literal_focus, purpose);
+    }
+
+    /// Transfer an already-affirmed one-shot into its exact input-owner
+    /// scope. A failure to capture also abandons the shared approval.
+    pub fn bindConfirmed(self: *const Server, approval: summary_attempt.OneShot, id: ?ManualSummaryRequestId, literal_focus: ?[]const u8, purpose: agent.compaction.summary_provider.Purpose) !ScopedSubmission {
+        errdefer approval.abandon();
+        return .{ .approval = approval, .binding = try self.captureManualSummaryBinding(self.live.gpa, id, literal_focus, purpose) };
+    }
+
+    /// No approval is stored on Server. Every exit, including parsing,
+    /// preflight, allocation, dispatch, or output failure, abandons the
+    /// shared one-shot; after a successful open this is an idempotent
+    /// no-op and cannot cancel or release the admitted lease.
+    pub fn lineConfirmed(self: *Server, text: []const u8, submission: ScopedSubmission) !bool {
+        defer submission.approval.abandon();
+        return self.lineScoped(text, &submission);
+    }
+
     /// Returns false only for an explicit quit.
     pub fn line(self: *Server, text: []const u8) !bool {
+        return self.lineScoped(text, null);
+    }
+
+    fn lineScoped(self: *Server, text: []const u8, scoped: ?*const ScopedSubmission) !bool {
         var scratch = std.heap.ArenaAllocator.init(self.live.gpa);
         defer scratch.deinit();
         const arena = scratch.allocator();
@@ -1307,6 +1412,10 @@ pub const Server = struct {
             return true;
         };
         if (obj == .object and obj.object.contains("method") and !obj.object.contains("type")) {
+            if (scoped != null) {
+                try req.fail(@errorName(error.SummaryConfirmationRequestMismatch));
+                return true;
+            }
             if (self.queue.busy() and self.current != null and self.current.?.manual != null)
                 return self.legacyWhileManual(arena, text, req);
             try self.join();
@@ -1327,6 +1436,10 @@ pub const Server = struct {
             try req.fail("expected type");
             return true;
         };
+        if (scoped != null and !eq(req.command, "compact")) {
+            try req.fail(@errorName(error.SummaryConfirmationRequestMismatch));
+            return true;
+        }
         if (eq(req.command, "quit") or eq(req.command, "exit")) {
             _ = self.cancelManualSummary();
             try self.join();
@@ -1334,7 +1447,7 @@ pub const Server = struct {
             return false;
         }
         if (self.worker != null and !self.queue.busy()) try self.join();
-        self.dispatch(arena, req, obj) catch |err| try req.fail(@errorName(err));
+        self.dispatch(arena, req, obj, scoped) catch |err| try req.fail(@errorName(err));
         return true;
     }
 
@@ -1396,7 +1509,7 @@ pub const Server = struct {
         return true;
     }
 
-    fn dispatch(self: *Server, arena: Allocator, req: Request, obj: Value) !void {
+    fn dispatch(self: *Server, arena: Allocator, req: Request, obj: Value, scoped: ?*const ScopedSubmission) !void {
         const cmd = req.command;
         const io = self.live.io;
         const running = self.worker != null;
@@ -1857,15 +1970,24 @@ pub const Server = struct {
             // A valid explicit strategy and a trusted host callback are both
             // required; never silently fall back after a requested summary fails.
             const mode = try ManualCompactionMode.parse(obj);
-            const async_source: ?ManualSource = if (mode == .provider and self.concurrent)
+            const async_source: ?ManualSource = if (scoped) |submission| blk: {
+                if (mode != .provider or !self.concurrent) return error.SummaryConfirmationRequestMismatch;
+                break :blk .{ .one_shot = submission.approval };
+            } else if (mode == .provider and self.concurrent)
                 if (self.manual_summary_factory) |factory| .{ .factory = factory } else if (self.manual_summary_host) |host| .{ .host = host } else null
             else
                 null;
             const summarizer = if (async_source == null) try manualCompactionProvider(obj, self.compaction_summary_provider) else null;
-            const focus = if (obj.object.get("customInstructions")) |item| switch (item) {
+            const literal_focus: ?[]const u8 = if (obj.object.get("customInstructions")) |item| switch (item) {
                 .string => item.string,
                 else => return error.ExpectedString,
-            } else "";
+            } else null;
+            const focus = literal_focus orelse "";
+            if (scoped) |submission| {
+                const current = try ManualSummaryBinding.capture(self.live.gpa, self.store, self.entry_page_generation, ManualSummaryRequestId.from(req.id), literal_focus, .compaction);
+                if (!std.mem.eql(u8, &current.seal, &submission.binding.seal))
+                    return error.SummaryConfirmationRequestMismatch;
+            }
             const before = try sess.branchEntries(arena);
             if (before.len <= 7) return error.SessionTooShort;
             const usage = try self.live.agent_cfg.contextUsage(arena, sess);
@@ -5799,13 +5921,13 @@ test "typed RPC one-shot affirmative summary confirmation rejects stale consumed
             notice.closed_receipt = receipt.observation;
         }
 
-        fn admit(self: *@This(), server: *Server, line: []const u8, drafts: Drafts, arena: Allocator, output: *Io.Writer.Allocating) !void {
+        fn admit(self: *@This(), server: *Server, line: []const u8, scoped: ScopedSubmission, drafts: Drafts, arena: Allocator, output: *Io.Writer.Allocating) !void {
             if (self.index > 0) {
                 self.ready.reset();
                 self.release.reset();
             }
             const offset = output.written().len;
-            try t.expect(try server.line(line));
+            try t.expect(try server.lineConfirmed(line, scoped));
             const duration: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5000), .clock = .awake } };
             const until = duration.toDeadline(self.io);
             while (!self.ready.isSet()) self.ready.waitTimeout(self.io, until) catch |err| switch (err) {
@@ -5838,12 +5960,12 @@ test "typed RPC one-shot affirmative summary confirmation rejects stale consumed
             try drafts.unchanged(&server.queue, arena);
         }
 
-        fn denied(self: *@This(), server: *Server, line: []const u8, why: []const u8, drafts: Drafts, arena: Allocator, output: *Io.Writer.Allocating) !void {
+        fn denied(self: *@This(), server: *Server, line: []const u8, scoped: ?ScopedSubmission, why: []const u8, drafts: Drafts, arena: Allocator, output: *Io.Writer.Allocating) !void {
             const offset = output.written().len;
             const before_raw = self.raw_calls.load(.acquire);
             const before_notice = self.notice_count;
             const before_close = self.close_count;
-            try t.expect(try server.line(line));
+            try t.expect(if (scoped) |submission| try server.lineConfirmed(line, submission) else try server.line(line));
             try t.expect(server.worker == null and server.current == null);
             try t.expectEqual(before_raw, self.raw_calls.load(.acquire));
             try t.expectEqual(before_notice, self.notice_count);
@@ -5950,35 +6072,25 @@ test "typed RPC one-shot affirmative summary confirmation rejects stale consumed
         const denied_line = "{\"id\":\"consent-denied\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}";
         {
             const intended = try owner.prepare(a, .compaction);
-            defer {
-                server.manual_summary_factory = null;
-                intended.deinit(a);
-            }
+            defer intended.deinit(a);
             const copied = try intended.affirm();
-            server.manual_summary_factory = copied;
-            try fake.denied(&server, "{\"id\":\"invalid-approved-a\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":true}", "ExpectedString", drafts, sa, &output);
-            // Regression: the old persistent factory is still affirmed
-            // after A's early refusal. B is a different request and must
-            // not be allowed to spend A's unused affirmative action.
-            server.manual_summary_factory = copied;
-            const offset = output.written().len;
-            fake.release.set(io);
-            try t.expect(try server.line("{\"id\":\"different-unapproved-b\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"different B focus\"}"));
-            try server.join();
+            const scope_a = try server.bindConfirmed(copied, .{ .string = "invalid-approved-a" }, "approved A focus", .compaction);
+            try fake.denied(&server, "{\"id\":\"invalid-approved-a\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":true}", scope_a, "ExpectedString", drafts, sa, &output);
+            // Regression: B is a different request and cannot spend A's
+            // rejected action. Even recreating a scope from a POINTER COPY
+            // of the original one-shot cannot resurrect consumed consent.
+            const unrelated = "{\"id\":\"different-unapproved-b\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"different B focus\"}";
+            try fake.denied(&server, unrelated, scope_a, "SummaryConfirmationRequestMismatch", drafts, sa, &output);
+            const scope_b = try server.bindConfirmed(copied, .{ .string = "different-unapproved-b" }, "different B focus", .compaction);
+            try fake.denied(&server, unrelated, scope_b, "SummaryConfirmationUsed", drafts, sa, &output);
             try t.expectEqual(@as(usize, 0), fake.raw_calls.load(.acquire));
             try t.expectEqual(@as(usize, 0), fake.notice_count);
             try t.expectEqual(@as(usize, 0), fake.close_count);
-            const rejection = try std.json.parseFromSliceLeaky(Value, sa, std.mem.trim(u8, output.written()[offset..], "\n\r"), .{});
-            try t.expectEqualStrings("SummaryConfirmationUsed", try str(rejection, "error"));
             try drafts.unchanged(&server.queue, sa);
-            fake.release.reset();
         }
         {
             const offer = try owner.prepare(a, .compaction);
-            defer {
-                server.manual_summary_factory = null;
-                offer.deinit(a);
-            }
+            defer offer.deinit(a);
             const detail = offer.details();
             try t.expectEqualStrings("fictional-consent-a", detail.physical_model_id);
             try t.expectEqualStrings(api, detail.api);
@@ -5988,23 +6100,22 @@ test "typed RPC one-shot affirmative summary confirmation rejects stale consumed
             try t.expect(try server.line("{\"id\":\"inert-confirmation-preview\",\"type\":\"get_compaction_preview\"}"));
             try t.expectEqual(@as(usize, 0), fake.raw_calls.load(.acquire));
             try t.expectEqual(@as(usize, 0), fake.notice_count);
-            server.manual_summary_factory = try offer.affirm();
-            try fake.admit(&server, "{\"id\":\"consent-initial\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}", drafts, sa, &output);
+            const approval = try offer.affirm();
+            const scoped = try server.bindConfirmed(approval, .{ .string = "consent-initial" }, null, .compaction);
+            const initial_line = "{\"id\":\"consent-initial\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}";
+            try fake.admit(&server, initial_line, scoped, drafts, sa, &output);
             try t.expect(fake.notices[0].outcome.? == .failed and fake.notices[0].outcome.?.failed == error.SummaryProviderRefused);
-            try fake.denied(&server, denied_line, "SummaryConfirmationUsed", drafts, sa, &output);
+            try fake.denied(&server, initial_line, scoped, "SummaryConfirmationUsed", drafts, sa, &output);
         }
         {
             const stale = try owner.prepare(a, .compaction);
-            defer {
-                server.manual_summary_factory = null;
-                stale.deinit(a);
-            }
-            server.manual_summary_factory = try stale.affirm();
+            defer stale.deinit(a);
+            const scoped = try server.bindConfirmed(try stale.affirm(), .{ .string = "consent-denied" }, null, .compaction);
             const before_switch = stale.details();
             // An outstanding affirmation cannot bypass the ordinary
             // pending-draft model switch gate. Claim only the test-owned
             // drafts after demonstrating exact preservation.
-            try fake.denied(&server, "{\"id\":\"confirmed-pending-switch\",\"type\":\"set_model\",\"provider\":\"openai\",\"modelId\":\"fictional-consent-b\"}", "PendingMessages", drafts, sa, &output);
+            try fake.denied(&server, "{\"id\":\"confirmed-pending-switch\",\"type\":\"set_model\",\"provider\":\"openai\",\"modelId\":\"fictional-consent-b\"}", null, "PendingMessages", drafts, sa, &output);
             try t.expectEqual(before_switch.model_revision, live.summary_selection_revision.?);
             try Drafts.take(&server.queue, picture.items.items[0]);
             try t.expect(try server.line("{\"id\":\"confirmed-switch-b\",\"type\":\"set_model\",\"provider\":\"openai\",\"modelId\":\"fictional-consent-b\"}"));
@@ -6021,35 +6132,30 @@ test "typed RPC one-shot affirmative summary confirmation rejects stale consumed
             try t.expectEqualStrings(stale.details().physical_model_id, physical);
             try t.expectEqual(@as(?usize, 16), effective_output);
             drafts = try Drafts.seed(&server.queue, sa, picture.items.items);
-            try fake.denied(&server, denied_line, "StaleSummaryConfirmation", drafts, sa, &output);
-            try fake.denied(&server, denied_line, "SummaryConfirmationUsed", drafts, sa, &output);
+            try fake.denied(&server, denied_line, scoped, "StaleSummaryConfirmation", drafts, sa, &output);
+            try fake.denied(&server, denied_line, scoped, "SummaryConfirmationUsed", drafts, sa, &output);
         }
         {
             const stale = try owner.prepare(a, .compaction);
-            defer {
-                server.manual_summary_factory = null;
-                stale.deinit(a);
-            }
-            server.manual_summary_factory = try stale.affirm();
+            defer stale.deinit(a);
+            const scoped = try server.bindConfirmed(try stale.affirm(), .{ .string = "consent-denied" }, null, .compaction);
             const old_grant_generation = stale.details().grant_generation;
             try owner.revoke();
             try t.expectError(error.SummaryProviderUnavailable, owner.prepare(a, .compaction));
             try owner.replaceGrant(grant);
             try t.expectEqual(old_grant_generation + 2, owner.grant_generation);
-            try fake.denied(&server, denied_line, "StaleSummaryConfirmation", drafts, sa, &output);
-            try fake.denied(&server, denied_line, "SummaryConfirmationUsed", drafts, sa, &output);
+            try fake.denied(&server, denied_line, scoped, "StaleSummaryConfirmation", drafts, sa, &output);
+            try fake.denied(&server, denied_line, scoped, "SummaryConfirmationUsed", drafts, sa, &output);
         }
         {
             const wrong = try owner.prepare(a, .branch);
-            defer {
-                server.manual_summary_factory = null;
-                wrong.deinit(a);
-            }
-            server.manual_summary_factory = try wrong.affirm();
+            defer wrong.deinit(a);
+            const scoped = try server.bindConfirmed(try wrong.affirm(), .{ .integer = 333 }, null, .compaction);
+            const wrong_line = "{\"id\":333,\"type\":\"compact\",\"summaryStrategy\":\"provider\"}";
             fake.index = 1;
-            try fake.admit(&server, "{\"id\":333,\"type\":\"compact\",\"summaryStrategy\":\"provider\"}", drafts, sa, &output);
+            try fake.admit(&server, wrong_line, scoped, drafts, sa, &output);
             try t.expect(fake.notices[1].outcome.? == .failed and fake.notices[1].outcome.?.failed == error.SummaryConsentPurposeMismatch);
-            try fake.denied(&server, denied_line, "SummaryConfirmationUsed", drafts, sa, &output);
+            try fake.denied(&server, wrong_line, scoped, "SummaryConfirmationUsed", drafts, sa, &output);
         }
         const memory_after_denials = try store.session.toJsonl(a);
         defer a.free(memory_after_denials);
@@ -6066,20 +6172,18 @@ test "typed RPC one-shot affirmative summary confirmation rejects stale consumed
         drafts = try Drafts.seed(&server.queue, sa, picture.items.items);
         {
             const fresh = try owner.prepare(a, .compaction);
-            defer {
-                server.manual_summary_factory = null;
-                fresh.deinit(a);
-            }
+            defer fresh.deinit(a);
             const details = fresh.details();
             try t.expectEqualStrings("fictional-consent-b", details.physical_model_id);
             try t.expectEqualStrings(api, details.api);
             try t.expectEqual(@as(usize, 9), details.output_tokens);
             try t.expectEqual(@as(usize, 2000), details.input_bytes);
             try t.expectEqual(live.summary_selection_revision.?, details.model_revision);
-            server.manual_summary_factory = try fresh.affirm();
+            const approval = try fresh.affirm();
             try t.expectError(error.SummaryConfirmationUsed, fresh.affirm());
+            const scoped = try server.bindConfirmed(approval, .{ .string = "consent-fresh" }, null, .compaction);
             fake.index = 2;
-            try fake.admit(&server, "{\"id\":\"consent-fresh\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}", drafts, sa, &output);
+            try fake.admit(&server, "{\"id\":\"consent-fresh\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}", scoped, drafts, sa, &output);
             try t.expect(fake.notices[2].outcome.? == .applied);
             var persisted = try session.Session.load(a, io, path);
             defer persisted.deinit();
@@ -6096,7 +6200,8 @@ test "typed RPC one-shot affirmative summary confirmation rejects stale consumed
             try store.save(io);
             const before_reuse = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
             defer a.free(before_reuse);
-            try fake.denied(&server, denied_line, "SummaryConfirmationUsed", drafts, sa, &output);
+            const reused = try server.bindConfirmed(approval, .{ .string = "consent-denied" }, null, .compaction);
+            try fake.denied(&server, denied_line, reused, "SummaryConfirmationUsed", drafts, sa, &output);
             const after_reuse = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
             defer a.free(after_reuse);
             try t.expectEqualStrings(before_reuse, after_reuse);
