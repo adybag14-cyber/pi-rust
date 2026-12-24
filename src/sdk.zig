@@ -7087,6 +7087,7 @@ test "SDK rejected or canceled typed steering restores the prior saved tool pair
         prior: ?OriginalUsageEvidence = null,
         next_seq: u64 = 0,
         selected: ?agent.session.Session.OriginalUsageCursor = null,
+        checkpoint_bytes: ?[]u8 = null,
 
         fn event(raw: ?*anyopaque, value: Event) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
@@ -7095,8 +7096,19 @@ test "SDK rejected or canceled typed steering restores the prior saved tool pair
                 self.stage() catch {
                     self.clean = false;
                 };
-            } else if (value.kind == .user and self.cancel and std.mem.eql(u8, value.text, "mixed steering draft")) {
-                self.canceled = self.owner.abort();
+            } else if (value.kind == .user and std.mem.eql(u8, value.text, "mixed steering draft")) {
+                // The preceding complete tool batch has actually saved.
+                // Capture its durable bytes before this claimed input is
+                // canceled or refused, not the later live ID frontier.
+                if (self.checkpoint_bytes != null) {
+                    self.clean = false;
+                    return;
+                }
+                self.checkpoint_bytes = Io.Dir.cwd().readFileAlloc(t.io, self.owner.store.path.?, a, .limited(64 * 1024)) catch {
+                    self.clean = false;
+                    return;
+                };
+                if (self.cancel) self.canceled = self.owner.abort();
             } else if (value.kind == .tool_result) {
                 self.tool_results += 1;
                 if (!value.is_error) self.clean = false;
@@ -7143,9 +7155,10 @@ test "SDK rejected or canceled typed steering restores the prior saved tool pair
         var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "typed-steering-rejected", .cwd = directory, .directory = directory, .stream = false, .steering_mode = .all });
         defer live.deinit();
         var witness: Witness = .{ .owner = &live, .cancel = cancel };
+        defer if (witness.checkpoint_bytes) |bytes| a.free(bytes);
         const result = live.promptInputWithTypedQueuedCustomMessages(.{ .text = "prior tool request" }, .{ .context = &witness, .receive = Witness.event }, .{ .context = &witness, .receive = Witness.receipt });
         if (cancel) try t.expectError(error.Aborted, result) else try t.expectError(error.ProviderUnavailable, result);
-        try t.expect(witness.clean and witness.canceled == cancel and witness.pairs == 0 and witness.tool_results == 2 and witness.prior != null and witness.selected != null);
+        try t.expect(witness.clean and witness.canceled == cancel and witness.pairs == 0 and witness.tool_results == 2 and witness.prior != null and witness.selected != null and witness.checkpoint_bytes != null);
         try t.expectEqual(@as(usize, if (cancel) 1 else 2), mock.index);
         const stored = &live.store.session;
         try t.expectEqual(@as(usize, 4), stored.entries.items.len);
@@ -7154,25 +7167,41 @@ test "SDK rejected or canceled typed steering restores the prior saved tool pair
         try t.expectEqualStrings("old-a", stored.entries.items[2].tool_call_id.?);
         try t.expectEqualStrings("tool", stored.entries.items[3].role);
         try t.expectEqualStrings("old-b", stored.entries.items[3].tool_call_id.?);
+        try t.expectEqualStrings("m4", stored.entries.items[3].id);
         try t.expectEqualStrings(stored.entries.items[3].id, stored.lastEntryId().?);
+        try t.expectEqual(@as(u64, 5), witness.next_seq);
         try t.expectEqual(witness.next_seq + 3, stored.next_seq);
+        try t.expectEqual(@as(u64, 8), stored.next_seq);
         try t.expectEqualDeep(witness.prior.?, try live.originalActiveUsageEvidence());
         try t.expectEqualDeep(witness.selected.?, try stored.originalActiveCursor());
         try t.expect(!stored.dirty and !live.running and !live.queue.typed_steering_enabled and !live.queue.typed_follow_up_enabled);
         try t.expectEqual(@as(usize, if (cancel) 0 else 1), live.pending());
         try t.expectEqual(live.pending(), live.queue.count());
-        const saved = try stored.toJsonl(a);
-        defer a.free(saved);
         const raw = try Io.Dir.cwd().readFileAlloc(t.io, live.store.path.?, a, .limited(64 * 1024));
         defer a.free(raw);
-        try t.expectEqualStrings(saved, raw);
+        try t.expectEqualStrings(witness.checkpoint_bytes.?, raw);
+        var durable = try agent.session.Session.load(a, t.io, live.store.path.?);
+        defer durable.deinit();
+        try t.expectEqual(@as(usize, 4), durable.entries.items.len);
+        try t.expectEqual(@as(u64, 5), durable.next_seq);
+        try t.expectEqualStrings("m4", durable.lastEntryId().?);
+        try t.expectEqualStrings("typed-steering-rejected", stored.id);
+        try t.expectEqualStrings(stored.id, durable.id);
+        for (stored.entries.items, durable.entries.items) |current, saved| {
+            try t.expectEqualStrings(current.id, saved.id);
+            try t.expectEqualStrings(current.role, saved.role);
+            try t.expectEqualStrings(current.content, saved.content);
+            try t.expectEqualDeep(current.usage, saved.usage);
+        }
         if (!cancel) try live.clearQueue();
         const recovery_id = stored.next_seq;
+        try t.expectEqual(@as(u64, 8), recovery_id);
         var recovery = try live.prompt("ordinary recovery", null);
         defer recovery.deinit(a);
         try t.expectEqualStrings("recovered", recovery.final_text);
         var id: [32]u8 = undefined;
         try t.expectEqualStrings(try std.fmt.bufPrint(&id, "m{d}", .{recovery_id}), stored.entries.items[4].id);
+        try t.expectEqualStrings("m8", stored.entries.items[4].id);
         try t.expectEqual(@as(usize, 6), stored.entries.items.len);
         try t.expect(witness.pairs == 0);
     }
