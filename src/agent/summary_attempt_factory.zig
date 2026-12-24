@@ -74,6 +74,15 @@ pub const FixtureFactory = struct {
     pub fn cancellation(lease: attempt.Attempt) model.Cancellation {
         return .{ .context = lease.context, .check = State.cancelWaiting };
     }
+
+    /// The typed RPC fixture borrows its still-owned lease solely to check
+    /// that decoding has finished and the fictional client is really
+    /// blocked. This observes the wait event without requesting cancellation
+    /// or reading the worker-owned decoder/receipt.
+    pub fn waiting(lease: attempt.Attempt) bool {
+        const state: *const State = @ptrCast(@alignCast(lease.context.?));
+        return @atomicLoad(Io.Event, &state.blocked, .acquire) == .waiting;
+    }
 };
 
 const State = struct {
