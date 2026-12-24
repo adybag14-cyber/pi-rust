@@ -139,8 +139,9 @@ pub fn readWithPickerKeys(a: Allocator, reader: *Io.Reader, io: ?Io, width: usiz
     return readField(a, reader, io, width, original, aliases, null);
 }
 
-/// Only an ordinary owned tree can pass its already admitted bounded Escape
-/// timeout. Shared rename and summary fields continue using read above.
+/// Only an ordinary owned tree label or its internal summary instructions
+/// can pass the already admitted bounded Escape timeout and selector aliases.
+/// Shared rename and other literal fields continue using read above.
 pub fn readOwnedTree(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, original: []const u8, aliases: *const keymap.PickerMoveBindings, escape_timeout_ms: ?u16) !Result {
     return readField(a, reader, io, width, original, aliases, escape_timeout_ms);
 }

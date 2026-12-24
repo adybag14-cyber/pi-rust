@@ -210,6 +210,7 @@ const Menu = struct {
     fork_newest_matching: bool = false,
     fork_escape_timeout_ms: ?u16 = null,
     tree_escape_timeout_ms: ?u16 = null,
+    summary_question_escape_timeout_ms: ?u16 = null,
     tree_copy: ?TreeCopyGesture = null,
     picker_moves: keymap.PickerMoveBindings = .{},
     transcript_moves: ?keymap.TranscriptBindings = null,
@@ -1640,7 +1641,7 @@ const Menu = struct {
                 0x15 => self.changeQueryLength(0),
                 8, 127 => self.changeQueryLength(@import("grapheme.zig").previous(self.query[0..self.len], self.len)),
                 0x1b, '\t', 0x10, 0x0e => {
-                    const escape_timeout = if (self.tree_escape_timeout_ms != null) self.tree_escape_timeout_ms else self.fork_escape_timeout_ms;
+                    const escape_timeout = if (self.tree_escape_timeout_ms != null) self.tree_escape_timeout_ms else if (self.summary_question_escape_timeout_ms != null) self.summary_question_escape_timeout_ms else self.fork_escape_timeout_ms;
                     if (b == 0x1b) if (escape_timeout) |timeout_ms| {
                         if (io) |channel| switch (try tty.waitOwnedForkEscapeByte(reader, channel, timeout_ms)) {
                             .expired => {
@@ -2242,11 +2243,11 @@ test "owned tree Ctrl+B and Ctrl+F page using effective editor actions and retai
 }
 
 pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys) !?usize {
-    return selectMenuImpl(a, io, reader, title, labels, initial, layout, bindings, null, false, null);
+    return selectMenuImpl(a, io, reader, title, labels, initial, layout, bindings, null, false, null, null);
 }
 
 pub fn selectForkMenuWithEscapeTimeout(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, moves: keymap.PickerMoveBindings, timeout_ms: ?u16, cancelled: ?*bool) !?usize {
-    return selectMenuImpl(a, io, reader, title, labels, initial, .flat, .{ .moves = moves }, cancelled, true, timeout_ms);
+    return selectMenuImpl(a, io, reader, title, labels, initial, .flat, .{ .moves = moves }, cancelled, true, timeout_ms, null);
 }
 
 pub const OwnedPickerExit = union(enum) {
@@ -2265,12 +2266,22 @@ pub fn selectMenuWithOwnedCancel(a: Allocator, io: Io, reader: *Io.Reader, title
     if (bindings.transcript != null or bindings.startup_save != null or bindings.editable_saved != null)
         return error.InvalidPickerSelection;
     var cancelled = false;
-    if (try selectMenuImpl(a, io, reader, title, labels, initial, layout, bindings, &cancelled, false, null)) |choice|
+    if (try selectMenuImpl(a, io, reader, title, labels, initial, layout, bindings, &cancelled, false, null, null)) |choice|
         return .{ .selected = choice };
     return if (cancelled) .cancelled else .closed;
 }
 
-fn selectMenuImpl(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys, cancelled: ?*bool, fork_newest_matching: bool, fork_escape_timeout_ms: ?u16) !?usize {
+/// The ordinary owned tree's internal summary question is the only flat
+/// picker with this standalone-Escape cancellation path. Other flat menus,
+/// parked pickers and the existing fork route keep their previous semantics.
+pub fn selectOwnedBranchSummaryQuestion(a: Allocator, io: Io, reader: *Io.Reader, moves: keymap.PickerMoveBindings, timeout_ms: ?u16, cancelled: *bool) !?usize {
+    cancelled.* = false;
+    return selectMenuImpl(a, io, reader, "Summarize branch? (configured callback)", &.{
+        "No summary", "Summarize", "Summarize with custom prompt",
+    }, 0, .flat, .{ .moves = moves }, cancelled, false, null, timeout_ms);
+}
+
+fn selectMenuImpl(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys, cancelled: ?*bool, fork_newest_matching: bool, fork_escape_timeout_ms: ?u16, summary_question_escape_timeout_ms: ?u16) !?usize {
     if (bindings.startup_save) |save| {
         const expected: keymap.StartupSave = switch (layout) {
             .model_select, .models => .@"app.models.save",
@@ -2398,6 +2409,7 @@ fn selectMenuImpl(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
         .fork_newest_matching = fork_newest_matching,
         .fork_escape_timeout_ms = fork_escape_timeout_ms,
         .tree_escape_timeout_ms = if (tree != null and bindings.owned_tree_all_toggle and cancelled == null) bindings.tree_escape_timeout_ms else null,
+        .summary_question_escape_timeout_ms = summary_question_escape_timeout_ms,
         .tree_copy = bindings.tree_copy,
         .can_thread = layout == .saved and layout.saved.can_thread,
         .initial_threaded = layout == .saved and layout.saved.can_thread,

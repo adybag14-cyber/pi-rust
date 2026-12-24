@@ -763,9 +763,10 @@ const BranchSummaryChoice = union(enum) {
 const BranchSummarySelection = enum { closed, back, plain, generate, custom };
 const BranchSummaryInstructions = union(enum) { closed, retry, value: []const u8 };
 
-fn readBranchSummaryInstructions(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize) !BranchSummaryInstructions {
-    const field = @import("../tui/label_field.zig");
-    const answer = field.read(a, reader, io, width, "") catch |err| switch (err) {
+const summary_instruction_field = @import("../tui/label_field.zig");
+
+fn branchInstructionsResult(result: anyerror!summary_instruction_field.Result) !BranchSummaryInstructions {
+    const answer = result catch |err| switch (err) {
         error.EndOfStream => return .closed,
         else => return err,
     };
@@ -773,6 +774,14 @@ fn readBranchSummaryInstructions(a: Allocator, reader: *Io.Reader, io: ?Io, widt
         .cancelled, .rejected, .unchanged => .retry,
         .value => |text| .{ .value = text },
     };
+}
+
+fn readBranchSummaryInstructions(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize) !BranchSummaryInstructions {
+    return branchInstructionsResult(summary_instruction_field.read(a, reader, io, width, ""));
+}
+
+fn readOwnedBranchSummaryInstructions(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, moves: *const PickerMoveBindings, timeout_ms: ?u16) !BranchSummaryInstructions {
+    return branchInstructionsResult(summary_instruction_field.readOwnedTree(a, reader, io, width, "", moves, timeout_ms));
 }
 
 // Separately model the prompt transition: cancelling custom instructions
@@ -798,9 +807,10 @@ const BranchSummaryUI = struct {
 
     fn choose(self: BranchSummaryUI) !BranchSummarySelection {
         var cancelled = false;
-        const selected = try selectFlatTracked(self.ctx, self.reader, "Summarize branch? (configured callback)", &.{
-            "No summary", "Summarize", "Summarize with custom prompt",
-        }, 0, .blocked_question, &cancelled);
+        const status = self.ctx.program_status;
+        if (status) |active| active.report(.blocked_question);
+        const outcome = picker.selectOwnedBranchSummaryQuestion(self.ctx.gpa, self.ctx.io, self.reader, profileMoves(self.ctx), self.ctx.owned_tree_escape_timeout_ms, &cancelled);
+        const selected = try settlePickerStatus(status, outcome);
         if (cancelled) return .back;
         return switch (selected orelse return .closed) {
             0 => .plain,
@@ -819,10 +829,12 @@ const BranchSummaryUI = struct {
 
     fn paintCustom(self: BranchSummaryUI) !void {
         try render.printLine(self.ctx.io, "Custom summarization instructions (256 bytes max; Ctrl+C cancels)");
+        if (self.ctx.owned_tree_escape_timeout_ms != null) try render.printLine(self.ctx.io, "Esc cancels; configured selection F keys save or cancel.");
     }
 
     fn readCustom(self: BranchSummaryUI, width: usize) !BranchSummaryInstructions {
-        return readBranchSummaryInstructions(self.a, self.reader, self.ctx.io, width);
+        const moves = profileMoves(self.ctx);
+        return readOwnedBranchSummaryInstructions(self.a, self.reader, self.ctx.io, width, &moves, self.ctx.owned_tree_escape_timeout_ms);
     }
 };
 
