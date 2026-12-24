@@ -709,7 +709,21 @@ fn parseMarkdownDenialsWithBang(a: Allocator, value: std.json.Value, comptime sk
             if (!matched) return invalid;
             continue;
         }
-        const literal = if (skill) try packages.literalSkillMember(path) else try packages.literalPromptMember(path);
+        const literal = if (skill) packages.literalSkillMember(path) catch |err| {
+            // Prefer the existing literal-file lane, even for a .md-named
+            // directory spelling. Only its old invalid-path case may map
+            // a held minus parent to one explicitly retained SKILL.md.
+            if (item.string[0] != '-' or bang == null) return err;
+            const parent = literalInstalledSkillExclusion(path) catch return err;
+            if (!std.mem.eql(u8, spelling, parent) or std.mem.indexOfScalar(u8, parent, '/') == null) return err;
+            const inherited = try bang.?.inherited();
+            if (inherited.len > max) return invalid;
+            const marker = (try installedSkillMarkerParent(inherited, parent)) orelse return err;
+            // The loader receives only the exact marker file, never a
+            // directory, and detects overlapping denials on that identity.
+            try appendMarkdownDenial(&normalized, &count, inherited[marker], skill);
+            continue;
+        } else try packages.literalPromptMember(path);
         if (!std.mem.eql(u8, spelling, literal)) return invalid;
         if (item.string[0] == '!') {
             // The bounded bang lane requires a slash after normalization.
