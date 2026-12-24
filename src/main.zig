@@ -140,8 +140,10 @@ fn start(init: std.process.Init) !void {
     }
 
     if (cli.migrate_source) |input| {
-        if (cli.mode == .json and cli.migrate_output != null) return error.ExpectedMigrationArguments;
-        const info = if (cli.migrate_output) |output|
+        if (cli.mode == .json and (cli.migrate_output != null or cli.migrate_backup != null)) return error.ExpectedMigrationArguments;
+        const info = if (cli.migrate_backup) |backup|
+            try coding.pi_archive.migrateInPlace(gpa, io, input, backup, cli.migrate_expected_sha256 orelse return error.ExpectedMigrationArguments)
+        else if (cli.migrate_output) |output|
             try coding.pi_archive.migrateCopy(gpa, io, input, output)
         else
             try coding.pi_archive.validateNamedMigration(gpa, io, input);
@@ -156,7 +158,9 @@ fn start(init: std.process.Init) !void {
             try tui.render.writeAll(io, report);
             return tui.render.writeAll(io, "\n");
         }
-        const action = if (cli.migrate_output == null) "validated" else "wrote new copy";
+        const action = if (cli.migrate_backup != null)
+            if (info.original_version == 3) "already current; unchanged" else "migrated in place; verified backup retained"
+        else if (cli.migrate_output == null) "validated" else "wrote new copy";
         const unit = if (info.entries == 1) "entry" else "entries";
         return tui.render.printLine(io, try std.fmt.allocPrint(arena, "Pi session v{d} -> v3: {d} {s}; {s}", .{ info.original_version, info.entries, unit, action }));
     }
