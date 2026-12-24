@@ -2592,6 +2592,373 @@ test "held registered literal bang file exclusions precede package probes across
     try t.expectEqual(@as(usize, 0), Probe.total);
 }
 
+test "held registered force restores keep precedence and deny unlisted members across startup and reload" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    const resources = @import("resources.zig");
+    const packages = @import("packages.zig");
+    const keys = @import("../tui/keys.zig");
+
+    tui_render.setSilent(true);
+    defer tui_render.setSilent(false);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    const bundle = "m04-held-force-restore";
+    const root = "work/.pi/" ++ bundle;
+    const skill_pick = "skills/restore-pick-skill.md";
+    const skill_keep = "skills/restore-keep-skill.md";
+    const skill_drop = "skills/restore-denied-skill.md";
+    const skill_other = "skills/restore-unlisted-skill.md";
+    const prompt_pick = "prompts/restore-pick-prompt.md";
+    const prompt_keep = "prompts/restore-keep-prompt.md";
+    const prompt_drop = "prompts/restore-denied-prompt.md";
+    const prompt_other = "prompts/restore-unlisted-prompt.md";
+    const palette_pick = "palettes/restore-pick-color.json";
+    const palette_keep = "palettes/restore-keep-color.json";
+    const palette_drop = "palettes/restore-denied-color.json";
+    const palette_other = "palettes/restore-unlisted-color.json";
+    const policy_path = "work/.pi/settings.json";
+    const owner_path = "profile/settings.json";
+    const binding_path = "profile/keybindings.json";
+    const registry_path = "work/.pi/packages.json";
+    const Selector = struct {
+        source: []const u8 = "./" ++ bundle,
+        skills: []const []const u8,
+        prompts: []const []const u8,
+        themes: []const []const u8,
+    };
+    const Fixture = struct {
+        fn write(dir: Io.Dir, path: []const u8, bytes: []const u8) !void {
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = bytes });
+        }
+
+        fn policy(alloc: std.mem.Allocator, dir: Io.Dir, entry: Selector) !void {
+            const raw = try std.json.Stringify.valueAlloc(alloc, .{ .packages = [_]Selector{entry} }, .{});
+            try write(dir, policy_path, raw);
+        }
+
+        fn body(alloc: std.mem.Allocator, snap: *const resources.Snapshot, command: []const u8, expected: []const u8) !void {
+            const expanded = (try snap.expand(alloc, command, "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expect(std.mem.indexOf(u8, expanded, expected) != null);
+        }
+
+        fn absent(snap: *const resources.Snapshot, command: []const u8) !void {
+            if (std.mem.startsWith(u8, command, "/skill:")) {
+                try t.expectError(error.UnknownSkill, snap.expand(t.allocator, command, "offline", "fixture"));
+            } else {
+                const expanded = try snap.expand(t.allocator, command, "offline", "fixture");
+                defer if (expanded) |value| t.allocator.free(value);
+                try t.expect(expanded == null);
+            }
+            for (snap.commands) |item| try t.expect(!std.mem.eql(u8, item.name, command[1..]));
+        }
+
+        fn absentDenied(snap: *const resources.Snapshot, palettes: *theme.Snapshot) !void {
+            for ([_][]const u8{ "/skill:restore-denied-skill", "/skill:restore-unlisted-skill", "/restore-denied-prompt", "/restore-unlisted-prompt" }) |command|
+                try absent(snap, command);
+            try t.expectError(error.UnknownTheme, palettes.registry.select("restore-denied-color"));
+            try t.expectError(error.UnknownTheme, palettes.registry.select("restore-unlisted-color"));
+        }
+    };
+    const Probe = struct {
+        threadlocal var block_all = false;
+        threadlocal var attempted: usize = 0;
+        threadlocal var keep: usize = 0;
+        threadlocal var restored: usize = 0;
+        threadlocal var denied: usize = 0;
+        threadlocal var markdown: usize = 0;
+
+        fn reset(all: bool) void {
+            block_all = all;
+            attempted = 0;
+            keep = 0;
+            restored = 0;
+            denied = 0;
+            markdown = 0;
+        }
+
+        fn refuses(path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            const retained = std.mem.startsWith(u8, leaf, "restore-keep-");
+            const picked = std.mem.startsWith(u8, leaf, "restore-pick-");
+            const blocked = std.mem.startsWith(u8, leaf, "restore-denied-") or std.mem.startsWith(u8, leaf, "restore-unlisted-");
+            if (retained) keep += 1;
+            if (picked) restored += 1;
+            if (blocked) denied += 1;
+            if ((retained or picked or blocked) and std.mem.endsWith(u8, leaf, ".md")) markdown += 1;
+            if (retained or picked or blocked or std.mem.eql(u8, leaf, bundle) or std.mem.eql(u8, leaf, "package.json")) {
+                attempted += 1;
+                return block_all or blocked;
+            }
+            return false;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (refuses(path)) return error.AccessDenied;
+            return t.io.vtable.dirStatFile(userdata, dir, path, flags);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (refuses(path)) return error.AccessDenied;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, flags);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (refuses(path)) return error.AccessDenied;
+            return t.io.vtable.dirOpenFile(userdata, dir, path, flags);
+        }
+    };
+
+    try tmp.dir.createDirPath(plain, root ++ "/skills");
+    try tmp.dir.createDirPath(plain, root ++ "/prompts");
+    try tmp.dir.createDirPath(plain, root ++ "/palettes");
+    try tmp.dir.createDirPath(plain, "profile");
+    const manifest = try std.json.Stringify.valueAlloc(a, .{
+        .name = "installed-force-restore",
+        .pi = .{
+            .skills = [_][]const u8{ skill_pick, skill_keep, skill_drop, skill_other },
+            .prompts = [_][]const u8{ prompt_pick, prompt_keep, prompt_drop, prompt_other },
+            .themes = [_][]const u8{ palette_pick, palette_keep, palette_drop, palette_other },
+        },
+    }, .{});
+    try Fixture.write(tmp.dir, root ++ "/package.json", manifest);
+    try Fixture.write(tmp.dir, root ++ "/" ++ skill_keep, "---\nname: restore-keep-skill\n---\nKeep fictional skill.");
+    try Fixture.write(tmp.dir, root ++ "/" ++ skill_pick, "---\nname: restore-pick-skill\n---\nRestored fictional skill.");
+    try Fixture.write(tmp.dir, root ++ "/" ++ prompt_keep, "Keep fictional prompt.");
+    try Fixture.write(tmp.dir, root ++ "/" ++ prompt_pick, "Restored fictional prompt.");
+    try Fixture.write(tmp.dir, root ++ "/" ++ palette_keep, "{\"name\":\"restore-keep-color\",\"colors\":{\"accent\":9}}");
+    try Fixture.write(tmp.dir, root ++ "/" ++ palette_pick, "{\"name\":\"restore-pick-color\",\"colors\":{\"accent\":42}}");
+    for ([_][]const u8{ skill_drop, skill_other, prompt_drop, prompt_other, palette_drop, palette_other }) |leaf| {
+        try Fixture.write(tmp.dir, try std.fmt.allocPrint(a, "{s}/{s}", .{ root, leaf }), "\xff");
+    }
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const key_path = try std.fs.path.join(a, &.{ profile, "keybindings.json" });
+    const row: packages.Package = .{ .name = "installed-force-restore", .path = try tmp.dir.realPathFileAlloc(plain, root, a) };
+    const registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{row}, .{ .emit_null_optional_fields = false });
+    try Fixture.write(tmp.dir, registry_path, registry);
+    const retained: Selector = .{
+        .skills = &.{ skill_pick, skill_keep, skill_drop, "!" ++ skill_pick, "+" ++ skill_pick, "+" ++ skill_drop, "-" ++ skill_drop },
+        .prompts = &.{ prompt_pick, prompt_keep, prompt_drop, "!" ++ prompt_pick, "+" ++ prompt_pick, "+" ++ prompt_drop, "-" ++ prompt_drop },
+        .themes = &.{ palette_pick, palette_keep, palette_drop, "!" ++ palette_pick, "+" ++ palette_pick, "+" ++ palette_drop, "-" ++ palette_drop },
+    };
+    const reversed: Selector = .{
+        .skills = &.{ "-" ++ skill_drop, "+" ++ skill_pick, skill_pick, "!" ++ skill_pick, skill_keep, "+" ++ skill_drop, skill_drop },
+        .prompts = &.{ "-" ++ prompt_drop, "+" ++ prompt_pick, prompt_pick, "!" ++ prompt_pick, prompt_keep, "+" ++ prompt_drop, prompt_drop },
+        .themes = &.{ "-" ++ palette_drop, "+" ++ palette_pick, palette_pick, "!" ++ palette_pick, palette_keep, "+" ++ palette_drop, palette_drop },
+    };
+
+    try Fixture.write(tmp.dir, owner_path, "{\"autocompleteMaxVisible\":5}");
+    try Fixture.write(tmp.dir, binding_path, "{\"app.message.copy\":\"f6\"}");
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "Fictional first system.");
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenDir = Probe.openDir;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    const resource_opts: resources.Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .project_package_member_filters = true,
+        .project_package_palette_filters = true,
+        .no_default_append_system_prompt = true,
+    };
+    const theme_opts: theme.Snapshot.Options = .{
+        .agent_dir = profile,
+        .project_dir = cwd,
+        .paths = &.{},
+        .disabled = false,
+        .package_themes = true,
+        .project_package_palette_filters = true,
+    };
+    // Even a manifest-declared file cannot be introduced by '+' without
+    // the same explicit selected positive. Initial startup refuses before
+    // the registered package root, manifest or any member can be probed.
+    var invalid = retained;
+    invalid.prompts = &.{ prompt_keep, "+" ++ prompt_other };
+    try Fixture.policy(a, tmp.dir, invalid);
+    Probe.reset(true);
+    defer Probe.reset(false);
+    try t.expectError(error.InvalidPackagePromptPath, resources.Snapshot.load(gpa, io, cwd, profile, resource_opts));
+    try t.expectEqual(@as(usize, 0), Probe.attempted);
+    invalid = retained;
+    invalid.themes = &.{ palette_keep, "+" ++ palette_other };
+    try Fixture.policy(a, tmp.dir, invalid);
+    try t.expectError(error.InvalidPackagePalettePath, theme.Snapshot.init(gpa, io, theme_opts));
+    try t.expectEqual(@as(usize, 0), Probe.attempted);
+
+    try Fixture.policy(a, tmp.dir, retained);
+    Probe.reset(false);
+    var snapshot = try resources.Snapshot.load(gpa, io, cwd, profile, resource_opts);
+    defer snapshot.deinit();
+    var themes = try theme.Snapshot.init(gpa, io, theme_opts);
+    defer themes.deinit();
+    defer tui_render.setPalette(.{});
+    try Fixture.body(a, &snapshot, "/skill:restore-pick-skill", "Restored fictional skill.");
+    try Fixture.body(a, &snapshot, "/restore-pick-prompt", "Restored fictional prompt.");
+    try Fixture.body(a, &snapshot, "/skill:restore-keep-skill", "Keep fictional skill.");
+    try Fixture.body(a, &snapshot, "/restore-keep-prompt", "Keep fictional prompt.");
+    try Fixture.absentDenied(&snapshot, &themes);
+    try themes.selectExplicitCli("restore-pick-color");
+    try t.expectEqualStrings("\x1b[38;5;42m", themes.registry.get().accent);
+    try t.expect(Probe.restored >= 3 and Probe.keep >= 3 and Probe.attempted > 0);
+    try t.expectEqual(@as(usize, 0), Probe.denied);
+
+    var presentation = try settings_mod.LocalPresentation.stage(gpa, io, profile);
+    const binding_source: keys.Source = .{ .profile = key_path };
+    var bindings = try binding_source.load(gpa, io);
+    var sess = try session_mod.Session.init(gpa, "installed-force-restore-reload", cwd);
+    defer sess.deinit();
+    var model: ?[]const u8 = null;
+    var provider: ?[]const u8 = null;
+    var model_owned = false;
+    var owned_system: ?[]u8 = try snapshot.systemPrompt(gpa, null);
+    defer if (owned_system) |value| gpa.free(value);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snapshot.context_prompt);
+    defer if (owned_context) |value| gpa.free(value);
+    var cfg = @import("../agent/loop.zig").AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var live: LiveState = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snapshot,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &model,
+        .model_display_owned = &model_owned,
+    };
+    const ctx: SlashContext = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .sess = &sess,
+        .session_dir = null,
+        .agent_dir = profile,
+        .model = &model,
+        .provider = &provider,
+        .settings_text = "",
+        .live = &live,
+        .themes = &themes,
+        .local_presentation = &presentation,
+        .local_fullscreen = true,
+        .bindings = &bindings,
+        .keybindings_source = binding_source,
+    };
+    try Fixture.write(tmp.dir, root ++ "/" ++ skill_pick, "---\nname: restore-pick-skill\n---\nFresh restored skill.");
+    try Fixture.write(tmp.dir, root ++ "/" ++ prompt_pick, "Fresh restored prompt.");
+    try Fixture.write(tmp.dir, root ++ "/" ++ palette_pick, "{\"name\":\"restore-pick-color\",\"colors\":{\"accent\":77}}");
+    try Fixture.write(tmp.dir, owner_path, "{\"autocompleteMaxVisible\":9}");
+    try Fixture.write(tmp.dir, binding_path, "{\"app.message.copy\":\"ctrl+x\"}");
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "Fictional fresh system.");
+    for ([_]Selector{ reversed, retained }) |requested| {
+        try Fixture.policy(a, tmp.dir, requested);
+        Probe.reset(false);
+        try t.expectEqual(.handled, try handle(ctx, "/reload"));
+        try t.expect(Probe.restored >= 3 and Probe.keep >= 3);
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+        try Fixture.body(a, &snapshot, "/skill:restore-pick-skill", "Fresh restored skill.");
+        try Fixture.body(a, &snapshot, "/restore-pick-prompt", "Fresh restored prompt.");
+        try Fixture.body(a, &snapshot, "/skill:restore-keep-skill", "Keep fictional skill.");
+        try Fixture.body(a, &snapshot, "/restore-keep-prompt", "Keep fictional prompt.");
+        try Fixture.absentDenied(&snapshot, &themes);
+        try t.expectEqualStrings("restore-pick-color", themes.cli_selection.?);
+        try t.expectEqualStrings("\x1b[38;5;77m", themes.registry.get().accent);
+        try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Fictional fresh system.") != null);
+        try t.expectEqual(@as(usize, 9), presentation.autocomplete_max_visible);
+        try t.expect(bindings.copiesMessage(.@"ctrl+x") and !bindings.copiesMessage(.f6));
+    }
+    const last = .{ .commands = snapshot.commands.ptr, .system = cfg.system_prompt.ptr, .context = cfg.context_prompt.ptr, .arena = themes.arena, .presentation = presentation, .bindings = bindings };
+    try Fixture.write(tmp.dir, owner_path, "{\"autocompleteMaxVisible\":11}");
+    try Fixture.write(tmp.dir, binding_path, "{\"app.message.copy\":\"f6\"}");
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "Fictional next system.");
+    const InvalidArm = enum { skill_unmatched, skill_parent, prompt_unmatched, prompt_standalone, prompt_duplicate, palette_unmatched, palette_malformed, mixed_negative };
+    for (std.meta.tags(InvalidArm)) |arm| {
+        var requested = retained;
+        const failure: anyerror = switch (arm) {
+            .skill_unmatched => blk: {
+                requested.skills = &.{ skill_keep, "+" ++ skill_other };
+                break :blk error.InvalidPackageSkillPath;
+            },
+            .skill_parent => blk: {
+                requested.skills = &.{ skill_keep, "+skills" };
+                break :blk error.InvalidPackageSkillPath;
+            },
+            .prompt_unmatched => blk: {
+                requested.prompts = &.{ prompt_keep, "+" ++ prompt_other };
+                break :blk error.InvalidPackagePromptPath;
+            },
+            .prompt_standalone => blk: {
+                requested.prompts = &.{"+" ++ prompt_keep};
+                break :blk error.InvalidPackagePromptPath;
+            },
+            .prompt_duplicate => blk: {
+                requested.prompts = &.{ prompt_keep, "+" ++ prompt_keep, "+./" ++ prompt_keep };
+                break :blk error.DuplicatePackagePromptPath;
+            },
+            .palette_unmatched => blk: {
+                requested.themes = &.{ palette_keep, "+" ++ palette_other };
+                break :blk error.InvalidPackagePalettePath;
+            },
+            .palette_malformed => blk: {
+                requested.themes = &.{ palette_keep, "+../" ++ palette_pick };
+                break :blk error.InvalidPackagePalettePath;
+            },
+            .mixed_negative => blk: {
+                requested.themes = &.{ palette_keep, "+" ++ palette_keep, "!" ++ palette_keep, "-" ++ palette_keep };
+                break :blk error.DuplicatePackagePalettePath;
+            },
+        };
+        try Fixture.policy(a, tmp.dir, requested);
+        Probe.reset(true);
+        try t.expectError(failure, handle(ctx, "/reload"));
+        try t.expectEqual(@as(usize, 0), Probe.attempted);
+        try t.expect(snapshot.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context and themes.arena == last.arena);
+        try t.expect(std.meta.eql(presentation, last.presentation) and std.meta.eql(bindings, last.bindings));
+        try Fixture.body(a, &snapshot, "/restore-pick-prompt", "Fresh restored prompt.");
+        try t.expectEqualStrings("\x1b[38;5;77m", themes.registry.get().accent);
+    }
+
+    // The denied files are explicit positives with restorations and final
+    // exact exclusions. No enabled package category can now contribute.
+    const exhausted: Selector = .{
+        .skills = &.{ "+" ++ skill_drop, "-" ++ skill_drop, skill_drop },
+        .prompts = &.{ prompt_drop, "+" ++ prompt_drop, "-" ++ prompt_drop },
+        .themes = &.{ "-" ++ palette_drop, palette_drop, "+" ++ palette_drop },
+    };
+    try Fixture.policy(a, tmp.dir, exhausted);
+    Probe.reset(true);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 0), Probe.attempted);
+    try Fixture.absent(&snapshot, "/skill:restore-pick-skill");
+    try Fixture.absent(&snapshot, "/restore-pick-prompt");
+    try Fixture.absent(&snapshot, "/skill:restore-keep-skill");
+    try Fixture.absent(&snapshot, "/restore-keep-prompt");
+    try Fixture.absentDenied(&snapshot, &themes);
+    try t.expectError(error.UnknownTheme, themes.registry.select("restore-pick-color"));
+    try t.expectEqualStrings("restore-pick-color", themes.cli_selection.?);
+    try t.expectEqualStrings("system", themes.registry.get().name);
+    try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Fictional next system.") != null);
+    try t.expectEqual(@as(usize, 11), presentation.autocomplete_max_visible);
+    try t.expect(bindings.copiesMessage(.f6) and !bindings.copiesMessage(.@"ctrl+x"));
+
+    // Restore the valid policy after all failures and exhaustion.
+    try Fixture.policy(a, tmp.dir, reversed);
+    Probe.reset(false);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try Fixture.body(a, &snapshot, "/restore-pick-prompt", "Fresh restored prompt.");
+    try Fixture.body(a, &snapshot, "/skill:restore-pick-skill", "Fresh restored skill.");
+    try t.expectEqualStrings("\x1b[38;5;77m", themes.registry.get().accent);
+    try t.expectEqual(@as(usize, 0), Probe.denied);
+    try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, registry_path, a, .limited(4096)));
+}
 test "held project skill marker parent subtraction denies only its listed leaf across reload" {
     const t = std.testing;
     const gpa = t.allocator;
