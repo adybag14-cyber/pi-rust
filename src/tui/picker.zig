@@ -1086,7 +1086,7 @@ const Menu = struct {
         const row = self.matches[self.pos];
         const existing = edit.current(edit.context, row) orelse "";
         if (io) |channel| try hintLine(channel, width, "Edit row label | Enter save | Ctrl+U clear | Ctrl+C cancel");
-        switch (try label_field.read(a, reader, io, width, existing)) {
+        switch (try label_field.readWithPickerKeys(a, reader, io, width, existing, if (self.owned_tree_all_toggle) &self.picker_moves else null)) {
             .cancelled, .unchanged => {},
             .rejected => if (io) |channel| try hintLine(channel, width, "Label not changed: invalid or unsupported input."),
             .value => |value| {
