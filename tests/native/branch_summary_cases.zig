@@ -1,0 +1,272 @@
+//! Real picker dispatch under the native runner's private terminal, using a
+//! test-only injected callback. The shipped Pi executable has no such binding.
+const std = @import("std");
+const builtin = @import("builtin");
+const pi = @import("pi_zig");
+const Case = @import("case.zig");
+const terminal = if (builtin.os.tag == .windows) @import("windows_pty.zig") else @import("posix_pty.zig");
+const Stage = @import("terminal_drive.zig").Stage;
+const Io = std.Io;
+const marker_name = "branch-summary-host-marker.txt";
+const marker_content = "private synthetic branch summary terminal fixture\n";
+const marker_arg = "--fixture-tree-summary-host";
+const target_text = "target-user-fixture-prompt";
+const callback_text = "offline fixture generated result";
+const custom_text = "focus on synthetic facts";
+const modal = "Summarize branch? (configured callback)";
+const custom_title = "Custom summarization instructions (256 bytes max; Ctrl+C cancels)";
+const Arm = enum { plain, skip_prompt, custom_after_cancel, default_after_back, abort };
+
+pub const cases = .{
+    .{ "test_offline_injected_tree_summary_real_terminal_dispatch", realTerminalDispatch },
+};
+
+fn realTerminalDispatch(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    try ctx.write(marker_name, marker_content);
+    const binary = ctx.binary;
+    ctx.binary = ctx.runner;
+    defer ctx.binary = binary;
+    try ctx.env.put("TERM", "xterm-256color");
+
+    const select_target = [_]Stage{
+        .{ .wait_for = .{ .saw = "Select branch tip" }, .keys = target_text },
+        .{ .wait_for = .{ .saw = "[1/1] all Filter: " ++ target_text }, .keys = "\r" },
+    };
+    const plain = select_target ++ [_]Stage{
+        .{ .wait_for = .{ .saw = modal }, .keys = "\r" },
+    };
+    const custom_after_cancel = select_target ++ [_]Stage{
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\x1b[B\r" },
+        .{ .wait_for = .{ .saw = custom_title }, .keys = "discarded fixture prompt\x03" },
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\x1b[B\r" },
+        .{ .wait_for = .{ .saw = custom_title }, .keys = custom_text ++ "\r" },
+    };
+    const default_after_back = select_target ++ [_]Stage{
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x03" },
+        // The selected original is last in the six-row active-first outline;
+        // do not search or move again after cancelling the summary modal.
+        .{ .wait_for = .{ .saw = "[6/6] all Filter:" }, .keys = "\r" },
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\r" },
+    };
+    const abort = select_target ++ [_]Stage{
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\r" },
+        .{ .wait_for = .{ .saw = "[6/6] all Filter:" }, .keys = "\x03" },
+    };
+
+    for (std.meta.tags(Arm)) |arm| {
+        const stages: []const Stage = switch (arm) {
+            .plain => &plain,
+            .skip_prompt => &select_target,
+            .custom_after_cancel => &custom_after_cancel,
+            .default_after_back => &default_after_back,
+            .abort => &abort,
+        };
+        const result = try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{ marker_arg, @tagName(arm) },
+            .stages = stages,
+            .timeout_ms = 12_000,
+            .stage_timeout_ms = 5_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        const output = result.output;
+        try Case.contains(output, try std.fmt.allocPrint(ctx.a, "tree-summary-host verified {s}", .{@tagName(arm)}));
+        switch (arm) {
+            .plain => {
+                try Case.contains(output, modal);
+                try Case.absent(output, "Branch summary saved.");
+            },
+            .skip_prompt => {
+                try Case.absent(output, modal);
+                try Case.absent(output, "Branch summary saved.");
+            },
+            .custom_after_cancel => {
+                try Case.contains(output, custom_title);
+                try Case.contains(output, "Branch summary saved.");
+            },
+            .default_after_back => {
+                try Case.contains(output, "[6/6] all Filter:");
+                try Case.contains(output, "Branch summary saved.");
+                try Case.absent(output, custom_title);
+            },
+            .abort => {
+                try Case.contains(output, "Branch summarization cancelled.");
+                try Case.contains(output, "[6/6] all Filter:");
+                try Case.absent(output, "Branch summary saved.");
+            },
+        }
+    }
+}
+
+const SlashContext = pi.coding_agent.slash.SlashContext;
+const Provider = @typeInfo(@FieldType(SlashContext, "branch_summary_provider")).optional.child;
+const Request = @typeInfo(@typeInfo(@FieldType(Provider, "summarize")).pointer.child).@"fn".params[1].type.?;
+
+const OfflineFixture = struct {
+    arm: Arm,
+    calls: usize = 0,
+
+    fn summarize(raw: ?*anyopaque, request: Request, output: []u8) !usize {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        self.calls += 1;
+        if (self.calls != 1 or self.arm == .plain or self.arm == .skip_prompt) return error.UnexpectedFixtureProviderCall;
+        try std.testing.expectEqual(.branch, request.purpose);
+        try std.testing.expectEqualStrings(if (self.arm == .custom_after_cancel) custom_text else "", request.custom_instructions);
+        try std.testing.expectEqual(@as(usize, 2), request.rows.len);
+        try std.testing.expectEqualStrings("user", request.rows[0].role);
+        try std.testing.expectEqualStrings("outgoing-visible-question", request.rows[0].text);
+        try std.testing.expectEqualStrings("assistant", request.rows[1].role);
+        try std.testing.expectEqualStrings("outgoing-visible-answer", request.rows[1].text);
+        if (self.arm == .abort) return error.Aborted;
+        @memcpy(output[0..callback_text.len], callback_text);
+        return callback_text.len;
+    }
+};
+
+/// A narrowly recognized private runner child entry, never part of Pi's CLI.
+/// It accepts no archive file or provider from its caller. All state is
+/// created in a new exclusive fixture directory below the case-owned cwd.
+pub fn host(init: std.process.Init, raw: []const []const u8) !void {
+    if (raw.len != 10 or !Case.eql(raw[1], "--offline") or !Case.eql(raw[2], "--mock-script") or
+        !Case.eql(raw[4], "-i") or !Case.eql(raw[5], "--no-session") or !Case.eql(raw[6], "--tui-mode") or
+        !Case.eql(raw[7], "fullscreen") or !Case.eql(raw[8], marker_arg)) return error.InvalidTreeSummaryFixture;
+    const io = init.io;
+    const a = init.arena.allocator();
+    const gpa = init.gpa;
+    const arm = std.meta.stringToEnum(Arm, raw[9]) orelse return error.InvalidTreeSummaryFixture;
+    const cwd = try Io.Dir.cwd().realPathFileAlloc(io, ".", a);
+    const case_leaf = std.fs.path.basename(cwd);
+    const run_leaf = std.fs.path.basename(std.fs.path.dirname(cwd) orelse return error.InvalidTreeSummaryFixture);
+    if (case_leaf.len == 0 or run_leaf.len != 24) return error.InvalidTreeSummaryFixture;
+    for (case_leaf) |c| if (!std.ascii.isDigit(c)) return error.InvalidTreeSummaryFixture;
+    for (run_leaf) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return error.InvalidTreeSummaryFixture;
+    const mock_path = try std.fs.path.join(a, &.{ cwd, "answers.json" });
+    if (!(if (builtin.os.tag == .windows) std.ascii.eqlIgnoreCase(raw[3], mock_path) else Case.eql(raw[3], mock_path)))
+        return error.InvalidTreeSummaryFixture;
+    if (!(try Io.File.stdin().isTty(io)) or !(try Io.File.stdout().isTty(io))) return error.ExpectedFixtureTerminal;
+    const marker_file = try Io.Dir.cwd().openFile(io, marker_name, .{ .follow_symlinks = false, .allow_directory = false });
+    defer marker_file.close(io);
+    const stat = try marker_file.stat(io);
+    if (stat.kind != .file or stat.nlink != 1 or stat.size != marker_content.len) return error.InvalidTreeSummaryFixture;
+    var marker_buffer: [128]u8 = undefined;
+    var marker_reader: Io.File.Reader = .init(marker_file, io, &marker_buffer);
+    const marker = try marker_reader.interface.allocRemaining(a, .limited(128));
+    if (!Case.eql(marker, marker_content)) return error.InvalidTreeSummaryFixture;
+    const child_dir = try std.fmt.allocPrint(a, "tree-summary-host-{s}", .{@tagName(arm)});
+    try Io.Dir.cwd().createDir(io, child_dir, .default_dir);
+    const dir = try std.fs.path.join(a, &.{ cwd, child_dir });
+
+    var store = try pi.agent.session.Store.open(gpa, io, cwd, dir, .{ .session_id = "fictional-tree-summary-host" });
+    defer store.deinit();
+    if (store.exists or store.session.entries.items.len != 0) return error.UnexpectedFixtureArchive;
+    const root = try store.session.appendMessage(null, "user", "shared-fixture-root", null, null);
+    const selected_parent = try store.session.appendMessage(root, "assistant", "inactive-parent-fixture", null, null);
+    const selected = try store.session.appendMessage(selected_parent, "user", target_text, null, null);
+    const outgoing = try store.session.appendMessage(root, "user", "outgoing-visible-question", null, null);
+    const hidden = try store.session.appendMessage(outgoing, "custom", "withheld-custom-fixture", null, null);
+    const tip = try store.session.appendMessage(hidden, "assistant", "outgoing-visible-answer", null, null);
+    const parent_copy = try a.dupe(u8, selected_parent);
+    const selected_copy = try a.dupe(u8, selected);
+    const tip_copy = try a.dupe(u8, tip);
+    try store.save(io);
+    const path = try a.dupe(u8, store.path orelse return error.ExpectedFixtureArchive);
+    const before = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    const count = store.session.entries.items.len;
+
+    var settings: pi.coding_agent.settings.Settings = .{};
+    defer settings.deinit(gpa);
+    settings.branch_summary.skip_prompt = arm == .skip_prompt;
+    var cfg: pi.agent.AgentConfig = .{ .compaction = .{ .context_window = 32_768 } };
+    var model: ?[]const u8 = null;
+    var provider_name: ?[]const u8 = null;
+    var model_owned = false;
+    var owned_system: ?[]u8 = null;
+    var owned_context: ?[]u8 = null;
+    var live: pi.coding_agent.live_state.LiveState = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = null,
+        .settings = &settings,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &model,
+        .model_display_owned = &model_owned,
+    };
+    var fixture: OfflineFixture = .{ .arm = arm };
+    const ctx: SlashContext = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .sess = &store.session,
+        .store = &store,
+        .session_dir = dir,
+        .agent_dir = null,
+        .model = &model,
+        .provider = &provider_name,
+        .settings_text = "",
+        .trust_project = false,
+        .live = &live,
+        .local_fullscreen = true,
+        .local_transcript_viewport = true,
+        .branch_summary_provider = .{ .context = &fixture, .summarize = OfflineFixture.summarize },
+    };
+    var bytes: [8192]u8 = undefined;
+    var stdin: Io.File.Reader = .init(.stdin(), io, &bytes);
+    var console_buf: [4096]u8 = undefined;
+    var console = pi.tui.input.consoleReader(&console_buf);
+    const reader = if (console) |*wide| wide else &stdin.interface;
+    const result = selected_result: {
+        try pi.tui.render.writeAll(io, pi.tui.input.enable_paste);
+        defer pi.tui.render.writeAll(io, pi.tui.input.disable_paste) catch {};
+        try pi.tui.render.writeAll(io, "\x1b[?1049h\x1b[H");
+        defer pi.tui.render.writeAll(io, "\x1b[?1049l") catch {};
+        break :selected_result try pi.coding_agent.pickers.dispatch(ctx, reader, "/tree");
+    };
+    const t = std.testing;
+    if (arm == .abort) {
+        try t.expect(result == .handled);
+        try t.expectEqual(@as(usize, 1), fixture.calls);
+        try t.expectEqualStrings(tip_copy, store.session.lastEntryId().?);
+        try t.expectEqual(count, store.session.entries.items.len);
+        const after = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+        try t.expectEqualStrings(before, after);
+    } else {
+        try t.expect(result == .switched);
+        const draft = result.switched orelse return error.ExpectedFixtureDraft;
+        defer gpa.free(draft);
+        try t.expectEqualStrings(target_text, draft);
+        if (arm == .plain or arm == .skip_prompt) {
+            try t.expectEqual(@as(usize, 0), fixture.calls);
+            try t.expectEqual(count, store.session.entries.items.len);
+            try t.expectEqualStrings(parent_copy, store.session.lastEntryId().?);
+        } else {
+            try t.expectEqual(@as(usize, 1), fixture.calls);
+            try t.expectEqual(count + 1, store.session.entries.items.len);
+            const summary = store.session.entry(store.session.lastEntryId().?).?;
+            try t.expectEqual(.summary, summary.kind);
+            try t.expectEqualStrings(parent_copy, summary.parent_id.?);
+            try t.expectEqualStrings("[Branch summary]\n" ++ callback_text, summary.content);
+            try t.expect(summary.usage == null);
+        }
+    }
+    try t.expect(!store.session.dirty);
+    try t.expectEqualStrings(path, store.path.?);
+    try t.expectEqualStrings(target_text, store.session.entry(selected_copy).?.content);
+    try t.expectEqualStrings("outgoing-visible-answer", store.session.entry(tip_copy).?.content);
+    var reopened = try pi.agent.session.Session.load(gpa, io, path);
+    defer reopened.deinit();
+    try t.expectEqualStrings(store.session.lastEntryId().?, reopened.lastEntryId().?);
+    try t.expectEqual(store.session.entries.items.len, reopened.entries.items.len);
+    for (store.session.entries.items, reopened.entries.items) |memory, saved| {
+        try t.expectEqualStrings(memory.id, saved.id);
+        try t.expectEqual(memory.kind, saved.kind);
+        try t.expectEqualStrings(memory.content, saved.content);
+        if (memory.parent_id) |parent| try t.expectEqualStrings(parent, saved.parent_id.?) else try t.expect(saved.parent_id == null);
+    }
+    try Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(a, "tree-summary-host verified {s}\n", .{@tagName(arm)}));
+}
