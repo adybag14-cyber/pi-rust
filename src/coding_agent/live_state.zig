@@ -2646,7 +2646,8 @@ test "legacy explicit sibling resource directories keep the first admitted names
     var snapshot = try resources.Snapshot.load(gpa, guarded, cwd, profile, opts);
     defer snapshot.deinit();
     try Probe.expectSelection(gpa, &snapshot, expected_paths, false);
-    try Probe.expectScans(.{ 2, 1, 2, 1, 0, 0 });
+    // Identical marked prompt arguments share one successful admission per snapshot.
+    try Probe.expectScans(.{ 2, 1, 1, 1, 0, 0 });
 
     // Both ambient controls are genuinely selected without the two flags.
     // This comparison uses the same owned profile and approved project.
@@ -2689,7 +2690,7 @@ test "legacy explicit sibling resource directories keep the first admitted names
     defer gpa.free(status);
     try t.expectEqualStrings("Reloaded: 0 context file(s), 1 skill(s), 1 template(s)", status);
     try Probe.expectSelection(gpa, &snapshot, expected_paths, true);
-    try Probe.expectScans(.{ 2, 1, 2, 1, 0, 0 });
+    try Probe.expectScans(.{ 2, 1, 1, 1, 0, 0 });
 
     var unavailable = opts;
     unavailable.skill_args = &.{ "../first-skills", "../empty" };

@@ -155,21 +155,34 @@ fn matchFixed(pattern: []const u8, name: []const u8) bool {
 }
 
 fn allowedByRules(rules: []const Rule, canonical_relative_file: []const u8) bool {
+    return allowedByRulesWithBasename(rules, canonical_relative_file, null);
+}
+
+fn matchesExactRule(path: []const u8, canonical_relative_file: []const u8, basename: ?[]const u8) bool {
+    if (sameName(path, canonical_relative_file)) return true;
+    return if (basename) |leaf| std.mem.indexOfScalar(u8, path, '/') == null and sameName(path, leaf) else false;
+}
+
+fn allowedByRulesWithBasename(rules: []const Rule, canonical_relative_file: []const u8, basename: ?[]const u8) bool {
     var listed: ?bool = null;
     var pattern_excluded = false;
     for (rules) |rule| switch (rule) {
         .allow_exact => |path| {
-            if (sameName(path, canonical_relative_file)) listed = true;
+            if (matchesExactRule(path, canonical_relative_file, basename)) listed = true;
         },
         .deny_exact => |path| {
-            if (sameName(path, canonical_relative_file)) listed = false;
+            if (matchesExactRule(path, canonical_relative_file, basename)) listed = false;
         },
         .deny_pattern => |pattern| {
-            pattern_excluded = pattern_excluded or pattern.matches(canonical_relative_file);
+            const matches_leaf = if (basename) |leaf|
+                pattern.prefix.len == 0 and !pattern.descendants and pattern.matches(leaf)
+            else
+                false;
+            pattern_excluded = pattern_excluded or pattern.matches(canonical_relative_file) or matches_leaf;
         },
     };
     // The last exact decision outranks exclusions, but cannot add a new
-    // candidate: this helper is called only for an already declared file.
+    // candidate: this helper is called only for an already admitted file.
     return listed orelse !pattern_excluded;
 }
 
@@ -585,7 +598,8 @@ pub const PromptPlan = struct {
         if (leaf.len > logical.len - prefix.len) return true;
         @memcpy(logical[0..prefix.len], prefix);
         @memcpy(logical[prefix.len..][0..leaf.len], leaf);
-        return allowedByRules(self.scope.rules[0..self.scope.rule_count], logical[0 .. prefix.len + leaf.len]);
+        // Only automatic flat prompt candidates have an enumerated basename.
+        return allowedByRulesWithBasename(self.scope.rules[0..self.scope.rule_count], logical[0 .. prefix.len + leaf.len], leaf);
     }
 };
 
@@ -745,6 +759,41 @@ test "retained conventional skill rules own only the validated decisions" {
     try t.expect(!try retained.allowsAutomatic(t.allocator, &logical, root, root ++ "/ignored/example.md"));
     try t.expect(try retained.allowsAutomatic(t.allocator, &logical, root, root ++ "/other.md"));
     try t.expect(!try retained.allowsAutomatic(t.allocator, &logical, root, "fixture/.agents/other/kept/SKILL.md"));
+}
+
+test "conventional prompt basename filters preserve exact denial and declared paths" {
+    const t = std.testing;
+    const first = "{\"prompts\":[\"notes/declared.md\",\"!drop*.md\",\"+drop-keep.md\"," ++
+        "\"-drop-final.md\",\"+prompts/drop-final.md\",\"-prompts/drop-prefixed.md\",\"+drop-prefixed.md\"," ++
+        "\"-bare-only.md\",\"!prompts/path-*.md\",\"+path-keep.md\",\"!notes/*.md\",\"!prompts/**/legacy-*.md\"]}";
+    const reversed = "{\"prompts\":[\"!prompts/**/legacy-*.md\",\"!notes/*.md\",\"+path-keep.md\"," ++
+        "\"!prompts/path-*.md\",\"-bare-only.md\",\"+drop-prefixed.md\",\"-prompts/drop-prefixed.md\"," ++
+        "\"+prompts/drop-final.md\",\"-drop-final.md\",\"+drop-keep.md\",\"!drop*.md\",\"notes/declared.md\"]}";
+    for ([_][]const u8{ first, reversed }) |input| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, input, .{});
+        defer parsed.deinit();
+        const plan: PromptPlan = .{ .scope = (try compileScopeFiles(.prompt, parsed.value)) orelse return error.TestUnexpectedResult };
+        try t.expectEqual(@as(usize, 1), plan.scope.root_count);
+        try t.expectEqualStrings("notes/declared.md", plan.scope.roots[0]);
+
+        try t.expect(!plan.allowsAutomatic("drop-one.md"));
+        try t.expect(plan.allowsAutomatic("drop-keep.md"));
+        try t.expect(!plan.allowsAutomatic("drop-final.md"));
+        try t.expect(!plan.allowsAutomatic("drop-prefixed.md"));
+        try t.expect(!plan.allowsAutomatic("bare-only.md"));
+        try t.expect(!plan.allowsAutomatic("path-other.md"));
+        try t.expect(plan.allowsAutomatic("path-keep.md"));
+        try t.expect(!plan.allowsAutomatic("legacy-one.md"));
+        try t.expect(plan.allowsAutomatic("outside.md"));
+
+        // The old declared/path-only matcher is not given a basename.
+        const rules = plan.scope.rules[0..plan.scope.rule_count];
+        try t.expect(allowedByRules(rules, "prompts/drop-one.md"));
+        try t.expect(allowedByRules(rules, "prompts/bare-only.md"));
+        try t.expect(!allowedByRules(rules, "prompts/path-other.md"));
+        try t.expect(!allowedByRules(rules, "notes/declared.md"));
+        try t.expect(allowedByRules(rules, "unrelated/drop-one.md"));
+    }
 }
 
 test "configured prompt paths accept portable exact relative Markdown only" {
