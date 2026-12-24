@@ -11,6 +11,7 @@ pub const cases = .{
     .{ "test_rpc_pi_command_format_preserves_admitted_resource_provenance_and_order", piCommandFormat },
     .{ "test_rpc_prompt_catalogue_preserves_literal_hashes_in_body_fallback_descriptions", promptCatalogueLiteralHashes },
     .{ "test_rpc_fork_target_reads_omit_only_known_empty_imported_user_text", forkTargetAuthoredText },
+    .{ "test_rpc_fork_messages_distinguish_selected_pi_projection_from_explicit_converted_tree", explicitTreeForkQualification },
     .{ "test_rpc_read_models_keep_nested_provenance_and_ancestry", localReadShape },
     .{ "test_rpc_visible_session_entries_preserve_topology_without_hidden_payloads", visibleEntries },
     .{ "test_rpc_tree_topology_keeps_order_ids_and_leaf_without_text", treeTopologyOnly },
@@ -1396,6 +1397,102 @@ fn forkTargetAuthoredText(ctx: *Case) !void {
         try std.testing.expectEqualStrings(seed.written(), try ctx.read(file));
     }
     try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+}
+
+fn explicitTreeForkQualification(ctx: *Case) !void {
+    const Endpoint = @import("loopback.zig");
+    const source_path = "owned-pi-fork-branches.jsonl";
+    const converted_path = "owned-converted-fork-branches.jsonl";
+    const source =
+        \\{"type":"session","version":3,"id":"owned-pi-fork-branches","cwd":"."}
+        \\{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"fictional common root"}}
+        \\{"type":"message","id":"left-first","parentId":"root","message":{"role":"user","content":"fictional left first"}}
+        \\{"type":"message","id":"left-answer","parentId":"left-first","message":{"role":"assistant","stopReason":"stop","content":"fictional assistant only"}}
+        \\{"type":"model_change","id":"left-meta","parentId":"left-answer","modelId":"fictional-model-metadata"}
+        \\{"type":"message","id":"right-first","parentId":"root","message":{"role":"user","content":[{"type":"text","text":"fictional right "},{"type":"text","text":"first"}]}}
+        \\{"type":"message","id":"left-late","parentId":"left-meta","message":{"role":"user","content":"fictional left late"}}
+        \\{"type":"custom_message","id":"hidden","parentId":"right-first","customType":"fixture-hidden","display":false,"content":"fictional hidden custom record"}
+        \\{"type":"message","id":"right-last","parentId":"hidden","message":{"role":"user","content":[{"type":"text","text":"fictional right "},{"type":"text","text":"last"}]}}
+        \\
+    ;
+    const selected =
+        \\{"messages":[{"entryId":"root","text":"fictional common root"},{"entryId":"right-first","text":"fictional right first"},{"entryId":"right-last","text":"fictional right last"}]}
+    ;
+    const all_held =
+        \\{"messages":[{"entryId":"root","text":"fictional common root"},{"entryId":"left-first","text":"fictional left first"},{"entryId":"right-first","text":"fictional right first"},{"entryId":"left-late","text":"fictional left late"},{"entryId":"right-last","text":"fictional right last"}]}
+    ;
+    const Fixture = struct {
+        fn inspect(case_ctx: *Case, endpoint: []const u8, source_name: []const u8, active_text: []const u8, stored_text: []const u8, held_ids: []const []const u8) !void {
+            const requests =
+                \\{"type":"get_entries","id":"before"}
+                \\{"type":"get_fork_messages","id":"native"}
+                \\{"type":"get_fork_messages","id":"active","entryFormat":"visible"}
+                \\{"type":"get_fork_messages","id":"stored","entryFormat":"visible","forkView":"visible-stored"}
+                \\{"type":"get_entries","id":"after"}
+                \\
+            ;
+            // Real read-only RPC using the existing numeric-loopback tripwire;
+            // there are no prompt, tool, fork, or selection-change requests.
+            const result = try case_ctx.pi(&.{ "--mode", "rpc", "--session", source_name, "--no-session", "--no-tools", "--no-mcp", "--provider", "openai", "--base-url", endpoint, "--api-key", "dummy" }, .{ .input = requests, .mock = false });
+            try std.testing.expectEqualStrings("", result.stderr);
+            const frames = try case_ctx.jsonLines(result.stdout);
+            try std.testing.expect(frames.len == 5);
+            for (frames, [_][]const u8{ "before", "native", "active", "stored", "after" }, [_][]const u8{ "get_entries", "get_fork_messages", "get_fork_messages", "get_fork_messages", "get_entries" }) |frame, request_id, command| {
+                try std.testing.expect(try Case.truth(frame, "success"));
+                try std.testing.expectEqualStrings(request_id, try Case.text(frame, "id"));
+                try std.testing.expectEqualStrings(command, try Case.text(frame, "command"));
+            }
+            const before = try Case.data(frames[0]);
+            try std.testing.expectEqualStrings("right-last", try Case.text(before, "leafId"));
+            try std.testing.expectEqual(held_ids.len, try Case.count(before, "entries"));
+            const rows = try Case.field(before, "entries");
+            for (held_ids, 0..) |entry_id, index| try std.testing.expectEqualStrings(entry_id, try Case.text(try Case.at(rows, index), "id"));
+            try case_ctx.expectJson(stored_text, try Case.data(frames[1]));
+            try case_ctx.expectJson(active_text, try Case.data(frames[2]));
+            try case_ctx.expectJson(stored_text, try Case.data(frames[3]));
+            try std.testing.expect(Case.jsonEqual(before, try Case.data(frames[4])));
+        }
+    };
+    try ctx.write(source_path, source);
+    try std.testing.expect(!(try ctx.exists(converted_path)));
+    var provider: Endpoint = undefined;
+    const endpoint = try provider.create(ctx, &.{});
+    defer provider.destroy();
+
+    // Ordinary foreign load owns only the selected ancestry. Even an
+    // explicit stored view must not silently open the two inactive rows.
+    try Fixture.inspect(ctx, endpoint, source_path, selected, selected, &.{ "root", "right-first", "hidden", "right-last" });
+    try std.testing.expectEqualStrings(source, try ctx.read(source_path));
+    try std.testing.expect(!(try ctx.exists(converted_path)));
+
+    // The separate explicitly requested offline operation publishes an
+    // exclusive native copy, without rewriting the Pi source.
+    const conversion_args: []const []const u8 = &.{ "--convert-tree", source_path, converted_path, "--offline", "--provider", "openai", "--base-url", endpoint, "--api-key", "dummy" };
+    const conversion = try ctx.pi(conversion_args, .{ .mock = false });
+    try Case.contains(conversion.stdout, "Converted all supported message branches to native JSONL.");
+    try std.testing.expectEqualStrings(source, try ctx.read(source_path));
+    const converted_bytes = try ctx.read(converted_path);
+    const converted_rows = try ctx.jsonLines(converted_bytes);
+    try std.testing.expect(converted_rows.len == 8);
+    try std.testing.expectEqualStrings("header", try Case.text(converted_rows[0], "type"));
+    try std.testing.expectEqualStrings("right-last", try Case.text(converted_rows[0], "tipId"));
+    const physical_ids = [_][]const u8{ "root", "left-first", "left-answer", "right-first", "left-late", "hidden", "right-last" };
+    for (converted_rows[1..], physical_ids) |row, entry_id| try std.testing.expectEqualStrings(entry_id, try Case.text(row, "id"));
+
+    // Only now do the ordinary native and explicit visible-stored views
+    // enumerate both loaded branches in their original physical order.
+    try Fixture.inspect(ctx, endpoint, converted_path, selected, all_held, &physical_ids);
+    try std.testing.expectEqualStrings(converted_bytes, try ctx.read(converted_path));
+    try std.testing.expectEqualStrings(source, try ctx.read(source_path));
+
+    const refused = try ctx.pi(conversion_args, .{ .mock = false, .success = false });
+    try std.testing.expect(refused.term == .exited and refused.term.exited == 1);
+    try std.testing.expectEqualStrings("", refused.stdout);
+    try Case.contains(refused.stderr, "pi:");
+    try std.testing.expectEqualStrings(converted_bytes, try ctx.read(converted_path));
+    try std.testing.expectEqualStrings(source, try ctx.read(source_path));
+    try std.testing.expect((try provider.finish()).len == 0);
+    try std.testing.expect((try ctx.sessionFiles()).len == 0);
 }
 
 fn localReadShape(ctx: *Case) !void {

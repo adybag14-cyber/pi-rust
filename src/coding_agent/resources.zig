@@ -61,6 +61,18 @@ fn markedPromptComparisonKey(arg: []const u8) []const u8 {
     if (std.mem.startsWith(u8, arg, "././") and configured_files.isPortableRelativePath(arg[4..])) return arg[2..];
     return arg;
 }
+// This key is eligible only for a marked, single-component portable file
+// spelling. It is remembered separately, after the held loader proves a file.
+fn markedPromptRegularFileKey(arg: []const u8) ?[]const u8 {
+    const leaf = if (std.mem.startsWith(u8, arg, "././"))
+        arg[4..]
+    else if (std.mem.startsWith(u8, arg, "./"))
+        arg[2..]
+    else
+        arg;
+    if (!std.mem.endsWith(u8, leaf, ".md") or std.mem.indexOfScalar(u8, leaf, '/') != null or !configured_files.isPortableRelativePath(leaf)) return null;
+    return leaf;
+}
 const ExplicitParts = struct {
     parts: [32][]const u8 = undefined,
     len: usize = 0,
@@ -576,21 +588,23 @@ const Inventory = struct {
         }
     }
 
-    fn explicitOwned(self: *Inventory, cwd: []const u8, arg: []const u8, marked: bool, comptime skill: bool) !bool {
+    const ExplicitAdmission = enum { outside, file, directory };
+
+    fn explicitOwned(self: *Inventory, cwd: []const u8, arg: []const u8, marked: bool, comptime skill: bool) !ExplicitAdmission {
         // Existing native logical shorthands remain names when there is no
         // admitted directory. Never probe a nonportable bare spelling.
-        if (!marked and !configured_files.isPortableRelativePath(arg)) return false;
-        const owned = ownedExplicitParts(cwd, arg) orelse return false;
+        if (!marked and !configured_files.isPortableRelativePath(arg)) return .outside;
+        const owned = ownedExplicitParts(cwd, arg) orelse return .outside;
         var directory = try Io.Dir.cwd().openDir(self.io, cwd, .{ .follow_symlinks = false, .iterate = owned.len == 0 });
         defer directory.close(self.io);
         var display = cwd;
         for (owned.parts[0..owned.len], 0..) |part, i| {
             const final = i + 1 == owned.len;
             const info = directory.statFile(self.io, part, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound => if (!marked) return false else if (std.mem.endsWith(u8, arg, ".md")) return err else return error.NoResourcesAtPath,
+                error.FileNotFound => if (!marked) return .outside else if (std.mem.endsWith(u8, arg, ".md")) return err else return error.NoResourcesAtPath,
                 else => return err,
             };
-            if (!marked and info.kind != .directory) return false;
+            if (!marked and info.kind != .directory) return .outside;
             const entry_path = try std.fs.path.join(self.a, &.{ display, part });
             switch (info.kind) {
                 .directory => {
@@ -616,13 +630,13 @@ const Inventory = struct {
                         try configured_files.PromptLeaf.fromExplicitChild(prompts.PromptTemplate, self.a, self.io, directory, entry_path);
                     if (!skill and eq(part, ".md")) return error.NoResourcesAtPath;
                     try self.add(item, .temporary);
-                    return true;
+                    return .file;
                 },
                 else => return error.ExpectedOrdinaryResourceLeaf,
             }
         }
         try self.scanExplicitOpened(directory, display, skill);
-        return true;
+        return .directory;
     }
 
     fn loadAmbient(self: *Inventory, cwd: []const u8, agent_dir: ?[]const u8) !void {
@@ -704,6 +718,8 @@ const Inventory = struct {
         const args = if (skill) self.opts.skill_args else self.opts.template_args;
         var admitted: std.StringHashMapUnmanaged(void) = .empty;
         defer admitted.deinit(self.a);
+        var admitted_regular: std.StringHashMapUnmanaged(void) = .empty;
+        defer admitted_regular.deinit(self.a);
         for (args) |arg| {
             const marked = pathArg(arg);
             // Remember only marked prompts already admitted into this
@@ -711,9 +727,19 @@ const Inventory = struct {
             const track = !skill and marked and args.len > 1;
             const key = if (track) markedPromptComparisonKey(arg) else arg;
             if (track and admitted.contains(key)) continue;
+            const regular_key = if (track) markedPromptRegularFileKey(arg) else null;
+            if (regular_key) |leaf| {
+                if (admitted_regular.contains(leaf)) continue;
+            }
 
-            if (try self.explicitOwned(cwd, arg, marked, skill)) {
+            const owned = try self.explicitOwned(cwd, arg, marked, skill);
+            if (owned != .outside) {
                 if (track) try admitted.put(self.a, key, {});
+                // Only successful ordinary FILE classification shares the
+                // bare-spelling key. A directory ending .md stays distinct.
+                if (owned == .file) {
+                    if (regular_key) |leaf| try admitted_regular.put(self.a, leaf, {});
+                }
                 if (!skill and !marked) try self.bare_template_paths.append(self.a, arg);
                 continue;
             }
@@ -4236,6 +4262,20 @@ test "marked prompt comparison folds only the validated single and double leadin
     try t.expect(!eq(markedPromptComparisonKey("./one.md"), markedPromptComparisonKey("././two.md")));
 }
 
+test "marked prompt regular file key admits only the three portable single component spellings" {
+    const t = std.testing;
+    for ([_][]const u8{ "name.md", "./name.md", "././name.md" }) |raw| {
+        try t.expect(pathArg(raw));
+        try t.expectEqualStrings("name.md", markedPromptRegularFileKey(raw) orelse return error.TestUnexpectedResult);
+    }
+    for ([_][]const u8{
+        "name",              "./name",     "././name", "./././name.md", "sub/name.md",  "./sub/name.md", "././sub/name.md",
+        "./.hidden.md",      ".md",        "././.md",  "con.md",        "././name.md/", "../name.md",    "name.MD",
+        "././name\\file.md", ".\\name.md", "/name.md", "C:/name.md",
+    }) |raw| try t.expect(markedPromptRegularFileKey(raw) == null);
+    try t.expect(!eq(markedPromptRegularFileKey("name.md").?, markedPromptRegularFileKey("./other.md").?));
+}
+
 test "repeated exact marked prompt files and directories are admitted once per reload" {
     const t = std.testing;
     const gpa = t.allocator;
@@ -4292,7 +4332,8 @@ test "repeated exact marked prompt files and directories are admitted once per r
         }
 
         fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
-            if (eq(std.fs.path.basename(path), "m04-dedup-directory")) opens[3] += 1;
+            const leaf = std.fs.path.basename(path);
+            if (eq(leaf, "m04-dedup-directory") or eq(leaf, "m04-dedup-folder.md")) opens[3] += 1;
             return t.io.vtable.dirOpenDir(userdata, dir, path, opts);
         }
     };
@@ -4306,6 +4347,7 @@ test "repeated exact marked prompt files and directories are admitted once per r
         "././m04-dedup-marked.md",
         "./m04-dedup-marked.md",
         "././m04-dedup-directory",
+        "m04-dedup-marked.md",
     };
     const reversed = [_][]const u8{
         "././m04-dedup-marked.md",
@@ -4316,6 +4358,17 @@ test "repeated exact marked prompt files and directories are admitted once per r
         "./m04-dedup-marked.md",
         "./m04-dedup-directory",
         "././m04-dedup-marked.md",
+        "m04-dedup-marked.md",
+    };
+    const bare_first = [_][]const u8{
+        "m04-dedup-marked.md",
+        "./m04-dedup-directory",
+        "./m04-dedup-other.md",
+        "./m04-dedup-marked.md",
+        "./m04-dedup-directory",
+        "././m04-dedup-marked.md",
+        "././m04-dedup-directory",
+        "m04-dedup-marked.md",
     };
     const opts: Options = .{
         .no_context_files = true,
@@ -4331,7 +4384,7 @@ test "repeated exact marked prompt files and directories are admitted once per r
     const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
     defer Probe.reset(false);
 
-    for ([_][]const []const u8{ &selectors, &reversed }) |order| {
+    for ([_][]const []const u8{ &selectors, &reversed, &bare_first }) |order| {
         var order_opts = opts;
         order_opts.template_args = order;
         try Fixture.bodies(tmp.dir, "first marked body", "first directory body");
@@ -4342,8 +4395,8 @@ test "repeated exact marked prompt files and directories are admitted once per r
         Probe.reset(false);
         var current = try Snapshot.load(gpa, io, cwd, null, order_opts);
         defer current.deinit();
-        // The approved pair and nonadjacent identical arguments share one
-        // successful open per snapshot, independently of argument order.
+        // All three approved regular-file spellings and the directory pair
+        // share one successful open per snapshot, independent of first spelling.
         try t.expectEqualSlices(usize, &.{ 1, 1, 1, 1 }, &Probe.opens);
         try Fixture.expectBodies(a, &current, "first marked body", "first directory body");
 
@@ -4382,9 +4435,8 @@ test "repeated exact marked prompt files and directories are admitted once per r
         try Fixture.expectBodies(a, &current, "fresh marked body", "fresh directory body");
     }
 
-    // Neither a third dot prefix nor a bare marked FILE spelling belongs to
-    // the new key pair. A genuinely distinct same-name FILE is also read,
-    // and must not replace the first selected template.
+    // A third dot prefix still opens separately. A genuinely distinct
+    // same-name FILE is also read, and must not replace the first template.
     try tmp.dir.createDirPath(plain, "work/m04-dedup-collision");
     try tmp.dir.writeFile(plain, .{ .sub_path = "work/m04-dedup-collision/m04-dedup-marked.md", .data = "later colliding body" });
     const distinct = [_][]const u8{
@@ -4404,8 +4456,39 @@ test "repeated exact marked prompt files and directories are admitted once per r
     Probe.reset(false);
     var separate = try Snapshot.load(gpa, io, cwd, null, distinct_opts);
     defer separate.deinit();
-    try t.expectEqualSlices(usize, &.{ 4, 2, 1, 2 }, &Probe.opens);
+    try t.expectEqualSlices(usize, &.{ 3, 2, 1, 2 }, &Probe.opens);
     try Fixture.expectBodies(a, &separate, "fresh marked body", "fresh directory body");
+
+    // A bare .md directory remains distinct from the existing dotted pair.
+    // The successful directory classification must not install a FILE key.
+    try tmp.dir.createDirPath(plain, "work/m04-dedup-folder.md");
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/m04-dedup-folder.md/m04-dedup-child.md", .data = "folder child body" });
+    const folder_bare = [_][]const u8{ "m04-dedup-folder.md", "./m04-dedup-folder.md", "././m04-dedup-folder.md" };
+    const folder_dotted = [_][]const u8{ "./m04-dedup-folder.md", "././m04-dedup-folder.md", "m04-dedup-folder.md" };
+    const folder_doubled = [_][]const u8{ "././m04-dedup-folder.md", "m04-dedup-folder.md", "./m04-dedup-folder.md" };
+    for ([_][]const []const u8{ &folder_bare, &folder_dotted, &folder_doubled }) |folder_order| {
+        var folder_opts = opts;
+        folder_opts.template_args = folder_order;
+        Probe.reset(false);
+        var folder_snapshot = try Snapshot.load(gpa, io, cwd, null, folder_opts);
+        defer folder_snapshot.deinit();
+        try t.expectEqualSlices(usize, &.{ 0, 2, 0, 2 }, &Probe.opens);
+        try t.expectEqual(@as(usize, 1), folder_snapshot.commands.len);
+        try t.expectEqualStrings("folder child body", (try folder_snapshot.expand(a, "/m04-dedup-child", "offline", "fixture")) orelse return error.TestUnexpectedResult);
+    }
+
+    // Explicit skills still visit every original spelling; the new key is
+    // marked-prompt-only, not a general path alias.
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/m04-dedup-marked.md", .data = "---\nname: m04-dedup-skill\ndescription: Fictional skill\n---\nFictional skill body" });
+    var skill_opts = opts;
+    skill_opts.template_args = &.{};
+    skill_opts.skill_args = &.{ "m04-dedup-marked.md", "./m04-dedup-marked.md", "././m04-dedup-marked.md" };
+    Probe.reset(false);
+    var skill_snapshot = try Snapshot.load(gpa, io, cwd, null, skill_opts);
+    defer skill_snapshot.deinit();
+    try t.expectEqualSlices(usize, &.{ 3, 0, 0, 0 }, &Probe.opens);
+    try t.expectEqual(@as(usize, 1), skill_snapshot.found.len);
+    try t.expectEqualStrings("m04-dedup-skill", skill_snapshot.found[0].name);
 }
 
 test "snapshot resolves explicit path while automatic discovery is disabled" {
