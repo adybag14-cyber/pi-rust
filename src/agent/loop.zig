@@ -660,6 +660,9 @@ pub const StartingCustom = struct {
 };
 
 pub const StartingCustomBlock = struct {
+    // Null retains the existing user-triggered starting block. A present
+    // trigger is itself a genuine custom row, before any staged messages.
+    trigger: ?StartingCustom = null,
     messages: []const StartingCustom = &.{},
     ids: [9][32]u8 = undefined,
     lengths: [9]usize = undefined,
@@ -671,6 +674,12 @@ pub const StartingCustomBlock = struct {
     fn validate(block: *const StartingCustomBlock) !void {
         if (block.count != 0 or block.rejected or block.accepted_activity or block.committed) return error.InvalidStartingCustomBlock;
         if (block.messages.len > 8) return error.TooManyNextTurnCustomMessages;
+        if (block.trigger) |message| {
+            if (!session_mod.validLabel(message.custom_type)) return error.InvalidCustomType;
+            if (message.content.len > 64 * 1024) return error.CustomMessageTooLarge;
+            if (std.mem.indexOfScalar(u8, message.content, 0) != null or !std.unicode.utf8ValidateSlice(message.content))
+                return error.BinaryInputNotSupported;
+        }
         var bytes: usize = 0;
         for (block.messages) |message| {
             if (!session_mod.validLabel(message.custom_type)) return error.InvalidCustomType;
@@ -698,10 +707,24 @@ pub const StartingCustomBlock = struct {
         return block.idAt(index + 1);
     }
 
+    pub fn triggerId(block: *const StartingCustomBlock) []const u8 {
+        std.debug.assert(block.committed and block.trigger != null);
+        return block.idAt(0);
+    }
+
     fn reject(block: *StartingCustomBlock, sess: *session_mod.Session, mark: session_mod.Session.PendingStartingInput) void {
-        var rows: [9][]const u8 = undefined;
-        for (rows[0..block.count], 0..) |*row, i| row.* = block.idAt(i);
-        block.rejected = sess.discardRejectedStartingInput(mark, rows[0..block.count]);
+        if (block.trigger != null) {
+            // No user row exists in this explicitly opted-in trigger. The
+            // same receipt-free exact suffix proof accepts only these IDs
+            // with the recorded custom role; no assistant/tool can match.
+            var rows: [9]session_mod.Session.QueuedInputRow = undefined;
+            for (rows[0..block.count], 0..) |*row, i| row.* = .{ .id = block.idAt(i), .custom = true };
+            block.rejected = sess.discardRejectedQueuedInput(mark, rows[0..block.count]);
+        } else {
+            var rows: [9][]const u8 = undefined;
+            for (rows[0..block.count], 0..) |*row, i| row.* = block.idAt(i);
+            block.rejected = sess.discardRejectedStartingInput(mark, rows[0..block.count]);
+        }
     }
 
     fn recordCommit(block: *StartingCustomBlock) void {
@@ -724,7 +747,8 @@ pub fn runStoredWithStartingCustom(
     block: *StartingCustomBlock,
 ) !RunResult {
     try block.validate();
-    if (block.messages.len == 0) return runStored(gpa, io, cwd, client, store, user_message, config, on_event, event_ctx);
+    if (block.trigger == null and block.messages.len == 0) return runStored(gpa, io, cwd, client, store, user_message, config, on_event, event_ctx);
+    if (block.trigger != null and (user_message.len != 0 or config.input_images.len != 0)) return error.InvalidStartingCustomBlock;
     if (config.max_turns == 0) return error.InvalidTurnLimit;
     const before = store.session.next_seq;
     var cfg = config;
@@ -814,6 +838,18 @@ pub fn run(
     return runObserved(gpa, io, cwd, client, sess, user_message, config, on_event, event_ctx, null, null, null);
 }
 
+fn appendStartingCustom(io: Io, sess: *session_mod.Session, message: StartingCustom) ![]const u8 {
+    return sess.append(.{
+        .id = "",
+        .parent_id = sess.lastEntryId(),
+        .role = "custom",
+        .custom_type = message.custom_type,
+        .content = message.content,
+        .display = message.display,
+        .timestamp_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()),
+    });
+}
+
 fn runObserved(
     gpa: std.mem.Allocator,
     io: Io,
@@ -838,7 +874,11 @@ fn runObserved(
         const active = try sess.branchEntries(gpa);
         defer gpa.free(active);
         const usage = config.usage(active, schemas);
-        var pending_tokens = context_budget.pendingTokens(user_message, config.input_images.len);
+        const trigger = if (starting) |block| block.trigger else null;
+        var pending_tokens = if (trigger) |message|
+            context_budget.pendingTokens(message.content, 0)
+        else
+            context_budget.pendingTokens(user_message, config.input_images.len);
         if (starting) |block| for (block.messages) |message| {
             pending_tokens +|= context_budget.pendingTokens(message.content, 0);
         };
@@ -861,28 +901,23 @@ fn runObserved(
             starting.?.reject(sess, mark);
         } else sess.discardRejectedInput(pending);
     }
-    try appendUser(io, sess, user_message, config.input_images, &media, on_event, event_ctx);
-    if (starting) |block| block.record(sess.lastEntryId().?);
-    // Keep the original user-entry fence, before the next-turn customs.
-    // An in-flight projection must preserve the entire starting block.
+    const trigger = if (starting) |block| block.trigger else null;
+    if (trigger) |message| {
+        if (config.inbox) |q| if (q.aborted()) return error.Aborted;
+        starting.?.record(try appendStartingCustom(io, sess, message));
+    } else {
+        try appendUser(io, sess, user_message, config.input_images, &media, on_event, event_ctx);
+        if (starting) |block| block.record(sess.lastEntryId().?);
+    }
+    // Preserve the genuine first starting entry (user or custom), before
+    // the next-turn customs. Projection must retain the entire block.
     const first_input: ?[]const u8 = if (config.auto_compact and config.compaction.window() != null)
         try scratch.allocator().dupe(u8, sess.lastEntryId().?)
     else
         null;
     if (starting) |block| {
         if (config.inbox) |q| if (q.aborted()) return error.Aborted;
-        for (block.messages) |message| {
-            const id = try sess.append(.{
-                .id = "",
-                .parent_id = sess.lastEntryId(),
-                .role = "custom",
-                .custom_type = message.custom_type,
-                .content = message.content,
-                .display = message.display,
-                .timestamp_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()),
-            });
-            block.record(id);
-        }
+        for (block.messages) |message| block.record(try appendStartingCustom(io, sess, message));
     }
     var projected_midrun = false;
 

@@ -3221,7 +3221,7 @@ pub const AgentSession = struct {
         try self.next_turn_custom.admit(self, message);
     }
 
-    /// Only this explicit admission consumes the owner-bound next-turn FIFO.
+    /// Explicitly consume the owner-bound next-turn FIFO with a user prompt.
     /// Its rows follow the ordinary starting user entry, before the existing
     /// model request. Pairs describe only successfully committed records.
     pub fn promptInputWithNextTurnCustomMessages(self: *AgentSession, input: Input, listener: ?Listener, commits: CustomCommitListener) !agent.RunResult {
@@ -3232,6 +3232,48 @@ pub const AgentSession = struct {
             if (next_run.binding) |binding| {
                 if (binding.sameOwner(self)) self.deliverNextTurnCustomPairs(&next_run.block, commits);
             }
+        }
+        return result;
+    }
+
+    /// Explicit idle host trigger. This starts a real custom-role message,
+    /// never a synthetic user prompt. A valid retained next-turn FIFO must
+    /// be consumed only through one of the separate explicit admissions.
+    pub fn promptCustomMessage(self: *AgentSession, message: CustomMessage, listener: ?Listener, commits: CustomCommitListener) !agent.RunResult {
+        return self.runPromptCustom(message, listener, commits, false);
+    }
+
+    /// Explicit custom trigger followed by the existing owner-bound FIFO.
+    /// The trigger's per-message allowance is separate from that FIFO's
+    /// eight-message / 64 KiB cumulative allowance.
+    pub fn promptCustomMessageWithNextTurnCustomMessages(self: *AgentSession, message: CustomMessage, listener: ?Listener, commits: CustomCommitListener) !agent.RunResult {
+        return self.runPromptCustom(message, listener, commits, true);
+    }
+
+    fn runPromptCustom(self: *AgentSession, message: CustomMessage, listener: ?Listener, commits: CustomCommitListener, consume_staged: bool) !agent.RunResult {
+        try self.ensureSwitchable();
+        try self.queue.requireIdleModes();
+        try self.next_turn_custom.checkOwner(self);
+        if (!consume_staged and self.next_turn_custom.fifo.count != 0) return error.PendingNextTurnCustomMessages;
+        try message.validateForStorage();
+        // Retain the actual submitted type and literal content before any
+        // native activity or listener can run; no user/image admission.
+        var memory = std.heap.ArenaAllocator.init(self.gpa);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        var next_run: NextTurnCustomRun = .{};
+        defer next_run.fifo.clear(self.gpa);
+        next_run.block.trigger = .{
+            .custom_type = try arena.dupe(u8, message.custom_type),
+            .content = try arena.dupe(u8, message.content),
+            .display = message.display,
+        };
+        const result = self.runPromptInputWithNextTurn(.{}, if (listener) |local| CallListener{ .legacy = local } else null, null, &next_run, null);
+        if (next_run.block.committed) {
+            // A nonempty consumed FIFO retains its exact prior selection
+            // binding. A trigger alone was admitted on this same idle owner.
+            const same = if (next_run.binding) |binding| binding.sameOwner(self) else true;
+            if (same) self.deliverNextTurnCustomPairs(&next_run.block, commits);
         }
         return result;
     }
@@ -3313,14 +3355,24 @@ pub const AgentSession = struct {
         // Projections normally retain original stored IDs. Verify the whole
         // bounded receipt before publishing any pair; never substitute a
         // projected copy or describe an unexpected missing record.
-        var rows: [8]*const agent.SessionEntry = undefined;
+        var rows: [9]*const agent.SessionEntry = undefined;
+        var offset: usize = 0;
+        if (block.trigger) |message| {
+            const row = self.store.session.entry(block.triggerId()) orelse return;
+            const kind = row.custom_type orelse return;
+            if (row.kind != .message or !std.mem.eql(u8, row.role, "custom") or
+                !std.mem.eql(u8, kind, message.custom_type) or !std.mem.eql(u8, row.content, message.content) or
+                row.display != message.display) return;
+            rows[0] = row;
+            offset = 1;
+        }
         for (block.messages, 0..) |message, i| {
             const row = self.store.session.entry(block.customIdAt(i)) orelse return;
             const kind = row.custom_type orelse return;
             if (row.kind != .message or !std.mem.eql(u8, row.role, "custom") or
                 !std.mem.eql(u8, kind, message.custom_type) or !std.mem.eql(u8, row.content, message.content) or
                 row.display != message.display) return;
-            rows[i] = row;
+            rows[offset + i] = row;
         }
         self.running = true;
         self.reading_archive = true;
@@ -3330,7 +3382,7 @@ pub const AgentSession = struct {
             self.reading_archive = false;
             self.running = false;
         }
-        for (rows[0..block.messages.len]) |committed| {
+        for (rows[0 .. offset + block.messages.len]) |committed| {
             var event: CustomCommitEvent = .{
                 .kind = .message_start,
                 .entry_id = committed.id,
@@ -3461,10 +3513,12 @@ pub const AgentSession = struct {
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
         const arena = scratch.allocator();
-        const images = try self.prepare(arena, caller_input);
+        const custom_trigger = if (next_run) |next| next.block.trigger != null else false;
+        const images: []const ai.images.Image = if (custom_trigger) &.{} else try self.prepare(arena, caller_input);
         // The submitted text must not change during pre-input notifications.
+        // Custom triggers were already copied by their separate admission.
         var input = caller_input;
-        input.text = try arena.dupe(u8, caller_input.text);
+        if (!custom_trigger) input.text = try arena.dupe(u8, caller_input.text);
         self.running = true;
         defer self.finishDelivery();
         var outcome: ?NativePromptOutcome = null;
