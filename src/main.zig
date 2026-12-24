@@ -185,7 +185,7 @@ fn start(init: std.process.Init) !void {
             return;
         }
         if (std.mem.eql(u8, cmd, "mcp")) return coding.mcp.run(gpa, io, agent_dir, cli.command_args.items, cli.offline);
-        try runPackageCommand(gpa, io, environ, arena, cmd, cli.command_args.items);
+        try runPackageCommand(gpa, io, environ, arena, cmd, cli.command_args.items, cli.agent_dir == null);
         return;
     }
 
@@ -1863,6 +1863,7 @@ fn runPackageCommand(
     arena: std.mem.Allocator,
     cmd: []const u8,
     cmd_args: []const []const u8,
+    allow_direct_local: bool,
 ) !void {
     if (std.mem.eql(u8, cmd, "config")) {
         const choice = coding.packages.configOptions(cmd_args) catch |err| return packageUsageError(cmd, err);
@@ -1950,7 +1951,12 @@ fn runPackageCommand(
             }
         }
     } else if (std.mem.eql(u8, cmd, "remove") or std.mem.eql(u8, cmd, "uninstall")) {
-        if (try coding.packages.remove(gpa, io, agent_dir, source.?)) {
+        const selector = source.?;
+        const removed = if (local and allow_direct_local and std.mem.startsWith(u8, selector, "./"))
+            try coding.packages.removeFromCwd(gpa, io, agent_dir, cwd, selector)
+        else
+            try coding.packages.remove(gpa, io, agent_dir, selector);
+        if (removed) {
             try tui.render.printLine(io, "Removed.");
         } else {
             return error.PackageNotFound;
