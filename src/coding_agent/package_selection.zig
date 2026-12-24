@@ -427,6 +427,24 @@ fn sameInstalledProjectMember(comptime kind: InstalledProjectMemberKind, left: [
     return if (kind == .palette) packages.samePaletteMember(left, right) else std.mem.eql(u8, left, right);
 }
 
+fn literalInstalledSkillExclusion(raw: []const u8) ![]const u8 {
+    const path = if (std.mem.startsWith(u8, raw, "./")) raw[2..] else raw;
+    if (!grammar.isPortableRelativePath(path)) return error.InvalidPackageSkillPath;
+    return path;
+}
+
+fn installedSkillMarkerParent(positives: []const []const u8, path: []const u8) !?usize {
+    const marker = "/SKILL.md";
+    var selected: ?usize = null;
+    for (positives, 0..) |member, index| {
+        if (!std.mem.endsWith(u8, member, marker)) continue;
+        if (!std.mem.eql(u8, member[0 .. member.len - marker.len], path)) continue;
+        if (selected != null) return error.InvalidPackageSkillFilter;
+        selected = index;
+    }
+    return selected;
+}
+
 // Negative entries can only subtract from the same held registered row's
 // explicit literal positives. They cannot introduce a filesystem candidate.
 fn parseInstalledProjectMembers(a: Allocator, value: std.json.Value, comptime kind: InstalledProjectMemberKind, held_registered: bool) ![]const []const u8 {
@@ -466,7 +484,7 @@ fn parseInstalledProjectMembers(a: Allocator, value: std.json.Value, comptime ki
         const subtract = std.mem.startsWith(u8, item.string, "-");
         const raw = if (subtract) item.string[1..] else item.string;
         const member = switch (kind) {
-            .skill => try packages.literalSkillMember(raw),
+            .skill => if (subtract) try literalInstalledSkillExclusion(raw) else try packages.literalSkillMember(raw),
             .prompt => try packages.literalPromptMember(raw),
             .palette => try packages.literalPaletteMember(raw),
         };
@@ -484,9 +502,16 @@ fn parseInstalledProjectMembers(a: Allocator, value: std.json.Value, comptime ki
     for (exclusions[0..exclusion_count]) |member| {
         // Preserve byte-exact normalized identity; no case or path aliases
         // are introduced by subtraction, even for an admitted palette list.
-        const index = for (positives[0..positive_count], 0..) |name, i| {
+        const exact: ?usize = for (positives[0..positive_count], 0..) |name, i| {
             if (std.mem.eql(u8, member, name)) break i;
-        } else return invalid;
+        } else null;
+        // Preserve the existing exact-file decision first. Only an unmatched
+        // skill exclusion can name a single immediate listed marker parent.
+        const index = exact orelse if (kind == .skill)
+            (try installedSkillMarkerParent(positives[0..positive_count], member)) orelse return invalid
+        else
+            return invalid;
+        if (removed[index]) return duplicate;
         removed[index] = true;
     }
     var kept: usize = 0;
@@ -1228,6 +1253,58 @@ test "held registered project literal exclusions subtract only from positive mem
     try t.expectError(error.InvalidPackagePromptPath, parseMarkdownMembers(a, signed, false));
     const signed_palette = try std.json.parseFromSliceLeaky(std.json.Value, a, "[\"palettes/keep.json\",\"-palettes/keep.json\"]", .{});
     try t.expectError(error.InvalidPackagePalettePath, parsePaletteMembers(a, signed_palette));
+}
+
+test "held project skill exclusions match only one immediate listed marker parent" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = fixture_base;
+    const base = cwd ++ std.fs.path.sep_str ++ ".pi";
+    const row: packages.Package = .{ .name = "marker-parent", .path = base ++ std.fs.path.sep_str ++ "bundle" };
+    const lists = [_][]const u8{
+        "[\"skills/review/SKILL.md\",\"skills/review-extra/SKILL.md\",\"skills/review/examples/SKILL.md\",\"skills/review/ordinary.md\",\"-skills/review\"]",
+        "[\"-./skills/review\",\"skills/review/SKILL.md\",\"skills/review-extra/SKILL.md\",\"skills/review/examples/SKILL.md\",\"skills/review/ordinary.md\"]",
+    };
+    for (lists) |list| {
+        const raw = try std.fmt.allocPrint(a, "{{\"packages\":[{{\"source\":\"./bundle\",\"skills\":{s}}}]}}", .{list});
+        const settings = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        const policy = try compileProjectPackagePolicyProjection(a, settings, cwd, &.{row}, null, false, base);
+        const members = projectMemberFilters(policy.installed, row.path).?.skills.?;
+        try t.expectEqual(@as(usize, 3), members.len);
+        try t.expectEqualStrings("skills/review-extra/SKILL.md", members[0]);
+        try t.expectEqualStrings("skills/review/examples/SKILL.md", members[1]);
+        try t.expectEqualStrings("skills/review/ordinary.md", members[2]);
+    }
+    const empty = try std.json.parseFromSliceLeaky(std.json.Value, a, "[\"skills/review/SKILL.md\",\"-skills/review\"]", .{});
+    try t.expectEqual(@as(usize, 0), (try parseInstalledProjectMembers(a, empty, .skill, true)).len);
+    // A collision is only lexical here. A real directory and file cannot
+    // occupy the same path. Its original exact-file meaning wins unchanged.
+    const collision = try std.json.parseFromSliceLeaky(std.json.Value, a, "[\"skills/review.md\",\"skills/review.md/SKILL.md\",\"-./skills/review.md\"]", .{});
+    const survivor = try parseInstalledProjectMembers(a, collision, .skill, true);
+    try t.expectEqual(@as(usize, 1), survivor.len);
+    try t.expectEqualStrings("skills/review.md/SKILL.md", survivor[0]);
+    const refusals = [_]struct { list: []const u8, failure: anyerror }{
+        .{ .list = "[\"-skills/review\"]", .failure = error.InvalidPackageSkillFilter },
+        .{ .list = "[\"skills/review/examples/SKILL.md\",\"skills/review/ordinary.md\",\"-skills/review\"]", .failure = error.InvalidPackageSkillFilter },
+        .{ .list = "[\"skills/review/SKILL.md\",\"-review\"]", .failure = error.InvalidPackageSkillFilter },
+        .{ .list = "[\"skills/review/SKILL.md\",\"-../skills/review\"]", .failure = error.InvalidPackageSkillPath },
+        .{ .list = "[\"skills/review/SKILL.md\",\"-skills/review/**\"]", .failure = error.InvalidPackageSkillPath },
+        .{ .list = "[\"skills/review/SKILL.md\",\"-skills/review/\"]", .failure = error.InvalidPackageSkillPath },
+        .{ .list = "[\"skills/review/SKILL.md\",\"-skills/review\",\"-./skills/review\"]", .failure = error.DuplicatePackageSkillPath },
+        .{ .list = "[\"skills/review/SKILL.md\",\"-skills/review\",\"-skills/review/SKILL.md\"]", .failure = error.DuplicatePackageSkillPath },
+        .{ .list = "[\"-skills/review/SKILL.md\",\"-skills/review\",\"skills/review/SKILL.md\"]", .failure = error.DuplicatePackageSkillPath },
+        .{ .list = "[\"skills/review/SKILL.md\",\"./skills/review/SKILL.md\",\"-skills/review\"]", .failure = error.DuplicatePackageSkillPath },
+    };
+    for (refusals) |example| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, a, example.list, .{});
+        try t.expectError(example.failure, parseInstalledProjectMembers(a, value, .skill, true));
+    }
+    // A malformed candidate set cannot silently map one parent twice.
+    try t.expectError(error.InvalidPackageSkillFilter, installedSkillMarkerParent(&.{ "skills/review/SKILL.md", "skills/review/SKILL.md" }, "skills/review"));
+    try t.expectError(error.InvalidPackageSkillPath, parseInstalledProjectMembers(a, empty, .skill, false));
+    try t.expectError(error.InvalidPackageSkillPath, parseMarkdownDenials(a, try std.json.parseFromSliceLeaky(std.json.Value, a, "[\"-skills/review\"]", .{}), true));
 }
 
 test "typed project package filters share exact held and compatibility registry identities" {
