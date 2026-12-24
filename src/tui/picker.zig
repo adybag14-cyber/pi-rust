@@ -2408,48 +2408,91 @@ fn selectMenuImpl(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
     defer if (menu.threads) |rows| a.free(rows);
     const keyboard = Keyboard.enter(io) orelse return error.PickerUnavailable;
     menu.owned_wrapped_idle = tty.idle_composer_resize and bindings.owned_wrapped_idle and menu.transcript_originals != null;
-    var restore = true;
-    defer if (restore) keyboard.restore() catch {};
     menu.terminal_rows = keyboard.rows;
     menu.page = menu.pageFor(keyboard.rows);
-    try render.printLine(io, title);
-    if (order != null) {
-        try menu.printModelScopeKeys(a, io, keyboard.columns);
+    return runPickerTerminal(keyboard, PickerTerminalUI{
+        .a = a,
+        .io = io,
+        .reader = reader,
+        .title = title,
+        .initial = initial,
+        .width = keyboard.columns,
+        .menu = &menu,
+    }, menu.transcript_wheel != null);
+}
+
+const PickerTerminalUI = struct {
+    a: Allocator,
+    io: Io,
+    reader: *Io.Reader,
+    title: []const u8,
+    initial: usize,
+    width: usize,
+    menu: *Menu,
+
+    fn paint(self: PickerTerminalUI) !void {
+        const menu = self.menu;
+        try render.printLine(self.io, self.title);
+        if (menu.order != null) try menu.printModelScopeKeys(self.a, self.io, self.width);
+        if (menu.saved != null) try menu.printResumeKeys(self.a, self.io, self.width);
+        if (menu.tree != null) {
+            try render.printLine(self.io, "Left fold/parent | Right expand/child | * active tip");
+            try menu.printTreeKeys(self.a, self.io, self.width);
+            try menu.printTreeCopyKeys(self.a, self.io, self.width);
+        }
+        try menu.printSaveKeys(self.a, self.io, self.width);
+        const footer = if (menu.order != null)
+            (if (menu.scopeControlSApplies()) "Type to filter | Space toggle | Enter/Ctrl+S apply | Ctrl+C cancel" else "Type to filter | Space toggle | Enter apply | Ctrl+C cancel")
+        else if (menu.checked != null)
+            "Filter | Space toggle | Ctrl+A all | Ctrl+X none | Enter apply | Ctrl+C cancel"
+        else if (menu.editable_tree != null and menu.tree_keys.isDefault())
+            "Filter | Shift+L (encoded) edit label | Enter select | Ctrl+C cancel"
+        else if (menu.picker_moves.isDefault())
+            "Type to filter | Up/Down | Enter select | Ctrl+C cancel"
+        else
+            "Type to filter | Configured picker keys | Enter select | Ctrl+C cancel";
+        try Menu.hintLine(self.io, self.width, footer);
     }
-    if (saved != null) {
-        try menu.printResumeKeys(a, io, keyboard.columns);
+
+    fn enableMouse(self: PickerTerminalUI) !void {
+        try render.writeAll(self.io, "\x1b[?1000h\x1b[?1006h");
     }
-    if (tree != null) {
-        try render.printLine(io, "Left fold/parent | Right expand/child | * active tip");
-        try menu.printTreeKeys(a, io, keyboard.columns);
-        try menu.printTreeCopyKeys(a, io, keyboard.columns);
+
+    fn disableMouse(self: PickerTerminalUI) !void {
+        try render.writeAll(self.io, "\x1b[?1006l\x1b[?1000l");
     }
-    try menu.printSaveKeys(a, io, keyboard.columns);
-    const footer = if (order != null)
-        (if (menu.scopeControlSApplies()) "Type to filter | Space toggle | Enter/Ctrl+S apply | Ctrl+C cancel" else "Type to filter | Space toggle | Enter apply | Ctrl+C cancel")
-    else if (checked != null)
-        "Filter | Space toggle | Ctrl+A all | Ctrl+X none | Enter apply | Ctrl+C cancel"
-    else if (menu.editable_tree != null and menu.tree_keys.isDefault())
-        "Filter | Shift+L (encoded) edit label | Enter select | Ctrl+C cancel"
-    else if (menu.picker_moves.isDefault())
-        "Type to filter | Up/Down | Enter select | Ctrl+C cancel"
-    else
-        "Type to filter | Configured picker keys | Enter select | Ctrl+C cancel";
-    try Menu.hintLine(io, keyboard.columns, footer);
-    // Request mouse events only inside the explicitly opted-in transcript
-    // picker. Restore them before returning to the composer on every path.
-    var mouse = menu.transcript_wheel != null;
-    const disable_mouse = "\x1b[?1006l\x1b[?1000l";
-    defer if (mouse) render.writeAll(io, disable_mouse) catch {};
-    if (mouse) try render.writeAll(io, "\x1b[?1000h\x1b[?1006h");
-    const choice = try menu.choose(a, reader, io, keyboard.columns, initial);
-    if (mouse) {
-        try render.writeAll(io, disable_mouse);
-        mouse = false;
+
+    fn choose(self: PickerTerminalUI) !?usize {
+        return self.menu.choose(self.a, self.reader, self.io, self.width, self.initial);
     }
+
+    fn finish(self: PickerTerminalUI) !void {
+        try render.writeAll(self.io, "\n");
+    }
+};
+
+fn pickerTerminalBody(ui: anytype, wants_mouse: bool, mouse_attempted: *bool) !?usize {
+    try ui.paint();
+    if (wants_mouse) {
+        // A failed enable might have partially written the control sequence.
+        // From the first enable attempt onward, cleanup owns one disable.
+        mouse_attempted.* = true;
+        try ui.enableMouse();
+    }
+    return ui.choose();
+}
+
+// The acquired keyboard belongs to this single exit boundary. Capture all
+// body errors, clean up admitted mouse mode before restoring the keyboard,
+// and never perform another terminal operation after restoration fails.
+fn runPickerTerminal(keyboard: anytype, ui: anytype, wants_mouse: bool) !?usize {
+    var mouse_attempted = false;
+    const answer = pickerTerminalBody(ui, wants_mouse, &mouse_attempted);
+    const mouse_cleanup: anyerror!void = if (mouse_attempted) ui.disableMouse() else {};
     keyboard.restore() catch return error.TerminalRestoreFailed;
-    restore = false;
-    try render.writeAll(io, "\n");
+    const choice = try answer;
+    try mouse_cleanup;
+    try ui.finish();
     return choice;
 }
 

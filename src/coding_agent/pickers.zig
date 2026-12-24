@@ -70,13 +70,26 @@ fn selectFlatTracked(ctx: slash.SlashContext, reader: *Io.Reader, title: []const
 fn selectFlatTrackedWithForkEscapeTimeout(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, state: @import("../tui/capabilities.zig").ProgramState, cancelled: ?*bool, fork_rows: bool, fork_escape_timeout_ms: ?u16) !?usize {
     const status = if (labels.len != 0) ctx.program_status else null;
     if (status) |active| active.report(state);
-    defer if (status) |active| active.restoreSettled();
-    if (fork_rows) {
+    const outcome: anyerror!?usize = if (fork_rows) result: {
         std.debug.assert(fork_escape_timeout_ms == null or cancelled == null);
-        return picker.selectForkMenuWithEscapeTimeout(ctx.gpa, ctx.io, reader, title, labels, initial, profileMoves(ctx), fork_escape_timeout_ms, cancelled);
+        break :result picker.selectForkMenuWithEscapeTimeout(ctx.gpa, ctx.io, reader, title, labels, initial, profileMoves(ctx), fork_escape_timeout_ms, cancelled);
+    } else result: {
+        std.debug.assert(fork_escape_timeout_ms == null);
+        break :result selectTracked(ctx, reader, title, labels, initial, .flat, .{ .moves = profileMoves(ctx) }, cancelled);
+    };
+    return settlePickerStatus(status, outcome);
+}
+
+fn settlePickerStatus(status: anytype, outcome: anyerror!?usize) !?usize {
+    if (outcome) |choice| {
+        if (status) |active| active.restoreSettled();
+        return choice;
+    } else |err| {
+        // A failed keyboard restore is fatal. A lifecycle/status repaint
+        // after that failure would be another unsafe terminal write.
+        if (err != error.TerminalRestoreFailed) if (status) |active| active.restoreSettled();
+        return err;
     }
-    std.debug.assert(fork_escape_timeout_ms == null);
-    return selectTracked(ctx, reader, title, labels, initial, .flat, .{ .moves = profileMoves(ctx) }, cancelled);
 }
 
 fn selectTracked(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: picker.Layout, bindings: picker.PickerKeys, cancelled: ?*bool) !?usize {
