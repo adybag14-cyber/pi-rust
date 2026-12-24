@@ -603,6 +603,7 @@ fn foregroundForkAuthoredDraft(ctx: *Case) !void {
             },
             .timeout_ms = 15_000,
             .stage_timeout_ms = 10_000,
+            .report_timeout_state = true,
         });
         try t.expect(result.term == .exited and result.term.exited == 0);
         try Fixture.requireSaved(ctx, scenario.reply, scenario.expected);
@@ -623,6 +624,7 @@ fn foregroundForkAuthoredDraft(ctx: *Case) !void {
         },
         .timeout_ms = 15_000,
         .stage_timeout_ms = 10_000,
+        .report_timeout_state = true,
     });
     try t.expect(cancel_result.term == .exited and cancel_result.term.exited == 0);
     try Case.absent(cancel_result.output, Fixture.picked);
