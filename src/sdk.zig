@@ -1025,9 +1025,20 @@ pub const State = struct {
 const Delivery = struct {
     session: *AgentSession,
     local: ?CallListener,
+    completed_receipt: bool = false,
 
     fn dispatch(raw: ?*anyopaque, event: agent.AgentEvent) void {
         const delivery: *Delivery = @ptrCast(@alignCast(raw.?));
+        if (event.kind == .done) {
+            // The stored run still owes its final save. No borrowed text
+            // needs to survive the engine callback.
+            delivery.completed_receipt = true;
+            return;
+        }
+        delivery.deliver(event);
+    }
+
+    fn deliver(delivery: *Delivery, event: agent.AgentEvent) void {
         // Registration and resizing are disabled during dispatch. Removal
         // disarms its slot immediately, including later in this same event.
         for (delivery.session.observers.items) |*slot| {
@@ -3240,6 +3251,8 @@ pub const AgentSession = struct {
             outcome = if (err == error.Aborted) .aborted else .failed;
             return err;
         };
+        if (delivery.completed_receipt)
+            delivery.deliver(.{ .kind = .done, .text = result.final_text });
         outcome = .succeeded;
         return result;
     }
@@ -9698,6 +9711,170 @@ test "SDK ordered subscriptions support immediate removal, callback status and s
     defer third.deinit(a);
     try t.expectEqualStrings("abcbc", p.order[0..p.n]);
     try t.expectEqualStrings("fixture", s.state().model.?);
+}
+
+test "SDK ordinary completion notifications follow successful Store save" {
+    const t = std.testing;
+    const a = t.allocator;
+    const reply = "fictional reply";
+    const staged: CustomMessage = .{ .custom_type = "deferred-fixture", .content = "owned note after old turn", .display = false };
+    const CompletionSaveWitness = struct {
+        owner: *AgentSession = undefined,
+        replacement: ?*AgentSession = null,
+        events: [8]agent.EventKind = undefined,
+        registered: usize = 0,
+        local: usize = 0,
+        completions: usize = 0,
+        outcomes: usize = 0,
+        outcome: ?NativePromptOutcome = null,
+        done_address: ?usize = null,
+        replacement_committed: bool = false,
+        staged_once: bool = false,
+        clean: bool = true,
+
+        fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+
+        fn diskMatches(owner: *const AgentSession) !bool {
+            const raw = try Io.Dir.cwd().readFileAlloc(t.io, owner.store.path.?, a, .limited(64 * 1024));
+            defer a.free(raw);
+            const exact = try owner.store.session.toJsonl(a);
+            defer a.free(exact);
+            return std.mem.eql(u8, raw, exact);
+        }
+
+        fn registeredEvent(raw: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.registered != self.local or self.registered == self.events.len) {
+                self.clean = false;
+                return;
+            }
+            self.events[self.registered] = event.kind;
+            self.registered += 1;
+            const owner = self.owner;
+            if (!owner.state().running or self.outcomes != 0) self.clean = false;
+            switch (event.kind) {
+                .assistant => {
+                    if (!owner.store.session.dirty or owner.store.session.entries.items.len != 3)
+                        self.clean = false;
+                    if (self.replacement) |alternate| {
+                        alternate.sendCustomMessage(.{ .custom_type = "winner", .content = "other fictional owner committed", .display = true }) catch {
+                            self.clean = false;
+                            return;
+                        };
+                        self.replacement_committed = true;
+                    }
+                },
+                .done => {
+                    self.completions += 1;
+                    self.done_address = @intFromPtr(event.text.ptr);
+                    if (self.replacement != null or !std.mem.eql(u8, event.text, reply) or
+                        event.entry_id != null or event.usage != null or owner.store.session.dirty or
+                        !owner.store.exists or owner.store.session.entries.items.len != 3 or owner.abort())
+                        self.clean = false;
+                    const matches = diskMatches(owner) catch false;
+                    if (!matches) self.clean = false;
+                    t.expectError(error.TurnAlreadyFinished, owner.followUp("closed fictional draft")) catch {
+                        self.clean = false;
+                    };
+                },
+                else => {},
+            }
+        }
+
+        fn localEvent(raw: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.local + 1 != self.registered or self.events[self.local] != event.kind) {
+                self.clean = false;
+                return;
+            }
+            self.local += 1;
+            if (event.kind == .assistant) {
+                const admission = self.owner.stageCustomMessageAfterRun(staged) catch {
+                    self.clean = false;
+                    return;
+                };
+                self.staged_once = admission == .staged;
+            }
+            if (event.kind == .done and (!self.staged_once or self.completions != 1 or
+                self.done_address != @as(?usize, @intFromPtr(event.text.ptr))))
+                self.clean = false;
+        }
+
+        fn promptOutcome(raw: ?*anyopaque, outcome: NativePromptOutcome) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.outcomes += 1;
+            self.outcome = outcome;
+            if (self.registered != self.local or !self.owner.state().running or
+                self.owner.store.session.entries.items.len != 3 or !self.staged_once or
+                self.completions != @as(usize, @intFromBool(outcome == .succeeded)))
+                self.clean = false;
+        }
+    };
+
+    for ([_]bool{ false, true }) |refuse| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+        const directory = path_buffer[0..try tmp.dir.realPath(t.io, &path_buffer)];
+        var mock = try ai.mock.MockModel.loadFromJson(a,
+            \\[{"chunks":["fictional ","reply"],"expect":{"tools":[]}}]
+        );
+        defer mock.deinit(a);
+        var witness: CompletionSaveWitness = .{};
+        const plain: Options = .{
+            .client = mock.client(),
+            .id = "completion-save-fixture",
+            .cwd = directory,
+            .directory = directory,
+        };
+        var observed = plain;
+        observed.native_extension = .{
+            .id = "completion.fixture",
+            .manifest = "{\"id\":\"completion.fixture\",\"version\":1,\"capability\":\"lifecycle-prompt-outcomes\"}",
+            .context = &witness,
+            .receive = CompletionSaveWitness.lifecycle,
+            .observe_prompt = CompletionSaveWitness.promptOutcome,
+        };
+        var live = try createAgentSession(a, t.io, observed);
+        defer live.deinit();
+        witness.owner = &live;
+        try live.sendCustomMessage(.{ .custom_type = "seed", .content = "original fictional row", .display = false });
+        var alternate = try createAgentSession(a, t.io, plain);
+        defer alternate.deinit();
+        if (refuse) witness.replacement = &alternate;
+        const token = try live.subscribe(.{ .context = &witness, .receive = CompletionSaveWitness.registeredEvent });
+        var result = live.promptInputWithDeferredCustomMessage(
+            .{ .text = "owned fictional request" },
+            .{ .context = &witness, .receive = CompletionSaveWitness.localEvent },
+        );
+        defer result.deinit(a);
+        try t.expect(witness.clean and witness.staged_once and witness.outcomes == 1);
+        try t.expectEqual(witness.registered, witness.local);
+        try t.expectEqual(@as(usize, 1), mock.index);
+        try t.expect(!live.state().running and !live.queue.busy() and live.pending() == 0);
+        try t.expect(live.deferred_custom_delivery == null and live.unsubscribe(token));
+        const before_done = [_]agent.EventKind{ .user, .text_delta, .text_delta, .assistant };
+        if (refuse) {
+            try t.expectEqualSlices(agent.EventKind, &before_done, witness.events[0..witness.registered]);
+            try t.expect(witness.replacement_committed and witness.completions == 0 and witness.done_address == null);
+            try t.expectEqual(@as(?NativePromptOutcome, .failed), witness.outcome);
+            try t.expect(result.prompt == .run_failed and result.prompt.run_failed == error.SessionChanged);
+            try t.expect(result.custom == .discarded and result.custom.discarded == .run_failed);
+            try t.expect(live.store.session.dirty and live.store.session.entries.items.len == 3);
+            try t.expectEqual(@as(usize, 2), alternate.store.session.entries.items.len);
+            try t.expect(try CompletionSaveWitness.diskMatches(&alternate));
+        } else {
+            try t.expectEqualSlices(agent.EventKind, &(before_done ++ [_]agent.EventKind{.done}), witness.events[0..witness.registered]);
+            try t.expect(witness.completions == 1 and !witness.replacement_committed);
+            try t.expectEqual(@as(?NativePromptOutcome, .succeeded), witness.outcome);
+            try t.expect(result.prompt == .completed and result.custom == .committed);
+            try t.expectEqualStrings(reply, result.prompt.completed.final_text);
+            try t.expectEqual(@as(?usize, @intFromPtr(result.prompt.completed.final_text.ptr)), witness.done_address);
+            try t.expectEqual(@as(usize, 4), live.store.session.entries.items.len);
+            try t.expectEqualStrings(staged.content, live.store.session.entries.items[3].content);
+            try t.expect(try CompletionSaveWitness.diskMatches(&live));
+        }
+    }
 }
 
 test "SDK controlled per-call listener can stop without interrupting other delivery" {
