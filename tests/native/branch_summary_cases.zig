@@ -17,8 +17,53 @@ const modal = "Summarize branch? (configured callback)";
 const custom_title = "Custom summarization instructions (256 bytes max; Ctrl+C cancels)";
 const Arm = enum { plain, skip_prompt, custom_after_cancel, default_after_back, abort };
 
+const Filter = pi.tui.picker.Filter;
+const FilterConfiguration = struct {
+    owner: ?Filter = null,
+    project: ?Filter = null,
+    expected: Filter = .default,
+    visible_count: usize = 6,
+    abort: bool = false,
+};
+
+// Separate follow-on case; the original five-arm fixture above/below keeps
+// its exact unconfigured host behavior and historical terminal tapes.
+const FilterArm = enum {
+    filter_omitted_cancel,
+    filter_omitted_abort,
+    filter_explicit_default_cancel,
+    filter_explicit_default_abort,
+    filter_users_cancel,
+    filter_users_abort,
+    filter_labeled_cancel,
+    filter_labeled_abort,
+    filter_project_no_tools_cancel,
+    filter_project_no_tools_abort,
+
+    fn configuration(self: FilterArm) FilterConfiguration {
+        var config: FilterConfiguration = switch (self) {
+            .filter_omitted_cancel, .filter_omitted_abort => .{},
+            .filter_explicit_default_cancel, .filter_explicit_default_abort => .{ .owner = .default },
+            .filter_users_cancel, .filter_users_abort => .{ .owner = .users, .expected = .users, .visible_count = 3 },
+            .filter_labeled_cancel, .filter_labeled_abort => .{ .owner = .labeled, .expected = .labeled, .visible_count = 2 },
+            .filter_project_no_tools_cancel, .filter_project_no_tools_abort => .{
+                .owner = .users,
+                .project = .no_tools,
+                .expected = .no_tools,
+                .visible_count = 5,
+            },
+        };
+        config.abort = switch (self) {
+            .filter_omitted_abort, .filter_explicit_default_abort, .filter_users_abort, .filter_labeled_abort, .filter_project_no_tools_abort => true,
+            else => false,
+        };
+        return config;
+    }
+};
+
 pub const cases = .{
     .{ "test_offline_injected_tree_summary_real_terminal_dispatch", realTerminalDispatch },
+    .{ "test_offline_injected_tree_summary_restores_configured_filter", restoresConfiguredFilter },
 };
 
 fn realTerminalDispatch(ctx: *Case) !void {
@@ -101,6 +146,59 @@ fn realTerminalDispatch(ctx: *Case) !void {
     }
 }
 
+fn restoresConfiguredFilter(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    try ctx.write(marker_name, marker_content);
+    const binary = ctx.binary;
+    ctx.binary = ctx.runner;
+    defer ctx.binary = binary;
+    try ctx.env.put("TERM", "xterm-256color");
+
+    for (std.meta.tags(FilterArm)) |arm| {
+        const config = arm.configuration();
+        const initial = try std.fmt.allocPrint(ctx.a, " {s} Filter:", .{@tagName(config.expected)});
+        const queried = try std.fmt.allocPrint(ctx.a, "[1/1] {s} Filter: {s}", .{ @tagName(config.expected), target_text });
+        // In each configured view the selected original is the last visible
+        // row; the header is an exact fresh focus witness after reopening.
+        const restored = try std.fmt.allocPrint(ctx.a, "[{d}/{d}] {s} Filter:", .{ config.visible_count, config.visible_count, @tagName(config.expected) });
+        const select_target = [_]Stage{
+            .{ .wait_for = .{ .saw = initial }, .keys = target_text },
+            .{ .wait_for = .{ .saw = queried }, .keys = "\r" },
+        };
+        const cancel = select_target ++ [_]Stage{
+            .{ .wait_for = .{ .saw = modal }, .keys = "\x03" },
+            .{ .wait_for = .{ .saw = restored }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\r" },
+        };
+        const abort = select_target ++ [_]Stage{
+            .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\r" },
+            .{ .wait_for = .{ .saw = restored }, .keys = "\x03" },
+        };
+        const stages: []const Stage = if (config.abort) &abort else &cancel;
+        const result = try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{ marker_arg, @tagName(arm) },
+            .stages = stages,
+            .timeout_ms = 12_000,
+            .stage_timeout_ms = 5_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        try Case.contains(result.output, restored);
+        try Case.absent(result.output, " all Filter:");
+        try Case.contains(result.output, try std.fmt.allocPrint(ctx.a, "tree-summary-host verified {s}", .{@tagName(arm)}));
+        if (config.abort) {
+            try Case.contains(result.output, "Branch summarization cancelled.");
+            try Case.absent(result.output, "Branch summary saved.");
+        } else {
+            // Enter after the restored header does not repeat the query or
+            // move selection. Child checks exact original draft/parent.
+            try Case.contains(result.output, "Branch summary saved.");
+        }
+    }
+}
+
 const SlashContext = pi.coding_agent.slash.SlashContext;
 const Provider = @typeInfo(@FieldType(SlashContext, "branch_summary_provider")).optional.child;
 const Request = @typeInfo(@typeInfo(@FieldType(Provider, "summarize")).pointer.child).@"fn".params[1].type.?;
@@ -136,7 +234,9 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     const io = init.io;
     const a = init.arena.allocator();
     const gpa = init.gpa;
-    const arm = std.meta.stringToEnum(Arm, raw[9]) orelse return error.InvalidTreeSummaryFixture;
+    const configured: ?FilterConfiguration = if (std.meta.stringToEnum(FilterArm, raw[9])) |filter_arm| filter_arm.configuration() else null;
+    const arm: Arm = std.meta.stringToEnum(Arm, raw[9]) orelse
+        if (configured) |filter| (if (filter.abort) .abort else .default_after_back) else return error.InvalidTreeSummaryFixture;
     const cwd = try Io.Dir.cwd().realPathFileAlloc(io, ".", a);
     const case_leaf = std.fs.path.basename(cwd);
     const run_leaf = std.fs.path.basename(std.fs.path.dirname(cwd) orelse return error.InvalidTreeSummaryFixture);
@@ -163,7 +263,7 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     var marker_reader: Io.File.Reader = .init(marker_file, io, &marker_buffer);
     const marker = try marker_reader.interface.allocRemaining(a, .limited(128));
     if (!Case.eql(marker, marker_content)) return error.InvalidTreeSummaryFixture;
-    const child_dir = try std.fmt.allocPrint(a, "tree-summary-host-{s}", .{@tagName(arm)});
+    const child_dir = try std.fmt.allocPrint(a, "tree-summary-host-{s}", .{raw[9]});
     try Io.Dir.cwd().createDir(io, child_dir, .default_dir);
     const dir = try std.fs.path.join(a, &.{ cwd, child_dir });
 
@@ -174,8 +274,21 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     const selected_parent = try store.session.appendMessage(root, "assistant", "inactive-parent-fixture", null, null);
     const selected = try store.session.appendMessage(selected_parent, "user", target_text, null, null);
     const outgoing = try store.session.appendMessage(root, "user", "outgoing-visible-question", null, null);
-    const hidden = try store.session.appendMessage(outgoing, "custom", "withheld-custom-fixture", null, null);
+    // Distinguish Default (six rows) from No Tools (five). The original
+    // fixture remains six unfiltered rows, without this extra tool result.
+    const prior = if (configured != null) try store.session.append(.{
+        .id = "",
+        .parent_id = outgoing,
+        .role = "tool",
+        .content = "withheld-tool-fixture",
+        .tool_call_id = "fixture-tool-call",
+    }) else outgoing;
+    const hidden = try store.session.appendMessage(prior, "custom", "withheld-custom-fixture", null, null);
     const tip = try store.session.appendMessage(hidden, "assistant", "outgoing-visible-answer", null, null);
+    if (configured) |filter| if (filter.expected == .labeled) {
+        try store.session.setLabel(root, "fixture root label", null);
+        try store.session.setLabel(selected, "fixture chosen label", null);
+    };
     const parent_copy = try a.dupe(u8, selected_parent);
     const selected_copy = try a.dupe(u8, selected);
     const tip_copy = try a.dupe(u8, tip);
@@ -187,6 +300,11 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     var settings: pi.coding_agent.settings.Settings = .{};
     defer settings.deinit(gpa);
     settings.branch_summary.skip_prompt = arm == .skip_prompt;
+    if (configured) |filter| {
+        settings.tree_filter = filter.owner;
+        settings.project_tree_filter = filter.project;
+    }
+    var presentation = pi.coding_agent.settings.LocalPresentation.fromStartup(settings);
     var cfg: pi.agent.AgentConfig = .{ .compaction = .{ .context_window = 32_768 } };
     var model: ?[]const u8 = null;
     var provider_name: ?[]const u8 = null;
@@ -219,6 +337,7 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
         .settings_text = "",
         .trust_project = false,
         .live = &live,
+        .local_presentation = if (configured != null) &presentation else null,
         .local_fullscreen = true,
         .local_transcript_viewport = true,
         .branch_summary_provider = .{ .context = &fixture, .summarize = OfflineFixture.summarize },
@@ -275,6 +394,7 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
         try t.expectEqual(memory.kind, saved.kind);
         try t.expectEqualStrings(memory.content, saved.content);
         if (memory.parent_id) |parent| try t.expectEqualStrings(parent, saved.parent_id.?) else try t.expect(saved.parent_id == null);
+        if (memory.label) |label| try t.expectEqualStrings(label, saved.label.?) else try t.expect(saved.label == null);
     }
-    try Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(a, "tree-summary-host verified {s}\n", .{@tagName(arm)}));
+    try Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(a, "tree-summary-host verified {s}\n", .{raw[9]}));
 }
