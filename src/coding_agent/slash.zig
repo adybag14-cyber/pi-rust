@@ -1826,6 +1826,334 @@ test "held project identity and personal palette subtraction share the staged re
     try t.expect(Probe.kept > 0 and Probe.denied > 0 and Probe.empty_leaf > 0);
 }
 
+test "plain registered project identities validate before both reload routes and keep last good" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    const resources = @import("resources.zig");
+    const packages = @import("packages.zig");
+    const keys = @import("../tui/keys.zig");
+
+    tui_render.setSilent(true);
+    defer tui_render.setSilent(false);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    const bundle = "m04-plain-registered";
+    const held = "work/.pi/" ++ bundle;
+    const legacy = "work/" ++ bundle;
+    const other_root = "work/.pi/m04-plain-other";
+    const prompt = "prompts/plain-picked.md";
+    const denied = "prompts/plain-denied.md";
+    const palette = "themes/plain-choice.json";
+    const policy_path = "work/.pi/settings.json";
+    const registry_path = "work/.pi/packages.json";
+    const owner_path = "profile/settings.json";
+    const binding_path = "profile/keybindings.json";
+    const selected = "{\"packages\":[\"./" ++ bundle ++ "\"]}";
+
+    const Fixture = struct {
+        fn write(dir: Io.Dir, path: []const u8, data: []const u8) !void {
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = data });
+        }
+
+        fn registry(alloc: std.mem.Allocator, dir: Io.Dir, rows: []const packages.Package) !void {
+            const raw = try std.json.Stringify.valueAlloc(alloc, rows, .{ .emit_null_optional_fields = false });
+            try write(dir, registry_path, raw);
+        }
+
+        fn packageFiles(alloc: std.mem.Allocator, dir: Io.Dir, comptime root: []const u8, name: []const u8, color: u8, text: []const u8) !void {
+            try dir.createDirPath(t.io, root ++ "/prompts");
+            try dir.createDirPath(t.io, root ++ "/themes");
+            const manifest = try std.fmt.allocPrint(alloc, "{{\"name\":\"{s}\",\"pi\":{{}}}}", .{name});
+            try write(dir, root ++ "/package.json", manifest);
+            try write(dir, root ++ "/" ++ prompt, text);
+            try write(dir, root ++ "/" ++ denied, "Fictional excluded prompt.");
+            const palette_raw = try std.json.Stringify.valueAlloc(alloc, .{ .name = "plain-choice", .colors = .{ .accent = color } }, .{});
+            try write(dir, root ++ "/" ++ palette, palette_raw);
+        }
+
+        fn expectPrompt(alloc: std.mem.Allocator, snapshot: *const resources.Snapshot, expected: []const u8) !void {
+            const expanded = (try snapshot.expand(alloc, "/plain-picked", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expectEqualStrings(expected, expanded);
+            try t.expect((try snapshot.expand(alloc, "/plain-denied", "offline", "fixture")) == null);
+            const unrelated = (try snapshot.expand(alloc, "/plain-other", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expectEqualStrings("Fictional unrelated prompt.", unrelated);
+            try t.expect((try snapshot.expand(alloc, "/plain-other-hidden", "offline", "fixture")) == null);
+        }
+    };
+
+    const Probe = struct {
+        threadlocal var count: usize = 0;
+        threadlocal var block = false;
+        fn reset(refuse: bool) void {
+            count = 0;
+            block = refuse;
+        }
+        fn observe(path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            if (std.mem.eql(u8, leaf, bundle) or std.mem.eql(u8, leaf, "m04-plain-other") or
+                std.mem.eql(u8, leaf, "package.json") or std.mem.startsWith(u8, leaf, "plain-"))
+            {
+                count += 1;
+                return true;
+            }
+            return false;
+        }
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (observe(path) and block) return error.AccessDenied;
+            return t.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (observe(path) and block) return error.AccessDenied;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, opts);
+        }
+    };
+
+    try Fixture.packageFiles(a, tmp.dir, held, "plain-held", 42, "Held fictional plain prompt.");
+    try Fixture.packageFiles(a, tmp.dir, legacy, "plain-legacy", 67, "Legacy fictional plain prompt.");
+    try tmp.dir.createDirPath(plain, other_root ++ "/prompts");
+    try tmp.dir.createDirPath(plain, other_root ++ "/palettes");
+    try Fixture.write(tmp.dir, other_root ++ "/package.json", "{\"name\":\"plain-other\",\"pi\":{\"prompts\":[\"prompts/plain-other.md\",\"prompts/plain-other-hidden.md\"],\"themes\":[\"palettes/plain-other.json\",\"palettes/plain-other-hidden.json\"]}}");
+    try Fixture.write(tmp.dir, other_root ++ "/prompts/plain-other.md", "Fictional unrelated prompt.");
+    try Fixture.write(tmp.dir, other_root ++ "/palettes/plain-other.json", "{\"name\":\"plain-other\",\"colors\":{\"accent\":27}}");
+    try Fixture.write(tmp.dir, other_root ++ "/prompts/plain-other-hidden.md", "Fictional typed-withheld prompt.");
+    try Fixture.write(tmp.dir, other_root ++ "/palettes/plain-other-hidden.json", "{\"name\":\"plain-other-hidden\",\"colors\":{\"accent\":37}}");
+    try tmp.dir.createDirPath(plain, "profile");
+    try Fixture.write(tmp.dir, owner_path, "{\"autocompleteMaxVisible\":5}");
+    try Fixture.write(tmp.dir, binding_path, "{\"app.message.copy\":\"f6\"}");
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "First fictional plain system.");
+    try Fixture.write(tmp.dir, policy_path, selected);
+
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const key_path = try std.fs.path.join(a, &.{ profile, "keybindings.json" });
+    const held_row: packages.Package = .{
+        .name = "plain-held",
+        .path = try tmp.dir.realPathFileAlloc(plain, held, a),
+        .excluded_prompts = &.{denied},
+    };
+    const legacy_row: packages.Package = .{
+        .name = "plain-legacy",
+        .path = try tmp.dir.realPathFileAlloc(plain, legacy, a),
+        .excluded_prompts = &.{denied},
+    };
+    const other_row: packages.Package = .{
+        .name = "plain-other",
+        .path = try tmp.dir.realPathFileAlloc(plain, other_root, a),
+    };
+    const other_key = try std.fmt.allocPrint(a, "path:{s}", .{other_row.path});
+    const other_typed = try std.json.Stringify.valueAlloc(a, .{
+        .source = other_key,
+        .prompts = [_][]const u8{"prompts/plain-other.md"},
+        .themes = [_][]const u8{"palettes/plain-other.json"},
+    }, .{});
+    const mixed_valid = try std.fmt.allocPrint(a, "{{\"packages\":[\"./{s}\",{s}]}}", .{ bundle, other_typed });
+    try Fixture.registry(a, tmp.dir, &.{ held_row, other_row });
+    try Fixture.write(tmp.dir, policy_path, mixed_valid);
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenDir = Probe.openDir;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    Probe.reset(false);
+    defer Probe.reset(false);
+
+    const resource_options: resources.Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .no_skills = true,
+        .project_package_member_filters = true,
+        .project_package_palette_filters = true,
+        .no_default_append_system_prompt = true,
+    };
+    const options: theme.Snapshot.Options = .{
+        .agent_dir = profile,
+        .project_dir = cwd,
+        .paths = &.{},
+        .disabled = false,
+        .package_themes = true,
+        .project_package_palette_filters = true,
+    };
+    var snapshot = try resources.Snapshot.load(gpa, io, cwd, profile, resource_options);
+    defer snapshot.deinit();
+    var themes = try theme.Snapshot.init(gpa, io, options);
+    defer themes.deinit();
+    defer tui_render.setPalette(.{});
+    try Fixture.expectPrompt(a, &snapshot, "Held fictional plain prompt.");
+    try themes.registry.select("plain-other");
+    try t.expectError(error.UnknownTheme, themes.registry.select("plain-other-hidden"));
+    try themes.selectExplicitCli("plain-choice");
+    try t.expectEqualStrings("\x1b[38;5;42m", themes.registry.get().accent);
+    try t.expect(Probe.count > 0);
+
+    var presentation = try settings_mod.LocalPresentation.stage(gpa, io, profile);
+    const binding_source: keys.Source = .{ .profile = key_path };
+    var bindings = try binding_source.load(gpa, io);
+    var sess = try session_mod.Session.init(gpa, "m04-plain-identity-reload", cwd);
+    defer sess.deinit();
+    var model: ?[]const u8 = null;
+    var provider: ?[]const u8 = null;
+    var model_owned = false;
+    var owned_system: ?[]u8 = try snapshot.systemPrompt(gpa, null);
+    defer if (owned_system) |value| gpa.free(value);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snapshot.context_prompt);
+    defer if (owned_context) |value| gpa.free(value);
+    var cfg = @import("../agent/loop.zig").AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var live: LiveState = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snapshot,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &model,
+        .model_display_owned = &model_owned,
+    };
+    const ctx: SlashContext = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .sess = &sess,
+        .session_dir = null,
+        .agent_dir = profile,
+        .model = &model,
+        .provider = &provider,
+        .settings_text = "",
+        .live = &live,
+        .themes = &themes,
+        .local_presentation = &presentation,
+        .local_fullscreen = true,
+        .bindings = &bindings,
+        .keybindings_source = binding_source,
+    };
+
+    // A unique compatibility CWD registration is still admitted on reload.
+    try Fixture.registry(a, tmp.dir, &.{ legacy_row, other_row });
+    Probe.reset(false);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try Fixture.expectPrompt(a, &snapshot, "Legacy fictional plain prompt.");
+    try t.expectEqualStrings("plain-choice", themes.cli_selection.?);
+    try t.expectEqualStrings("\x1b[38;5;67m", themes.registry.get().accent);
+    try t.expect(Probe.count > 0);
+    const old_commands = snapshot.commands.ptr;
+    const old_system = cfg.system_prompt.ptr;
+    const old_context = cfg.context_prompt.ptr;
+    const old_arena = themes.arena;
+    const old_presentation = presentation;
+    const old_bindings = bindings;
+
+    const key = try std.fmt.allocPrint(a, "path:{s}", .{legacy_row.path});
+    const typed = try std.json.Stringify.valueAlloc(a, .{ .source = key, .prompts = [_][]const u8{prompt} }, .{});
+    const before_typed = try std.fmt.allocPrint(a, "{{\"packages\":[\"./{s}\",{s}]}}", .{ bundle, typed });
+    const after_typed = try std.fmt.allocPrint(a, "{{\"packages\":[{s},\"./{s}\"]}}", .{ typed, bundle });
+    const trials = [_]struct { rows: []const packages.Package, raw: []const u8, failure: anyerror }{
+        .{ .rows = &.{ held_row, legacy_row, other_row }, .raw = selected, .failure = error.AmbiguousProjectPackageMemberSource },
+        .{ .rows = &.{ legacy_row, held_row, other_row }, .raw = selected, .failure = error.AmbiguousProjectPackageMemberSource },
+        .{ .rows = &.{ legacy_row, other_row }, .raw = "{\"packages\":[\"./" ++ bundle ++ "\",\"./" ++ bundle ++ "\"]}", .failure = error.DuplicateProjectPackageMemberSource },
+        .{ .rows = &.{ legacy_row, other_row }, .raw = before_typed, .failure = error.DuplicateProjectPackageMemberSource },
+        .{ .rows = &.{ legacy_row, other_row }, .raw = after_typed, .failure = error.DuplicateProjectPackageMemberSource },
+        .{ .rows = &.{other_row}, .raw = selected, .failure = error.UnregisteredProjectPackageMemberSource },
+        .{ .rows = &.{}, .raw = selected, .failure = error.UnregisteredProjectPackageMemberSource },
+    };
+    try Fixture.write(tmp.dir, owner_path, "{\"autocompleteMaxVisible\":9}");
+    try Fixture.write(tmp.dir, binding_path, "{\"app.message.copy\":\"ctrl+x\"}");
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "Fresh fictional plain system.");
+    for (trials) |trial| {
+        try Fixture.registry(a, tmp.dir, trial.rows);
+        try Fixture.write(tmp.dir, policy_path, trial.raw);
+        Probe.reset(true);
+        try t.expectError(trial.failure, handle(ctx, "/reload"));
+        try t.expectEqual(@as(usize, 0), Probe.count);
+        try t.expect(snapshot.commands.ptr == old_commands and cfg.system_prompt.ptr == old_system and cfg.context_prompt.ptr == old_context);
+        try t.expect(themes.arena == old_arena);
+        try t.expect(std.meta.eql(presentation, old_presentation));
+        try t.expect(std.meta.eql(bindings, old_bindings));
+        try Fixture.expectPrompt(a, &snapshot, "Legacy fictional plain prompt.");
+        try t.expectEqualStrings("plain-choice", themes.cli_selection.?);
+        try t.expectEqualStrings("\x1b[38;5;67m", themes.registry.get().accent);
+    }
+
+    // Palette-only must reject the same identities (including an inactive
+    // Markdown typed list) before loading any registered package contents.
+    var no_markdown = resource_options;
+    no_markdown.no_prompt_templates = true;
+    var empty = try resources.Snapshot.load(gpa, io, cwd, profile, no_markdown);
+    defer empty.deinit();
+    live.snapshot = &empty;
+    for (trials) |trial| {
+        try Fixture.registry(a, tmp.dir, trial.rows);
+        try Fixture.write(tmp.dir, policy_path, trial.raw);
+        Probe.reset(true);
+        try t.expectError(trial.failure, handle(ctx, "/reload"));
+        try t.expectEqual(@as(usize, 0), Probe.count);
+        try t.expect(themes.arena == old_arena and cfg.system_prompt.ptr == old_system and cfg.context_prompt.ptr == old_context);
+        try t.expectEqual(@as(usize, 0), empty.commands.len);
+        try t.expect(std.meta.eql(presentation, old_presentation) and std.meta.eql(bindings, old_bindings));
+    }
+    live.snapshot = &snapshot;
+
+    // Markdown-only startup checks the same registry identity. Neither
+    // disabled categories nor the untrusted path acquire package access.
+    try Fixture.registry(a, tmp.dir, &.{ held_row, legacy_row, other_row });
+    try Fixture.write(tmp.dir, policy_path, selected);
+    var markdown_only = resource_options;
+    markdown_only.project_package_palette_filters = false;
+    Probe.reset(true);
+    try t.expectError(error.AmbiguousProjectPackageMemberSource, resources.Snapshot.load(gpa, io, cwd, profile, markdown_only));
+    try t.expectEqual(@as(usize, 0), Probe.count);
+    var untrusted = markdown_only;
+    untrusted.trusted = false;
+    var isolated = try resources.Snapshot.load(gpa, io, cwd, profile, untrusted);
+    defer isolated.deinit();
+    try t.expectEqual(@as(usize, 0), isolated.commands.len);
+    try t.expectEqual(@as(usize, 0), Probe.count);
+
+    // A malformed settings generation fails without discarding any staged
+    // state; a disabled exact registration still conveys no access.
+    try Fixture.registry(a, tmp.dir, &.{ held_row, other_row });
+    try Fixture.write(tmp.dir, policy_path, "{#");
+    Probe.reset(true);
+    try t.expectError(error.SyntaxError, handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 0), Probe.count);
+    try t.expect(snapshot.commands.ptr == old_commands and themes.arena == old_arena);
+    try t.expect(cfg.system_prompt.ptr == old_system and cfg.context_prompt.ptr == old_context);
+    try t.expect(std.meta.eql(presentation, old_presentation) and std.meta.eql(bindings, old_bindings));
+
+    var disabled = held_row;
+    disabled.skills_enabled = false;
+    disabled.prompts_enabled = false;
+    try Fixture.registry(a, tmp.dir, &.{disabled});
+    try Fixture.write(tmp.dir, policy_path, selected);
+    Probe.reset(true);
+    var no_package_markdown = try resources.Snapshot.load(gpa, io, cwd, profile, markdown_only);
+    defer no_package_markdown.deinit();
+    var no_package_palettes = try theme.Snapshot.init(gpa, io, options);
+    defer no_package_palettes.deinit();
+    try t.expectEqual(@as(usize, 0), no_package_markdown.commands.len);
+    try t.expectError(error.UnknownTheme, no_package_palettes.registry.select("plain-choice"));
+    try t.expectEqual(@as(usize, 0), Probe.count);
+
+
+    // A valid reload subsequently restores the held row and commits all
+    // staged generations rather than leaving the failed edits half-applied.
+    try Fixture.registry(a, tmp.dir, &.{ held_row, other_row });
+    try Fixture.write(tmp.dir, policy_path, mixed_valid);
+    Probe.reset(false);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try Fixture.expectPrompt(a, &snapshot, "Held fictional plain prompt.");
+    try t.expectEqualStrings("\x1b[38;5;42m", themes.registry.get().accent);
+    try t.expectError(error.UnknownTheme, themes.registry.select("plain-other-hidden"));
+    try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Fresh fictional plain system.") != null);
+    try t.expectEqual(@as(usize, 9), presentation.autocomplete_max_visible);
+    try t.expect(bindings.copiesMessage(.@"ctrl+x") and !bindings.copiesMessage(.f6));
+}
+
 test "foreground reload binds typed Markdown to the registered manifest before member probes" {
     const t = std.testing;
     const gpa = t.allocator;

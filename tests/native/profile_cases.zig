@@ -47,6 +47,7 @@ pub const cases = .{
     .{ "test_local_package_config_controls_only_selected_categories", configurePackage },
     .{ "test_registered_empty_pi_conventional_palettes_reach_native_startup_and_reload", registeredEmptyPiPalettes },
     .{ "test_project_package_palette_opt_ins_reach_native_startup_and_reload", projectPackagePaletteOptIns },
+    .{ "test_plain_project_package_identities_reach_native_startup_and_reload", projectPlainPackageOptIns },
     .{ "test_profile_package_sources_only_narrow_registered_read_only_resources", profilePackageSelection },
     .{ "test_local_package_configuration_filters_an_exact_declared_file", configureResourceFile },
     .{ "test_local_package_per_file_config_accepts_one_portable_dot_alias", configureResourceAlias },
@@ -1622,6 +1623,118 @@ fn projectPackagePaletteOptIns(ctx: *Case) !void {
         try not(refused.stderr, unexpected_answer);
     }
     try eql(registered, try ctx.read(registry));
+    try expect((try ctx.sessionFiles()).len == 0);
+}
+
+fn projectPlainPackageOptIns(ctx: *Case) !void {
+    const bundle = "plain-project-native";
+    const held = ".pi/" ++ bundle;
+    const legacy = bundle;
+    const other = ".pi/plain-project-other";
+    const registry = ".pi/packages.json";
+    const policy = ".pi/settings.json";
+    const selected = "{\"packages\":[\"./" ++ bundle ++ "\"]}";
+    const RegistryRow = struct { name: []const u8, path: []const u8 };
+    const held_row: RegistryRow = .{ .name = "plain-native-held", .path = try ctx.path(held) };
+    const legacy_row: RegistryRow = .{ .name = "plain-native-legacy", .path = try ctx.path(legacy) };
+    const other_row: RegistryRow = .{ .name = "plain-native-other", .path = try ctx.path(other) };
+    for ([_]struct { root: []const u8, row: RegistryRow, prompt: []const u8 }{
+        .{ .root = held, .row = held_row, .prompt = "plain-held" },
+        .{ .root = legacy, .row = legacy_row, .prompt = "plain-legacy" },
+    }) |entry| {
+        const manifest = try std.fmt.allocPrint(ctx.a, "{{\"name\":\"{s}\",\"pi\":{{}}}}", .{entry.row.name});
+        try ctx.write(try std.fmt.allocPrint(ctx.a, "{s}/package.json", .{entry.root}), manifest);
+        try ctx.write(try std.fmt.allocPrint(ctx.a, "{s}/prompts/{s}.md", .{ entry.root, entry.prompt }), "A fictional registered plain prompt.");
+        try ctx.write(try std.fmt.allocPrint(ctx.a, "{s}/themes/native.json", .{entry.root}), "{\"name\":\"plain-native-color\",\"colors\":{\"accent\":27}}");
+    }
+    try ctx.write(other ++ "/package.json", "{\"name\":\"plain-native-other\",\"pi\":{\"prompts\":[\"prompts/plain-other.md\"]}}");
+    try ctx.write(other ++ "/prompts/plain-other.md", "Fictional unrelated registered prompt.");
+    try ctx.write(policy, selected);
+
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.env.put("NO_COLOR", "1");
+    const unexpected_answer = "Fictional provider answer not used by resource commands.";
+    try ctx.answers(&.{unexpected_answer});
+    const base = [_][]const u8{
+        "-i",
+        "--no-session",
+        "--no-tools",
+        "--no-mcp",
+        "--no-skills",
+        "--no-context-files",
+        "--no-default-append-system-prompt",
+        "--system-prompt",
+        "Fictional system",
+    };
+    const both = try std.mem.concat(ctx.a, []const u8, &.{ &base, &.{ "--approve", "--package-themes", "--project-package-member-filters" } });
+    const selected_theme = try std.mem.concat(ctx.a, []const u8, &.{ both, &.{ "--use-theme", "plain-native-color" } });
+    for ([_]struct { row: RegistryRow, present: []const u8, absent: []const u8 }{
+        .{ .row = held_row, .present = "/plain-held", .absent = "/plain-legacy" },
+        .{ .row = legacy_row, .present = "/plain-legacy", .absent = "/plain-held" },
+    }) |entry| {
+        const raw = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{ entry.row, other_row }, .{});
+        try ctx.write(registry, raw);
+        const loaded = try ctx.pi(selected_theme, .{ .input = "/commands\n/reload\n/commands\n/quit\n" });
+        var phases = std.mem.splitSequence(u8, loaded.stdout, "Reloaded: 0 context file(s), 0 skill(s), 2 template(s)");
+        for (0..2) |_| {
+            const phase = phases.next() orelse return error.MissingPlainProjectReload;
+            try has(phase, entry.present);
+            try has(phase, "/plain-other");
+            try not(phase, entry.absent);
+        }
+        try expect(phases.next() == null);
+        try not(loaded.stdout, unexpected_answer);
+        try not(loaded.stderr, unexpected_answer);
+        try eql(raw, try ctx.read(registry));
+    }
+
+    const legacy_key = try std.fmt.allocPrint(ctx.a, "path:{s}", .{legacy_row.path});
+    const typed = try std.json.Stringify.valueAlloc(ctx.a, .{ .source = legacy_key, .prompts = [_][]const u8{} }, .{});
+    const mixed = try std.fmt.allocPrint(ctx.a, "{{\"packages\":[\"./{s}\",{s}]}}", .{ bundle, typed });
+    const reverse = try std.fmt.allocPrint(ctx.a, "{{\"packages\":[{s},\"./{s}\"]}}", .{ typed, bundle });
+    for ([_]struct { rows: []const RegistryRow, raw: []const u8, reason: []const u8 }{
+        .{ .rows = &.{ held_row, legacy_row }, .raw = selected, .reason = "AmbiguousProjectPackageMemberSource" },
+        .{ .rows = &.{ legacy_row, held_row }, .raw = selected, .reason = "AmbiguousProjectPackageMemberSource" },
+        .{ .rows = &.{legacy_row}, .raw = mixed, .reason = "DuplicateProjectPackageMemberSource" },
+        .{ .rows = &.{legacy_row}, .raw = reverse, .reason = "DuplicateProjectPackageMemberSource" },
+        .{ .rows = &.{other_row}, .raw = selected, .reason = "UnregisteredProjectPackageMemberSource" },
+    }) |trial| {
+        const raw = try std.json.Stringify.valueAlloc(ctx.a, trial.rows, .{});
+        try ctx.write(registry, raw);
+        try ctx.write(policy, trial.raw);
+        const refused = try ctx.pi(both, .{ .input = "/quit\n", .success = false });
+        try has(refused.stderr, trial.reason);
+        try not(refused.stdout, unexpected_answer);
+        try not(refused.stderr, unexpected_answer);
+        try eql(raw, try ctx.read(registry));
+    }
+
+    // Exact typed path disambiguation and its empty list are unchanged.
+    const ambiguous_rows = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{ held_row, legacy_row, other_row }, .{});
+    try ctx.write(registry, ambiguous_rows);
+    try ctx.write(policy, try std.fmt.allocPrint(ctx.a, "{{\"packages\":[{s}]}}", .{typed}));
+    const disambiguated = try ctx.pi(selected_theme, .{ .input = "/commands\n/reload\n/commands\n/quit\n" });
+    try has(disambiguated.stdout, "/plain-held");
+    try has(disambiguated.stdout, "/plain-other");
+    try not(disambiguated.stdout, "/plain-legacy");
+    try not(disambiguated.stdout, unexpected_answer);
+
+    try ctx.write(policy, selected);
+    const untrusted_args = try std.mem.concat(ctx.a, []const u8, &.{ &base, &.{ "--no-approve", "--package-themes", "--project-package-member-filters" } });
+    const untrusted = try ctx.pi(untrusted_args, .{ .input = "/commands\n/reload\n/commands\n/quit\n" });
+    try not(untrusted.stdout, "/plain-held");
+    try not(untrusted.stdout, "/plain-legacy");
+    try not(untrusted.stdout, "/plain-other");
+    const inactive_args = try std.mem.concat(ctx.a, []const u8, &.{ &base, &.{ "--approve", "--package-themes" } });
+    const inactive = try ctx.pi(inactive_args, .{ .input = "/commands\n/reload\n/commands\n/quit\n" });
+    try has(inactive.stdout, "/plain-held");
+    try has(inactive.stdout, "/plain-legacy");
+    const disabled_args = try std.mem.concat(ctx.a, []const u8, &.{ &base, &.{ "--approve", "--project-package-member-filters", "--no-prompt-templates", "--no-themes" } });
+    const disabled = try ctx.pi(disabled_args, .{ .input = "/commands\n/reload\n/commands\n/quit\n" });
+    try not(disabled.stdout, "/plain-held");
+    try not(disabled.stdout, "/plain-legacy");
+    try not(disabled.stdout, unexpected_answer);
+    try eql(ambiguous_rows, try ctx.read(registry));
     try expect((try ctx.sessionFiles()).len == 0);
 }
 
