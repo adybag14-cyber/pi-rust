@@ -1217,10 +1217,10 @@ pub const Server = struct {
             return true;
         };
         if (obj == .object and obj.object.contains("method") and !obj.object.contains("type")) {
-            const manual_active = self.queue.busy() and self.current != null and self.current.?.manual != null;
-            _ = self.cancelManualSummary();
+            if (self.queue.busy() and self.current != null and self.current.?.manual != null)
+                return self.legacyWhileManual(arena, text, req);
             try self.join();
-            return self.legacy(arena, text, manual_active);
+            return self.legacy(arena, text);
         }
         if (obj != .object) {
             try req.fail("expected a command object");
@@ -1248,7 +1248,31 @@ pub const Server = struct {
         return true;
     }
 
-    fn legacy(self: *Server, arena: Allocator, text: []const u8, reject_prompt: bool) !bool {
+    /// Legacy control messages may arrive while the manual owner holds the
+    /// session. Validate before any shutdown signal; ordinary legacy errors
+    /// and ping are complete frames, and prompts cannot access the session.
+    fn legacyWhileManual(self: *Server, arena: Allocator, text: []const u8, output: Request) !bool {
+        const req = modes.parseRpcLine(arena, text) catch {
+            try output.emit(.{ .id = "?", .@"error" = "invalid request" });
+            return true;
+        };
+        if (eq(req.method, "quit") or eq(req.method, "exit")) {
+            _ = self.cancelManualSummary();
+            try self.join();
+            try output.emit(.{ .id = req.id, .result = "bye" });
+            return false;
+        }
+        if (eq(req.method, "ping")) {
+            try output.emit(.{ .id = req.id, .result = "pong" });
+        } else if (eq(req.method, "prompt")) {
+            try output.emit(.{ .id = req.id, .@"error" = "AgentBusy" });
+        } else {
+            try output.emit(.{ .id = req.id, .@"error" = "unknown method" });
+        }
+        return true;
+    }
+
+    fn legacy(self: *Server, arena: Allocator, text: []const u8) !bool {
         const io = self.live.io;
         const req = modes.parseRpcLine(arena, text) catch {
             try modes.writeRpcError(io, "?", "invalid request");
@@ -1261,11 +1285,6 @@ pub const Server = struct {
         if (eq(req.method, "ping")) {
             try modes.writeRpcResult(io, req.id, "pong");
         } else if (eq(req.method, "prompt")) {
-            if (reject_prompt) {
-                const output: Request = .{ .io = io, .id = null, .command = "legacy", .test_output = self.test_request_output };
-                try output.emit(.{ .id = req.id, .@"error" = "AgentBusy" });
-                return true;
-            }
             const prompt = live_state.expand(self.live, arena, req.params_prompt orelse "", self.provider) catch |err| {
                 try modes.writeRpcError(io, req.id, @errorName(err));
                 return true;
@@ -2968,10 +2987,11 @@ test "concurrent injected manual RPC summary joins its real blocked client and p
     const t = std.testing;
     const a = t.allocator;
     const io = t.io;
-    const Scenario = enum { abort, quit, legacy_prompt, eof, deinit, late_abort };
+    const Scenario = enum { abort, quit, legacy_commands_abort, legacy_commands_complete, legacy_quit, legacy_exit, eof, deinit, late_abort };
     const Witness = struct {
         io: Io,
         immediate: bool,
+        complete_on_wake: bool,
         blocked: Io.Event = .unset,
         receipt_ready: Io.Event = .unset,
         release_receipt: Io.Event = .unset,
@@ -3001,7 +3021,7 @@ test "concurrent injected manual RPC summary joins its real blocked client and p
             try t.expectEqualStrings("fictional owned focus", try str(wire.value, "customInstructions"));
             if (!self.immediate) {
                 if (self.blocked.wait(self.io)) |_| {
-                    return error.UnexpectedFictionalWake;
+                    if (!self.complete_on_wake) return error.UnexpectedFictionalWake;
                 } else |err| {
                     if (err != error.Canceled) return err;
                     self.cancelled.store(true, .release);
@@ -3034,7 +3054,9 @@ test "concurrent injected manual RPC summary joins its real blocked client and p
         }
     };
 
-    for ([_]Scenario{ .abort, .quit, .legacy_prompt, .eof, .deinit, .late_abort }) |scenario| {
+    for ([_]Scenario{ .abort, .quit, .legacy_commands_abort, .legacy_commands_complete, .legacy_quit, .legacy_exit, .eof, .deinit, .late_abort }) |scenario| {
+        const committed = scenario == .late_abort or scenario == .legacy_commands_complete;
+        const legacy_commands = scenario == .legacy_commands_abort or scenario == .legacy_commands_complete;
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
         var buf: [Io.Dir.max_path_bytes]u8 = undefined;
@@ -3069,7 +3091,7 @@ test "concurrent injected manual RPC summary joins its real blocked client and p
             .model_display = &model,
             .model_display_owned = &model_owned,
         };
-        var fake: Witness = .{ .io = io, .immediate = scenario == .late_abort };
+        var fake: Witness = .{ .io = io, .immediate = scenario == .late_abort, .complete_on_wake = scenario == .legacy_commands_complete };
         var captured: Io.Writer.Allocating = .init(a);
         defer captured.deinit();
         var server: Server = .{
@@ -3117,14 +3139,46 @@ test "concurrent injected manual RPC summary joins its real blocked client and p
         try t.expect(try server.line("{\"id\":\"new-prompt\",\"type\":\"prompt\",\"message\":\"do not admit\",\"streamingBehavior\":\"steer\"}"));
         try t.expect(try server.line("{\"id\":\"new-steer\",\"type\":\"steer\",\"message\":\"do not admit\"}"));
         try t.expect(try server.line("{\"id\":\"new-follow\",\"type\":\"follow_up\",\"message\":\"do not admit\"}"));
+        if (legacy_commands) {
+            // Each legacy non-shutdown request must return while the inner
+            // request is genuinely blocked, without publishing usage or
+            // mutating either pending lane. In particular an invalid quit
+            // (missing request ID) is not shutdown authority.
+            for ([_][]const u8{
+                "{\"id\":712,\"method\":\"ping\"}",
+                "{\"method\":\"quit\"}",
+                "{\"id\":null,\"method\":\"exit\"}",
+                "{\"id\":\"invalid-method\",\"method\":7}",
+                "{\"id\":\"legacy-prompt\",\"method\":\"prompt\",\"params\":{\"prompt\":\"do not admit\"}}",
+                "{\"id\":\"legacy-unknown\",\"method\":\"fictional-unknown\"}",
+                "{",
+            }) |legacy_line| {
+                try t.expect(try server.line(legacy_line));
+                try t.expect(server.worker != null and server.current.?.manual != null);
+                try t.expect(server.queue.busy() and server.queue.compacting.load(.acquire) and !server.queue.aborted());
+                try t.expectEqual(.waiting, @atomicLoad(Io.Event, &fake.blocked, .acquire));
+                try t.expectEqual(@as(usize, 1), fake.calls.load(.acquire));
+                try t.expectEqual(@as(usize, 0), fake.exits.load(.acquire));
+                try t.expect(!fake.cancelled.load(.acquire));
+                try t.expect(!fake.receipt_ready.isSet());
+                try t.expectEqualDeep(queue_before, server.queue.inspect(null).?);
+                try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+                try t.expectEqual(pending_bytes, server.queue.bytes);
+            }
+        }
         switch (scenario) {
-            .abort, .late_abort => {
+            .abort, .legacy_commands_abort, .late_abort => {
                 try t.expect(try server.line("{\"id\":\"abort\",\"type\":\"abort\"}"));
                 fake.release_receipt.set(io);
                 try server.join();
             },
             .quit => try t.expect(!try server.line("{\"id\":\"quit\",\"type\":\"quit\"}")),
-            .legacy_prompt => try t.expect(try server.line("{\"id\":\"legacy-prompt\",\"method\":\"prompt\",\"params\":{\"prompt\":\"do not admit\"}}")),
+            .legacy_commands_complete => {
+                fake.blocked.set(io);
+                try server.join();
+            },
+            .legacy_quit => try t.expect(!try server.line("{\"id\":\"legacy-quit\",\"method\":\"quit\"}")),
+            .legacy_exit => try t.expect(!try server.line("{\"id\":\"legacy-exit\",\"method\":\"exit\"}")),
             .eof => {
                 // Same signal-before-join sequence as normal main RPC EOF.
                 try t.expectEqual(.requested, server.cancelManualSummary().?);
@@ -3141,17 +3195,31 @@ test "concurrent injected manual RPC summary joins its real blocked client and p
             try t.expectEqualDeep(queue_before, server.queue.inspect(null).?);
             try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
             try t.expectEqual(pending_bytes, server.queue.bytes);
+            // Only the fixture claims these fictional drafts after all
+            // preservation assertions; verify the owned image bytes too.
+            const steering = (try server.queue.pop(false)).?;
+            defer steering.deinit();
+            const follow = (try server.queue.pop(true)).?;
+            defer follow.deinit();
+            try t.expectEqual(@as(usize, 1), steering.items.len);
+            try t.expectEqual(@as(usize, 1), follow.items.len);
+            try t.expectEqualStrings("fictional steering draft", steering.items[0].text);
+            try t.expectEqualStrings("fictional image draft", follow.items[0].text);
+            try t.expectEqual(@as(usize, 0), steering.items[0].images.len);
+            try t.expectEqual(@as(usize, 1), follow.items[0].images.len);
+            try t.expectEqual(picture.items.items[0].format, follow.items[0].images[0].format);
+            try t.expectEqualStrings(picture.items.items[0].data, follow.items[0].images[0].data);
         }
         try t.expectEqual(@as(usize, 0), fake.ordinary.load(.acquire));
         try t.expectEqual(@as(usize, 1), fake.calls.load(.acquire));
         try t.expectEqual(@as(usize, 1), fake.exits.load(.acquire));
-        try t.expectEqual(scenario != .late_abort, fake.cancelled.load(.acquire));
+        try t.expectEqual(!committed, fake.cancelled.load(.acquire));
         try t.expect(!fake.receipt_timed_out.load(.acquire));
         try t.expectEqual(@as(usize, 1), fake.receipts);
         try t.expect(fake.observation == .response_observed);
         try t.expect(std.meta.eql(ai.Usage{ .input = 23, .output = 5 }, fake.observation.response_observed.usage.?));
         try t.expect(std.meta.eql(totals, store.session.usageTotals()));
-        if (scenario == .late_abort) {
+        if (committed) {
             var reopened = try session.Session.load(a, io, path);
             defer reopened.deinit();
             try t.expectEqualStrings(store.session.lastEntryId().?, reopened.lastEntryId().?);
@@ -3174,7 +3242,12 @@ test "concurrent injected manual RPC summary joins its real blocked client and p
         var rejections: usize = 0;
         var abort_replies: usize = 0;
         var quit_replies: usize = 0;
-        var legacy_replies: usize = 0;
+        var legacy_ping_replies: usize = 0;
+        var legacy_invalid_replies: usize = 0;
+        var legacy_prompt_replies: usize = 0;
+        var legacy_unknown_replies: usize = 0;
+        var legacy_shutdown_replies: usize = 0;
+        var malformed_replies: usize = 0;
         var controls: usize = 0;
         while (lines.next()) |line_text| {
             if (line_text.len == 0) continue;
@@ -3186,16 +3259,23 @@ test "concurrent injected manual RPC summary joins its real blocked client and p
                 } else if (eq(kind.string, "compaction_end")) {
                     ends += 1;
                     try t.expectEqual(@as(usize, 1), starts);
-                    try t.expectEqual(scenario != .late_abort, (try field(row, "aborted")).bool);
+                    try t.expectEqual(!committed, (try field(row, "aborted")).bool);
                     try t.expect(!(try field(row, "willRetry")).bool);
                 } else {
                     try t.expectEqualStrings("response", kind.string);
+                    if (eq(try str(row, "command"), "unknown")) {
+                        malformed_replies += 1;
+                        try t.expectEqualStrings("invalid JSON", try str(row, "error"));
+                        try t.expect(!(try field(row, "success")).bool);
+                        try t.expectEqual(@as(usize, 0), correlated);
+                        continue;
+                    }
                     const id = try str(row, "id");
                     if (eq(id, "fictional-owned-request-id")) {
                         correlated += 1;
                         try t.expectEqual(@as(usize, 1), ends);
-                        try t.expectEqual(scenario == .late_abort, (try field(row, "success")).bool);
-                        if (scenario != .late_abort) try t.expectEqualStrings("Aborted", try str(row, "error"));
+                        try t.expectEqual(committed, (try field(row, "success")).bool);
+                        if (!committed) try t.expectEqualStrings("Aborted", try str(row, "error"));
                     } else if (eq(id, "abort")) {
                         abort_replies += 1;
                         const data = try field(row, "data");
@@ -3220,10 +3300,27 @@ test "concurrent injected manual RPC summary joins its real blocked client and p
                     } else return error.UnexpectedManualResponse;
                 }
             } else {
-                legacy_replies += 1;
-                try t.expectEqualStrings("legacy-prompt", try str(row, "id"));
-                try t.expectEqualStrings("AgentBusy", try str(row, "error"));
-                try t.expectEqual(@as(usize, 1), correlated);
+                const id = try str(row, "id");
+                if (eq(id, "legacy-quit") or eq(id, "legacy-exit")) {
+                    legacy_shutdown_replies += 1;
+                    try t.expectEqualStrings("bye", try str(row, "result"));
+                    try t.expectEqual(@as(usize, 1), correlated);
+                } else {
+                    try t.expectEqual(@as(usize, 0), correlated);
+                    if (eq(id, "712")) {
+                        legacy_ping_replies += 1;
+                        try t.expectEqualStrings("pong", try str(row, "result"));
+                    } else if (eq(id, "?")) {
+                        legacy_invalid_replies += 1;
+                        try t.expectEqualStrings("invalid request", try str(row, "error"));
+                    } else if (eq(id, "legacy-prompt")) {
+                        legacy_prompt_replies += 1;
+                        try t.expectEqualStrings("AgentBusy", try str(row, "error"));
+                    } else if (eq(id, "legacy-unknown")) {
+                        legacy_unknown_replies += 1;
+                        try t.expectEqualStrings("unknown method", try str(row, "error"));
+                    } else return error.UnexpectedLegacyResponse;
+                }
             }
         }
         try t.expectEqual(@as(usize, 1), starts);
@@ -3231,9 +3328,14 @@ test "concurrent injected manual RPC summary joins its real blocked client and p
         try t.expectEqual(@as(usize, 1), correlated);
         try t.expectEqual(@as(usize, 3), rejections);
         try t.expectEqual(@as(usize, 3), controls);
-        try t.expectEqual(@as(usize, if (scenario == .abort or scenario == .late_abort) 1 else 0), abort_replies);
+        try t.expectEqual(@as(usize, if (scenario == .abort or scenario == .legacy_commands_abort or scenario == .late_abort) 1 else 0), abort_replies);
         try t.expectEqual(@as(usize, if (scenario == .quit) 1 else 0), quit_replies);
-        try t.expectEqual(@as(usize, if (scenario == .legacy_prompt) 1 else 0), legacy_replies);
+        try t.expectEqual(@as(usize, if (legacy_commands) 1 else 0), legacy_ping_replies);
+        try t.expectEqual(@as(usize, if (legacy_commands) 3 else 0), legacy_invalid_replies);
+        try t.expectEqual(@as(usize, if (legacy_commands) 1 else 0), legacy_prompt_replies);
+        try t.expectEqual(@as(usize, if (legacy_commands) 1 else 0), legacy_unknown_replies);
+        try t.expectEqual(@as(usize, if (legacy_commands) 1 else 0), malformed_replies);
+        try t.expectEqual(@as(usize, if (scenario == .legacy_quit or scenario == .legacy_exit) 1 else 0), legacy_shutdown_replies);
     }
 }
 
