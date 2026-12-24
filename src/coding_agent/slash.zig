@@ -4473,6 +4473,8 @@ test "held owner sibling identity preserves explicit membership across startup a
         threadlocal var withheld: []const u8 = "";
         threadlocal var unknown: []const u8 = "";
         threadlocal var inside: []const u8 = "";
+        threadlocal var case_sibling: []const u8 = "";
+        threadlocal var admit_case = false;
         threadlocal var block_all = false;
         threadlocal var total: usize = 0;
         threadlocal var denied: usize = 0;
@@ -4492,11 +4494,13 @@ test "held owner sibling identity preserves explicit membership across startup a
 
         fn blocked(path: []const u8) bool {
             const leaf = std.fs.path.basename(path);
-            const outside = under(path, withheld) or under(path, unknown) or under(path, inside) or
-                std.mem.eql(u8, leaf, "withheld-sibling") or std.mem.eql(u8, leaf, "unregistered-sibling") or std.mem.eql(u8, leaf, "inside") or
+            const is_case_path = under(path, case_sibling) or std.mem.eql(u8, leaf, "owner-case-prompt.md");
+            const is_case_sibling = admit_case and is_case_path;
+            const outside = (is_case_path and !admit_case) or under(path, withheld) or under(path, unknown) or under(path, inside) or
+                std.mem.eql(u8, leaf, "withheld-sibling") or std.mem.eql(u8, leaf, "unregistered-sibling") or (std.mem.eql(u8, leaf, "inside") and !is_case_sibling) or
                 std.mem.eql(u8, leaf, "withheld.md") or std.mem.eql(u8, leaf, "inside.md");
             const owner_unselected = std.mem.eql(u8, leaf, std.fs.path.basename(drop_skill)) or std.mem.eql(u8, leaf, std.fs.path.basename(drop_prompt)) or std.mem.eql(u8, leaf, std.fs.path.basename(drop_palette));
-            const selected = under(path, target) or std.mem.startsWith(u8, leaf, "owner-sibling-") or std.mem.eql(u8, leaf, "local-global-pkg");
+            const selected = under(path, target) or is_case_sibling or std.mem.startsWith(u8, leaf, "owner-sibling-") or std.mem.eql(u8, leaf, "local-global-pkg");
             if (selected) selected_ops += 1;
             const observed = outside or owner_unselected or selected or std.mem.eql(u8, leaf, "package.json");
             if (observed) total += 1;
@@ -4578,6 +4582,8 @@ test "held owner sibling identity preserves explicit membership across startup a
         Probe.target = "";
         Probe.withheld = "";
         Probe.inside = "";
+        Probe.case_sibling = "";
+        Probe.admit_case = false;
         Probe.unknown = "";
         Probe.reset(false);
     }
@@ -4619,6 +4625,16 @@ test "held owner sibling identity preserves explicit membership across startup a
         try t.expectError(error.UnsupportedPackageSelectionSource, resources.Snapshot.load(gpa, io, cwd, profile, resource_opts));
         try t.expectError(error.UnsupportedPackageSelectionSource, theme.Snapshot.init(gpa, io, theme_opts));
         try t.expectEqual(@as(usize, 0), Probe.total);
+    }
+    // Windows refuses either spelling of this potential case-folded
+    // profile reentry before touching the existing lower-case inside row.
+    const refused_reentry: []const []const u8 = if (builtin.os.tag == .windows) &.{ "../AGENT/inside", "..\\AGENT\\inside" } else &.{"..\\AGENT\\inside"};
+    for (refused_reentry) |identity| {
+        _ = try Fixture.policy(a, tmp.dir, &.{.{ .source = identity }});
+        Probe.reset(true);
+        try t.expectError(error.UnsupportedPackageSelectionSource, resources.Snapshot.load(gpa, io, cwd, profile, resource_opts));
+        try t.expectError(error.UnsupportedPackageSelectionSource, theme.Snapshot.init(gpa, io, theme_opts));
+        try t.expectEqual(@as(usize, 0), Probe.total + Probe.denied);
     }
     // Unlike a project delta, this existing owner profile selection keeps
     // its authority with the project untrusted; no project route is needed.
@@ -4751,6 +4767,14 @@ test "held owner sibling identity preserves explicit membership across startup a
         try t.expect(snapshot.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context and themes.arena == last.theme_arena);
         try Fixture.check(a, &snapshot, &themes);
     }
+    for (refused_reentry) |identity| {
+        _ = try Fixture.policy(a, tmp.dir, &.{.{ .source = identity }});
+        Probe.reset(true);
+        try t.expectError(error.UnsupportedPackageSelectionSource, handle(ctx, "/reload"));
+        try t.expectEqual(@as(usize, 0), Probe.total + Probe.denied);
+        try t.expect(snapshot.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context and themes.arena == last.theme_arena);
+        try Fixture.check(a, &snapshot, &themes);
+    }
     try Fixture.write(tmp.dir, owner_path, "{\"packages\":[\"../packages/local-global-pkg\"]}");
     Probe.reset(true);
     try t.expectError(error.UnsupportedPackageSelectionSource, handle(ctx, "/reload"));
@@ -4769,6 +4793,44 @@ test "held owner sibling identity preserves explicit membership across startup a
         try t.expectEqual(.handled, try handle(ctx, "/reload"));
         try Fixture.empty(&snapshot, &themes);
         try t.expectEqual(@as(usize, 0), Probe.total + Probe.denied);
+    }
+
+    // On Linux the differently cased directory is genuinely distinct.
+    // Register only the synthetic uppercase sibling for this extra phase;
+    // its exact prompt is admitted without opening lower-case profile data.
+    if (builtin.os.tag == .linux) {
+        const case_root = "owner-tree/AGENT/inside";
+        try tmp.dir.createDirPath(plain, case_root ++ "/prompts");
+        const case_path = try tmp.dir.realPathFileAlloc(plain, case_root, a);
+        try t.expect(!std.mem.eql(u8, case_path, inside.path));
+        try Fixture.write(tmp.dir, case_root ++ "/package.json", "{\"name\":\"exact-case-sibling\",\"pi\":{\"prompts\":[\"prompts/owner-case-prompt.md\"]}}");
+        try Fixture.write(tmp.dir, case_root ++ "/prompts/owner-case-prompt.md", "Distinct case-sensitive fictional sibling prompt.");
+        const case_row: packages.Package = .{ .name = "exact-case-sibling", .path = case_path };
+        Probe.case_sibling = case_row.path;
+        Probe.admit_case = true;
+        try Fixture.write(tmp.dir, owner_registry, try std.json.Stringify.valueAlloc(a, [_]packages.Package{case_row}, .{ .emit_null_optional_fields = false }));
+        _ = try Fixture.policy(a, tmp.dir, &.{.{ .source = "../AGENT/inside", .skills = &.{}, .prompts = &.{"prompts/owner-case-prompt.md"}, .themes = &.{} }});
+        Probe.reset(false);
+        {
+            var case_startup = try resources.Snapshot.load(gpa, io, cwd, profile, resource_opts);
+            defer case_startup.deinit();
+            var case_colors = try theme.Snapshot.init(gpa, io, theme_opts);
+            defer case_colors.deinit();
+            try t.expectEqualStrings("Distinct case-sensitive fictional sibling prompt.", (try case_startup.expand(a, "/owner-case-prompt", "offline", "fixture")).?);
+            try t.expectEqual(@as(usize, 1), case_startup.commands.len);
+            try t.expect(!Fixture.hasColor(&case_colors, "owner-sibling-keep-color"));
+            try t.expect(Probe.selected_ops > 0);
+            try t.expectEqual(@as(usize, 0), Probe.denied);
+        }
+        Probe.reset(false);
+        try t.expectEqual(.handled, try handle(ctx, "/reload"));
+        try t.expectEqualStrings("Distinct case-sensitive fictional sibling prompt.", (try snapshot.expand(a, "/owner-case-prompt", "offline", "fixture")).?);
+        try t.expectEqual(@as(usize, 1), snapshot.commands.len);
+        try t.expect(!Fixture.hasColor(&themes, "owner-sibling-keep-color"));
+        try t.expect(Probe.selected_ops > 0);
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+        try Fixture.write(tmp.dir, owner_registry, registry);
+        Probe.admit_case = false;
     }
 
     const final_owner = try Fixture.policy(a, tmp.dir, &.{.{ .source = portable }});

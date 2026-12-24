@@ -1301,7 +1301,11 @@ fn heldPersonalSiblingKey(a: Allocator, profile: []const u8, source: []const u8)
     if (!grammar.isPortableRelativePath(relative)) return error.UnsupportedPackageSelectionSource;
     const first = relative[0 .. std.mem.indexOfScalar(u8, relative, '/') orelse relative.len];
     // A generated sibling key may not reenter the same profile directory.
-    if (std.mem.eql(u8, first, std.fs.path.basename(profile))) return error.UnsupportedPackageSelectionSource;
+    // On Windows conservatively refuse a folded basename too; this is
+    // only a refusal guard, never a case-folded registry comparison.
+    const profile_name = std.fs.path.basename(profile);
+    const reentry = if (builtin.os.tag == .windows) std.ascii.eqlIgnoreCase(first, profile_name) else std.mem.eql(u8, first, profile_name);
+    if (reentry) return error.UnsupportedPackageSelectionSource;
     const key = projectRelativeSourceKey(a, parent, relative) catch |err| switch (err) {
         error.UnsupportedProjectPackageMemberSource => return error.UnsupportedPackageSelectionSource,
         else => return err,
@@ -4046,6 +4050,44 @@ test "held owner typed sibling identity requires all explicit categories and exa
     }) |invalid| {
         try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, try Fixture.raw(a, &.{.{ .source = invalid }}), held, true));
     }
+    // Refuse potential profile reentry via either parent syntax on
+    // Windows, without denying an existing exact path: registration or
+    // changing byte-exact Linux matching for a truly distinct sibling.
+    const distinct: packages.Package = .{ .name = "case-distinct", .path = parent ++ sep ++ "AGENT" ++ sep ++ "inside" };
+    const distinct_exact = try std.fmt.allocPrint(a, "path:{s}", .{distinct.path});
+    const distinct_raw = try Fixture.raw(a, &.{.{ .source = "../AGENT/inside" }});
+    const native_distinct = try Fixture.raw(a, &.{.{ .source = "..\\AGENT\\inside" }});
+    if (builtin.os.tag == .windows) {
+        try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, distinct_raw, held, true));
+        try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, native_distinct, held, false));
+        try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, distinct_raw, held, false));
+        try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, native_distinct, held, true));
+    } else {
+        const distinct_policy = try Fixture.held(a, distinct_raw, held, true);
+        defer distinct_policy.deinit(a);
+        try Fixture.selected(a, distinct_policy, &.{ distinct, inside }, distinct.path);
+        try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, native_distinct, held, true));
+    }
+    // A genuinely case-sensitive Windows sibling with this folded name
+    // has the pre-existing exact owner-key lane, not a folded identity.
+    const explicit_distinct = try parse(a, try Fixture.raw(a, &.{.{ .source = distinct_exact }}), fixture_base);
+    defer explicit_distinct.deinit(a);
+    try Fixture.selected(a, explicit_distinct, &.{ distinct, inside }, distinct.path);
+    const captured_distinct = try Fixture.held(a, try Fixture.raw(a, &.{.{ .source = distinct_exact }}), held, false);
+    defer captured_distinct.deinit(a);
+    try Fixture.selected(a, captured_distinct, &.{ distinct, inside }, distinct.path);
+
+    const unrelated: packages.Package = .{ .name = "unrelated-profile-prefix", .path = parent ++ sep ++ "AGENT-peer" ++ sep ++ "package" };
+    const unrelated_raw = try Fixture.raw(a, &.{.{ .source = "../AGENT-peer/package" }});
+    const unrelated_policy = try Fixture.held(a, unrelated_raw, held, true);
+    defer unrelated_policy.deinit(a);
+    try Fixture.selected(a, unrelated_policy, &.{ unrelated, distinct, inside }, unrelated.path);
+    if (builtin.os.tag == .windows) {
+        const unrelated_native = try Fixture.held(a, try Fixture.raw(a, &.{.{ .source = "..\\AGENT-peer\\package" }}), held, false);
+        defer unrelated_native.deinit(a);
+        try Fixture.selected(a, unrelated_native, &.{ unrelated, distinct, inside }, unrelated.path);
+    }
+
     const root_profile = if (builtin.os.tag == .windows) "C:\\agent" else "/agent";
     const root_held: Fixture.Base = .{ .path = root_profile, .calls = &calls };
     try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, normal_raw, root_held, true));
