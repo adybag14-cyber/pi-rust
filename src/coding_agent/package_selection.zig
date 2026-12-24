@@ -563,6 +563,59 @@ fn matchProjectMemberSource(
     return .{ .key = key, .registered_path = exactProjectRegistration(registered, key.path) };
 }
 
+// A plain project setting is only an assertion about an existing exact row.
+// It never contributes a typed member list, changes selection, or opens a path.
+fn isPlainProjectSource(entry: std.json.Value) bool {
+    return entry == .string and std.mem.startsWith(u8, entry.string, "./");
+}
+
+fn validateHeldPlainProjectSources(
+    settings: std.json.Value,
+    cwd: []const u8,
+    settings_base: ?[]const u8,
+    registered: []const packages.Package,
+) !void {
+    const base = settings_base orelse return;
+    if (settings != .object) return;
+    const raw = settings.object.get("packages") orelse return;
+    if (raw != .array) return;
+    for (raw.array.items) |entry| {
+        if (isPlainProjectSource(entry)) break;
+    } else return; // Preserve the existing typed-only and inactive routes.
+    const entries = (try sourceList(settings)).?;
+    var seen: [max_sources][]const u8 = undefined;
+    var count: usize = 0;
+    var bytes: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var scratch = std.heap.FixedBufferAllocator.init(&bytes);
+    for (entries) |entry| {
+        if (!isPlainProjectSource(entry)) continue;
+        scratch.reset();
+        const match = try matchProjectMemberSource(scratch.allocator(), cwd, base, entry.string, registered);
+        const path = match.registered_path orelse return error.UnregisteredProjectPackageMemberSource;
+        for (seen[0..count]) |prior| {
+            if (std.mem.eql(u8, prior, path)) return error.DuplicateProjectPackageMemberSource;
+        }
+        // Borrow the registered identity, never the temporary comparison key.
+        seen[count] = path;
+        count += 1;
+    }
+    for (entries) |entry| {
+        if (entry != .object) continue;
+        if (!entry.object.contains("skills") and !entry.object.contains("prompts") and !entry.object.contains("themes")) continue;
+        const source = entry.object.get("source") orelse continue;
+        if (source != .string) continue;
+        scratch.reset();
+        const match = matchProjectMemberSource(scratch.allocator(), cwd, base, source.string, registered) catch |err| switch (err) {
+            error.UnsupportedProjectPackageMemberSource => continue,
+            else => return err,
+        };
+        const path = match.registered_path orelse continue;
+        for (seen[0..count]) |prior| {
+            if (std.mem.eql(u8, prior, path)) return error.DuplicateProjectPackageMemberSource;
+        }
+    }
+}
+
 /// Compile only the trusted project's already captured settings generation.
 /// This policy owns no roots; a setting is only a registry key. Selected
 /// member strings are copied into the caller's snapshot arena.
@@ -620,6 +673,7 @@ fn compileProjectPackagePolicyWithPlan(
     settings_base: ?[]const u8,
     palette_plan: ?RegisteredPlan,
 ) !ProjectPackagePolicies {
+    try validateHeldPlainProjectSources(settings, cwd, settings_base, registered);
     if (registered.len == 0 and (retained_personal == null or !requestsProjectDelta(settings))) return .{};
     const entries = (try sourceList(settings)) orelse return .{};
     var seen: [max_sources][]const u8 = undefined;
@@ -628,6 +682,7 @@ fn compileProjectPackagePolicyWithPlan(
     var deltas: std.ArrayList(PersonalPackageDelta) = .empty;
     var palette_paths = no_project_palette_paths;
     for (entries) |entry| {
+        if (settings_base != null and isPlainProjectSource(entry)) continue;
         const autoload = if (retained_personal != null and entry == .object) entry.object.get("autoload") else null;
         if (autoload == null and registered.len == 0) continue;
         if (entry != .object) return error.UnsupportedProjectPackageMemberSource;
@@ -759,6 +814,7 @@ fn compileProjectPaletteFilters(a: Allocator, settings: std.json.Value, cwd: []c
 }
 
 fn projectPaletteFilterProjection(a: Allocator, settings: std.json.Value, cwd: []const u8, settings_base: ?[]const u8, registered: []const packages.Package, personal_plan: ?RegisteredPlan) !ProjectPaletteFilters {
+    try validateHeldPlainProjectSources(settings, cwd, settings_base, registered);
     if ((registered.len == 0 and personal_plan == null) or settings != .object) return .{};
     const entries = settings.object.get("packages") orelse return .{};
     if (entries != .array) return .{};
@@ -944,6 +1000,82 @@ test "project relative member keys use only literal CWD and ordinary portable se
         "./vendor\\local-package", "./vendor/local-package/", "./.hidden",                 "./vendor/NUL.md",
         "https://invalid.example",
     }) |spelling| try t.expectError(error.UnsupportedProjectPackageMemberSource, projectSourceKey(a, fixture_base, spelling));
+}
+
+test "plain project package sources assert exact held identities without member projection" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = fixture_base;
+    const base = cwd ++ std.fs.path.sep_str ++ ".pi";
+    const held: packages.Package = .{ .name = "held-plain", .path = base ++ std.fs.path.sep_str ++ "plain-bundle" };
+    const legacy: packages.Package = .{ .name = "legacy-plain", .path = cwd ++ std.fs.path.sep_str ++ "plain-bundle" };
+    const unrelated: packages.Package = .{ .name = "unrelated-plain", .path = cwd ++ std.fs.path.sep_str ++ "ordinary" };
+    const selected = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"packages\":[\"./plain-bundle\"]}", .{});
+    const Fixture = struct {
+        fn assertPlain(alloc: Allocator, settings: std.json.Value, work: []const u8, scope: []const u8, rows: []const packages.Package) !void {
+            const policy = try compileProjectPackagePolicyProjection(alloc, settings, work, rows, null, true, scope);
+            try t.expectEqual(@as(usize, 0), policy.installed.len);
+            try t.expectEqual(@as(usize, 0), policy.personal.len);
+            const palettes = try compileProjectPaletteFilters(alloc, settings, work, scope, rows);
+            try t.expectEqual(@as(usize, 0), palettes.rows.len);
+            try t.expectEqual(@as(usize, 0), palettes.personal_rows.len);
+            for (rows) |row| try t.expect(!policy.hasPaletteMembers(row.path));
+        }
+
+        fn refuse(alloc: Allocator, failure: anyerror, settings: std.json.Value, work: []const u8, scope: []const u8, rows: []const packages.Package) !void {
+            try t.expectError(failure, compileProjectPackagePolicyProjection(alloc, settings, work, rows, null, false, scope));
+            try t.expectError(failure, compileProjectPackagePolicyProjection(alloc, settings, work, rows, null, true, scope));
+            try t.expectError(failure, compileProjectPaletteFilters(alloc, settings, work, scope, rows));
+        }
+    };
+    try Fixture.assertPlain(a, selected, cwd, base, &.{ held, unrelated });
+    try Fixture.assertPlain(a, selected, cwd, base, &.{ legacy, unrelated });
+    var disabled = held;
+    disabled.skills_enabled = false;
+    disabled.prompts_enabled = false;
+    try Fixture.assertPlain(a, selected, cwd, base, &.{disabled});
+    for ([_][]const packages.Package{ &.{ held, legacy }, &.{ legacy, held } }) |rows| {
+        try Fixture.refuse(a, error.AmbiguousProjectPackageMemberSource, selected, cwd, base, rows);
+    }
+    try Fixture.refuse(a, error.UnregisteredProjectPackageMemberSource, selected, cwd, base, &.{unrelated});
+    try Fixture.refuse(a, error.UnregisteredProjectPackageMemberSource, selected, cwd, base, &.{});
+    const repeated = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"packages\":[\"./plain-bundle\",\"./plain-bundle\"]}", .{});
+    try Fixture.refuse(a, error.DuplicateProjectPackageMemberSource, repeated, cwd, base, &.{held});
+    const key = try std.fmt.allocPrint(a, "path:{s}", .{held.path});
+    for ([_][]const u8{ "./plain-bundle", key }) |source| {
+        // Markdown-only typed members must still participate in duplicate
+        // identity checks when only the palette route is enabled.
+        const typed = try std.json.Stringify.valueAlloc(a, .{ .source = source, .prompts = [_][]const u8{"prompts/picked.md"} }, .{});
+        for ([_][]const u8{
+            try std.fmt.allocPrint(a, "{{\"packages\":[\"./plain-bundle\",{s}]}}", .{typed}),
+            try std.fmt.allocPrint(a, "{{\"packages\":[{s},\"./plain-bundle\"]}}", .{typed}),
+        }) |raw| {
+            const mixed = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+            try Fixture.refuse(a, error.DuplicateProjectPackageMemberSource, mixed, cwd, base, &.{held});
+        }
+    }
+    const other_key = try std.fmt.allocPrint(a, "path:{s}", .{unrelated.path});
+    const other = try std.json.Stringify.valueAlloc(a, .{
+        .source = other_key,
+        .prompts = [_][]const u8{"prompts/other.md"},
+        .themes = [_][]const u8{"palettes/other.json"},
+    }, .{});
+    const mixed_raw = try std.fmt.allocPrint(a, "{{\"packages\":[\"./plain-bundle\",{s}]}}", .{other});
+    const mixed = try std.json.parseFromSliceLeaky(std.json.Value, a, mixed_raw, .{});
+    const policy = try compileProjectPackagePolicyProjection(a, mixed, cwd, &.{ held, unrelated }, null, true, base);
+    try t.expect(projectMemberFilters(policy.installed, held.path) == null);
+    try t.expectEqualStrings("prompts/other.md", projectMemberFilters(policy.installed, unrelated.path).?.prompts.?[0]);
+    try t.expect(!policy.hasPaletteMembers(held.path) and policy.hasPaletteMembers(unrelated.path));
+    const palettes = try compileProjectPaletteFilters(a, mixed, cwd, base, &.{ held, unrelated });
+    try t.expect(palettes.forPath(held.path) == null);
+    try t.expectEqualStrings("palettes/other.json", palettes.forPath(unrelated.path).?[0]);
+    const unsafe = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"packages\":[\"./vendor/../plain-bundle\"]}", .{});
+    try Fixture.refuse(a, error.UnsupportedProjectPackageMemberSource, unsafe, cwd, base, &.{held});
+    // The non-held compatibility API must retain its old result.
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, projectMembersFromSettings(a, selected, cwd, &.{held}));
+    try t.expectEqual(@as(usize, 0), (try projectPaletteFiltersFromSettings(a, selected, cwd, &.{held})).rows.len);
 }
 
 test "typed project package filters share exact held and compatibility registry identities" {
