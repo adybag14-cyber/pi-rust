@@ -776,8 +776,8 @@ fn forkBareEscapeFilteredCancel(ctx: *Case) !void {
             .{ .keys = "/fork\r" },
             // A complete CSI Down must still move the ordinary picker with
             // the explicit timeout enabled. Require a fresh changed position.
-            .{ .wait_for = .{ .saw = "[1/2] Filter:" }, .keys = "\x1b[B" },
-            .{ .wait_for = .{ .saw = "[2/2] Filter:" }, .keys = query },
+            .{ .wait_for = .{ .saw = "[2/2] Filter:" }, .keys = "\x1b[B" },
+            .{ .wait_for = .{ .saw = "[1/2] Filter:" }, .keys = query },
             // The unique filtered older row is actually visible. A single
             // Escape must finish without receiving a continuation byte.
             .{ .wait_for = .{ .saw = filter_receipt }, .keys = "\x1b" },
@@ -792,9 +792,9 @@ fn forkBareEscapeFilteredCancel(ctx: *Case) !void {
     });
     try t.expect(result.term == .exited and result.term.exited == 0);
     const opened = std.mem.indexOf(u8, result.output, "Fork before a user turn and edit its text") orelse return error.MissingFixture;
-    const initial = std.mem.indexOfPos(u8, result.output, opened, "[1/2] Filter:") orelse return error.MissingFixture;
-    const moved = std.mem.indexOfPos(u8, result.output, initial + "[1/2] Filter:".len, "[2/2] Filter:") orelse return error.MissingFixture;
-    const filtered = std.mem.indexOfPos(u8, result.output, moved + "[2/2] Filter:".len, filter_receipt) orelse return error.MissingFixture;
+    const initial = std.mem.indexOfPos(u8, result.output, opened, "[2/2] Filter:") orelse return error.MissingFixture;
+    const moved = std.mem.indexOfPos(u8, result.output, initial + "[2/2] Filter:".len, "[1/2] Filter:") orelse return error.MissingFixture;
+    const filtered = std.mem.indexOfPos(u8, result.output, moved + "[1/2] Filter:".len, filter_receipt) orelse return error.MissingFixture;
     const info = std.mem.indexOfPos(u8, result.output, filtered + filter_receipt.len, "session id=fork-escape-filtered-owner ") orelse return error.MissingFixture;
     try Case.contains(result.output[filtered + filter_receipt.len .. info], query ++ " fictional older candidate");
     try Case.contains(result.output[info..], "messages=4 tip=active-reply");
