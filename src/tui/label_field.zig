@@ -231,6 +231,50 @@ pub fn readWithPickerKeys(a: Allocator, reader: *Io.Reader, io: ?Io, width: usiz
     }
 }
 
+test "owned tree label F-key aliases share the reserved submit and cancel validation" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const map = try keymap.Bindings.parse(arena.allocator(), "{\"tui.select.confirm\":[\"f6\",\"f8\"],\"tui.select.cancel\":\"f7\"}");
+    const disabled = try keymap.Bindings.parse(arena.allocator(), "{\"tui.select.confirm\":[],\"tui.select.cancel\":[]}");
+    const f6 = "\x1b[17~";
+    const f7 = "\x1b[18~";
+    const f8 = "\x1b[19~";
+    for ([_]struct {
+        keys: []const u8,
+        binding: enum { mapped, disabled, legacy } = .mapped,
+        original: []const u8 = "old",
+        tag: std.meta.Tag(Result),
+        value: []const u8 = "",
+    }{
+        .{ .keys = "\x15  /quit  " ++ f6, .tag = .value, .value = "/quit" },
+        .{ .keys = "\x15second alias" ++ f8, .tag = .value, .value = "second alias" },
+        .{ .keys = "\x15discard" ++ f7, .tag = .cancelled },
+        .{ .keys = f6, .tag = .unchanged },
+        .{ .keys = "\x15" ++ f6, .tag = .value, .value = "" },
+        .{ .keys = "\x15\x1b[200~new\r" ++ f6 ++ "\x03\x1b[201~" ++ f6, .tag = .rejected },
+        .{ .keys = "\x15\xff" ++ f6, .tag = .rejected },
+        .{ .keys = f6, .original = "bad\nlabel", .tag = .rejected },
+        .{ .keys = "\x15raw save\r", .tag = .value, .value = "raw save" },
+        .{ .keys = "\x15raw cancel\x03", .tag = .cancelled },
+        .{ .keys = "\x15raw eof\x04", .tag = .cancelled },
+        .{ .keys = "\x15disabled" ++ f6 ++ f7 ++ "\r", .binding = .disabled, .tag = .value, .value = "disabled" },
+        .{ .keys = "\x15unchanged legacy" ++ f6 ++ f7 ++ "\x03", .binding = .legacy, .tag = .cancelled },
+    }) |scenario| {
+        var reader = Io.Reader.fixed(try std.mem.concat(arena.allocator(), u8, &.{ scenario.keys, "Z" }));
+        const aliases: ?*const keymap.PickerMoveBindings = switch (scenario.binding) {
+            .mapped => &map.picker_moves,
+            .disabled => &disabled.picker_moves,
+            .legacy => null,
+        };
+        const result = try readWithPickerKeys(t.allocator, &reader, null, 80, scenario.original, aliases);
+        defer if (result == .value) t.allocator.free(result.value);
+        try t.expectEqual(scenario.tag, std.meta.activeTag(result));
+        if (result == .value) try t.expectEqualStrings(scenario.value, result.value);
+        try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
+    }
+}
+
 test "label field edits one UTF-8 grapheme without dispatching text" {
     const t = std.testing;
     var input = Io.Reader.fixed(" café\x1b[D\x7f\x1b[3~au lait\rZ");
