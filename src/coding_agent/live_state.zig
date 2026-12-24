@@ -5025,8 +5025,9 @@ test "native Windows single parent package migration preserves held CWD startup 
 
         fn refuses(path: []const u8) bool {
             const leaf = std.fs.path.basename(path);
-            const reject = block_packages and (std.mem.eql(u8, leaf, package) or std.mem.eql(u8, leaf, "package.json") or
-                std.mem.eql(u8, leaf, "native-parent-first.md") or std.mem.eql(u8, leaf, "native-parent-second.md"));
+            const reject = std.mem.eql(u8, leaf, "unknown-local-pkg") or (block_packages and
+                (std.mem.eql(u8, leaf, package) or std.mem.eql(u8, leaf, "package.json") or
+                    std.mem.eql(u8, leaf, "native-parent-first.md") or std.mem.eql(u8, leaf, "native-parent-second.md")));
             if (reject) denied += 1;
             return reject;
         }
@@ -5062,6 +5063,7 @@ test "native Windows single parent package migration preserves held CWD startup 
     try Fixture.write(tmp.dir, cwd_root ++ "/" ++ first, "Native parent fictional first.");
     try Fixture.write(tmp.dir, cwd_root ++ "/" ++ second, "Native parent fictional second.");
     try Fixture.write(tmp.dir, held_root ++ "/package.json", "Nonmatching held root must not be probed.");
+    try Fixture.write(tmp.dir, "work/unknown-local-pkg/package.json", "Existing unregistered root must not be probed.");
     try tmp.dir.createDirPath(plain, "profile");
     const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
     const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
