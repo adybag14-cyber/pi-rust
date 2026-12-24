@@ -719,6 +719,41 @@ pub const ManualSummaryAttempt = summary_attempt.Attempt;
 pub const ManualSummaryFactory = summary_attempt.Factory;
 pub const ManualSummaryControl = agent.compaction.summary_provider.AttemptControl;
 
+/// Embedding-only completion information for an explicitly admitted
+/// concurrent manual summary. No JSONL request, event or response fields
+/// change. The string request ID and model ID are borrowed during the
+/// callback; copy if needed. A receipt is observation, not accounting.
+pub const ManualSummaryRequestId = union(enum) {
+    string: []const u8,
+    integer: i64,
+
+    fn from(value: ?Value) ?ManualSummaryRequestId {
+        const id = value orelse return null;
+        return switch (id) {
+            .string => .{ .string = id.string },
+            .integer => .{ .integer = id.integer },
+            else => unreachable, // validated and cloned by the input owner
+        };
+    }
+};
+
+pub const ManualSummaryCompletion = struct {
+    pub const Outcome = union(enum) { applied, failed: anyerror };
+    request_id: ?ManualSummaryRequestId,
+    outcome: Outcome,
+    receipt: ?summary_attempt.Receipt,
+};
+
+/// Runs synchronously on the manual operation owner after guarded
+/// finalization (including its joined inner request), before terminal
+/// frame delivery. The embedding must keep the context alive, return
+/// promptly and not reenter the Server or store. This non-consuming
+/// observation must not be counted again at attempt release.
+pub const ManualSummaryCompletionSink = struct {
+    context: ?*anyopaque = null,
+    complete: *const fn (?*anyopaque, ManualSummaryCompletion) void,
+};
+
 const ManualSource = union(enum) {
     host: ManualSummaryHost,
     factory: ManualSummaryFactory,
@@ -738,6 +773,7 @@ const ManualCompaction = struct {
     before: u64,
     control: *Control,
     announced: bool = false,
+    completion_sink: ?ManualSummaryCompletionSink = null,
 
     fn adapter(self: ManualCompaction, a: Allocator, io: Io) summary_model.Adapter {
         return .{
@@ -825,6 +861,7 @@ pub const Server = struct {
     // is non-invoking admission on the input owner; the returned client and
     // receipt state are fresh and stay alive through the outer worker join.
     manual_summary_factory: ?ManualSummaryFactory = null,
+    manual_summary_completion: ?ManualSummaryCompletionSink = null,
     test_request_output: TestRequestOutput = no_test_request_output,
 
     queue: agent.inbox.Inbox,
@@ -965,6 +1002,21 @@ pub const Server = struct {
             self.stable_entry_resume = null;
             self.fork_target_resume = null;
             self.queue.message_count.store(value.activeMessages, .release);
+        } else |_| {}
+        // The generated transaction already finalized; this is idempotent,
+        // and ensures the optional receipt is read only by the owner after
+        // the joined request and known transaction outcome. Failed start
+        // bypasses the completion callback and retains its existing cleanup.
+        summarizer.finishAttempt();
+        if (manual.completion_sink) |sink| {
+            const outcome: ManualSummaryCompletion.Outcome = if (result) |_| .applied else |err| .{ .failed = err };
+            sink.complete(sink.context, .{
+                .request_id = ManualSummaryRequestId.from(req.id),
+                .outcome = outcome,
+                .receipt = manual.attempt.receipt(),
+            });
+        }
+        if (result) |value| {
             try req.emit(.{ .type = "compaction_end", .reason = "manual", .aborted = false, .willRetry = false, .result = value });
             return req.ok(value);
         } else |err| {
@@ -998,7 +1050,13 @@ pub const Server = struct {
             // Open only after the explicit request's cloned state fits. On
             // open error no attempt is admitted, and no fallback is tried.
             const attempt = try source.open(self.live.gpa, io, control);
-            const manual: ManualCompaction = .{ .req = owned_req, .attempt = attempt, .before = before, .control = control };
+            const manual: ManualCompaction = .{
+                .req = owned_req,
+                .attempt = attempt,
+                .before = before,
+                .control = control,
+                .completion_sink = self.manual_summary_completion,
+            };
             // If spawning fails, there is no worker to join. Finalize the
             // not-invoked receipt and release before the guard is freed.
             errdefer {
