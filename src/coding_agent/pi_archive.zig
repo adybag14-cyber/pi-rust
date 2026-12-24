@@ -738,8 +738,8 @@ fn migrateInPlaceAt(gpa: Allocator, io: Io, dir: Io.Dir, parents: ?*const Migrat
     try original.file.writePositionalAll(io, raw, 0);
     try original.file.sync(io);
     const backup_inode = (try original.file.stat(io)).inode;
-    if (parents) |held| try held.verify(io);
     try source.verify(io, dir, leaf, raw);
+    if (parents) |held| try held.verify(io);
     try original.link(io);
     const saved = try MigrationFile.open(io, dir, backup, false);
     defer saved.file.close(io);
@@ -751,9 +751,9 @@ fn migrateInPlaceAt(gpa: Allocator, io: Io, dir: Io.Dir, parents: ?*const Migrat
     try replacement.file.writePositionalAll(io, copy.bytes, 0);
     try replacement.file.sync(io);
     try saved.verify(io, dir, backup, raw);
-    if (parents) |held| try held.verify(io);
     try source.verify(io, dir, leaf, raw);
     try saved.named(io, dir, backup);
+    if (parents) |held| try held.verify(io);
     // The nonblocking exclusive source lock coordinates cooperating writers.
     // A portable rename has no conditional compare-and-swap against an
     // arbitrary noncooperating filesystem actor; do not use on a live file.
