@@ -1333,9 +1333,10 @@ fn parseWithMembers(a: Allocator, declared: []const std.json.Value, profile: ?[]
         if (obj and entry.object.count() != fields) return error.UnsupportedPackageSelectionField;
         if (source != .string) return error.UnsupportedPackageSelectionSource;
         const explicit_exact = obj and fields > 1 and std.mem.startsWith(u8, source.string, exact_profile_prefix);
-        // A newly accepted sibling spelling must declare all three typed
-        // categories, including explicit empty lists when not wanted.
-        const sibling = held_sibling and obj and fields == 4 and
+        // A sibling still requires explicit Markdown categories. Omitting
+        // themes can load only literal manifest palettes: the two typed
+        // Markdown lists (even empty) prohibit conventional palette discovery.
+        const sibling = held_sibling and obj and raw_skills != null and raw_prompts != null and
             (std.mem.startsWith(u8, source.string, "../") or isWindowsProjectParentSource(source.string));
         const exact = explicit_exact or sibling;
         const path = blk: {
