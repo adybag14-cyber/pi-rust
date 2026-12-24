@@ -437,6 +437,143 @@ test "terminal browse cannot reach beyond its active record budget" {
     try t.expect(view.partial and view.rows.len == 0 and view.labels.len == 0);
 }
 
+test "owned tree user draft copies before parent movement and refuses a stale saved file" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(t.io, &dir_buf)];
+    const prompt = "/quit fictional literal user text";
+    var observed = try session.Store.open(a, t.io, dir, dir, .{ .session_id = "tree-user-draft" });
+    defer observed.deinit();
+    const root = try observed.session.appendMessage(null, "user", "fictional root", null, null);
+    const parent = try observed.session.appendMessage(root, "assistant", "fictional left parent", null, null);
+    const chosen = try observed.session.appendMessage(parent, "user", prompt, null, null);
+    const peer = try observed.session.appendMessage(root, "assistant", "fictional right parent", null, null);
+    const other = try observed.session.appendMessage(peer, "user", "fictional sibling", null, null);
+    try observed.save(t.io);
+
+    const copied = (try takeOwnedTreeUserDraft(&observed, t.io, a, &observed.session, observed.session.entry(chosen).?)).?;
+    defer a.free(copied);
+    try t.expectEqualStrings(prompt, copied);
+    try t.expect(copied.ptr != observed.session.entry(chosen).?.content.ptr);
+    try t.expectEqualStrings(parent, observed.session.lastEntryId().?);
+    try t.expectEqualStrings("tree-user-draft", observed.session.id);
+    try t.expectEqual(@as(usize, 5), observed.session.entries.items.len);
+    try t.expect(observed.session.entry(other) != null);
+    try t.expect(!observed.session.dirty);
+    const file_name = std.fs.path.basename(observed.path.?);
+    const selected_bytes = try tmp.dir.readFileAlloc(t.io, file_name, a, .limited(64 * 1024));
+    defer a.free(selected_bytes);
+    const repeated = (try takeOwnedTreeUserDraft(&observed, t.io, a, &observed.session, observed.session.entry(chosen).?)).?;
+    defer a.free(repeated);
+    try t.expectEqualStrings(prompt, repeated);
+    try observed.save(t.io);
+    const same_bytes = try tmp.dir.readFileAlloc(t.io, file_name, a, .limited(64 * 1024));
+    defer a.free(same_bytes);
+    try t.expectEqualStrings(selected_bytes, same_bytes);
+    try t.expect((try takeOwnedTreeUserDraft(&observed, t.io, a, &observed.session, observed.session.entry(root).?)) == null);
+
+    const selected_usage = observed.session.original_usage.selected;
+    const saved_hash = observed.session.saved_hash;
+    var other_store = try session.Store.open(a, t.io, dir, dir, .{ .session_id = "tree-user-draft" });
+    defer other_store.deinit();
+    const next = try other_store.session.appendMessage(parent, "user", "fictional independently saved update", null, null);
+    try other_store.save(t.io);
+    const newer = try tmp.dir.readFileAlloc(t.io, file_name, a, .limited(64 * 1024));
+    defer a.free(newer);
+    try t.expectError(error.SessionChanged, takeOwnedTreeUserDraft(&observed, t.io, a, &observed.session, observed.session.entry(chosen).?));
+    try t.expectError(error.SessionChanged, takeOwnedTreeUserDraft(&observed, t.io, a, &observed.session, observed.session.entry(other).?));
+    const after = try tmp.dir.readFileAlloc(t.io, file_name, a, .limited(64 * 1024));
+    defer a.free(after);
+    try t.expectEqualStrings(newer, after);
+    try t.expectEqualStrings(parent, observed.session.lastEntryId().?);
+    try t.expectEqualStrings(next, other_store.session.lastEntryId().?);
+    try t.expectEqualDeep(selected_usage, observed.session.original_usage.selected);
+    try t.expectEqualDeep(saved_hash, observed.session.saved_hash);
+    try t.expect(!observed.session.dirty);
+}
+
+test "owned tree user draft excludes linked converted and ambiguous reopened user rows" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(t.io, &dir_buf)];
+
+    var markers = try session.Store.open(a, t.io, dir, dir, .{ .session_id = "tree-ambiguous-draft" });
+    defer markers.deinit();
+    const root = try markers.session.appendMessage(null, "user", "fictional marker root", null, null);
+    const parent = try markers.session.appendMessage(root, "assistant", "fictional marker parent", null, null);
+    const image = try markers.session.appendMessage(parent, "user", "literal [image omitted] marker", null, null);
+    const attachment = try markers.session.appendMessage(parent, "user", "literal [1 image attachment(s) omitted from history] marker", null, null);
+    try markers.save(t.io);
+    var reopened = try session.Store.open(a, t.io, dir, dir, .{ .session_id = "tree-ambiguous-draft" });
+    defer reopened.deinit();
+    const marker_file = std.fs.path.basename(reopened.path.?);
+    const marker_bytes = try tmp.dir.readFileAlloc(t.io, marker_file, a, .limited(64 * 1024));
+    defer a.free(marker_bytes);
+    try t.expect(reopened.session.parent_session == null and !reopened.session.foreign_source);
+    for ([_][]const u8{ image, attachment }) |id| {
+        const entry = reopened.session.entry(id).?;
+        try t.expect(entry.projected_assistant_rpc_text == null);
+        try t.expect((try takeOwnedTreeUserDraft(&reopened, t.io, a, &reopened.session, entry)) == null);
+    }
+    try t.expectEqualStrings(attachment, reopened.session.lastEntryId().?);
+    const marker_after = try tmp.dir.readFileAlloc(t.io, marker_file, a, .limited(64 * 1024));
+    defer a.free(marker_after);
+    try t.expectEqualStrings(marker_bytes, marker_after);
+
+    var linked = try session.Store.open(a, t.io, dir, dir, .{ .session_id = "tree-linked-draft" });
+    defer linked.deinit();
+    const linked_root = try linked.session.appendMessage(null, "user", "fictional linked root", null, null);
+    const linked_parent = try linked.session.appendMessage(linked_root, "assistant", "fictional linked parent", null, null);
+    const linked_user = try linked.session.appendMessage(linked_parent, "user", "genuine linked native text", null, null);
+    try linked.session.setParent("inert-parent-not-opened.jsonl");
+    try linked.save(t.io);
+    try t.expect((try takeOwnedTreeUserDraft(&linked, t.io, a, &linked.session, linked.session.entry(linked_user).?)) == null);
+    try t.expectEqualStrings(linked_user, linked.session.lastEntryId().?);
+
+    const foreign_name = "tree-original-pi.jsonl";
+    const foreign_path = try std.fs.path.join(a, &.{ dir, foreign_name });
+    defer a.free(foreign_path);
+    const quoted_dir = try std.json.Stringify.valueAlloc(a, dir, .{});
+    defer a.free(quoted_dir);
+    const foreign_source = try std.mem.concat(a, u8, &.{
+        "{\"type\":\"session\",\"version\":3,\"id\":\"tree-foreign-draft\",\"cwd\":",
+        quoted_dir,
+        "}\n",
+        "{\"type\":\"message\",\"id\":\"pi-root\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"fictional original root\"}}\n",
+        "{\"type\":\"message\",\"id\":\"pi-user\",\"parentId\":\"pi-root\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"fictional original \"},{\"type\":\"image\",\"data\":\"not read\"},{\"type\":\"text\",\"text\":\"text\"}]}}\n",
+    });
+    defer a.free(foreign_source);
+    {
+        const file = try tmp.dir.createFile(t.io, foreign_name, .{});
+        defer file.close(t.io);
+        try file.writeStreamingAll(t.io, foreign_source);
+    }
+    var derived = try session.Store.open(a, t.io, dir, dir, .{ .source = foreign_path });
+    defer derived.deinit();
+    try t.expect(!derived.session.foreign_source);
+    try t.expectEqualStrings(foreign_path, derived.session.parent_session.?);
+    try t.expect(derived.session.entry("pi-user").?.projected_assistant_rpc_text != null);
+    try derived.save(t.io);
+    try t.expect((try takeOwnedTreeUserDraft(&derived, t.io, a, &derived.session, derived.session.entry("pi-user").?)) == null);
+    var converted = try session.Store.open(a, t.io, dir, dir, .{ .source = derived.path.? });
+    defer converted.deinit();
+    try t.expectEqualStrings(foreign_path, converted.session.parent_session.?);
+    const converted_user = converted.session.entry("pi-user").?;
+    try t.expect(converted_user.projected_assistant_rpc_text == null);
+    try t.expect(std.mem.indexOf(u8, converted_user.content, "[image omitted]") != null);
+    try t.expect((try takeOwnedTreeUserDraft(&converted, t.io, a, &converted.session, converted_user)) == null);
+    try t.expectEqualStrings("pi-user", converted.session.lastEntryId().?);
+    const original_after = try tmp.dir.readFileAlloc(t.io, foreign_name, a, .limited(64 * 1024));
+    defer a.free(original_after);
+    try t.expectEqualStrings(foreign_source, original_after);
+}
+
 test "owned current assistant tree tip refuses an actual stale saved file" {
     const t = std.testing;
     const a = t.allocator;
@@ -519,6 +656,26 @@ test "transcript browse paint caps graphemes without losing old search labels or
     const flattened_join = ("z" ** (browse_preview_bytes - 3)) ++ "\r\u{0301}\u{0301}";
     const flattened_label = try browsePreview(a, flattened_join);
     try t.expectEqual(flattened_label.len, browsePreviewPaintEnd(flattened_join, flattened_label));
+}
+
+fn takeOwnedTreeUserDraft(store: *session.Store, io: Io, gpa: Allocator, sess: *const session.Session, chosen: *const session.SessionEntry) !?[]u8 {
+    if (sess != &store.session or !store.exists or store.path == null or sess.dirty or sess.foreign_source or sess.parent_session != null or
+        chosen.kind != .message or !eq(chosen.role, "user") or chosen.hiddenCustom() or chosen.context_reset or chosen.is_error or
+        chosen.custom_type != null or chosen.projected_assistant_rpc_text != null or chosen.source_stamp != null) return null;
+    if ((sess.entry(chosen.id) orelse return null) != chosen) return null;
+    const parent = chosen.parent_id orelse return null;
+    if (sess.entry(parent) == null) return null;
+    const body = chosen.content;
+    if (!editor.validDraft(body) or std.mem.indexOf(u8, body, "[image omitted]") != null or
+        std.mem.indexOf(u8, body, " image attachment(s) omitted from history]") != null) return null;
+
+    const draft = try gpa.dupe(u8, body);
+    errdefer gpa.free(draft);
+    try store.ensureCurrent(io);
+    if (sess.lastEntryId()) |tip| {
+        if (!eq(tip, parent)) try store.selectLeaf(io, parent);
+    } else try store.selectLeaf(io, parent);
+    return draft;
 }
 
 fn keepCurrentAssistantTreeTip(store: *const session.Store, io: Io, sess: *const session.Session, chosen: *const session.SessionEntry) !bool {
@@ -1066,6 +1223,13 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
                 (eq(chosen_entry.role, "user") or eq(chosen_entry.role, "assistant"));
             try slash.requestTerminalCopy(ctx, if (visible_message) chosen_entry.content else "");
             return .handled;
+        }
+        if (cancelled == null and ctx.local_fullscreen and ctx.local_transcript_viewport) {
+            if (try takeOwnedTreeUserDraft(store, ctx.io, ctx.gpa, ctx.sess, chosen_entry)) |draft| {
+                errdefer ctx.gpa.free(draft);
+                try render.printLine(ctx.io, "Branch selected. Edit the literal draft; Enter sends, Ctrl+C discards.");
+                return .{ .switched = draft };
+            }
         }
         if (cancelled == null and ctx.local_fullscreen and ctx.local_transcript_viewport and
             try keepCurrentAssistantTreeTip(store, ctx.io, ctx.sess, chosen_entry))

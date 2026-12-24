@@ -127,6 +127,7 @@ pub const cases = .{
     .{ "test_fullscreen_picker_motion_rebinds_in_tree_without_selecting", pickerMotionBindings },
     .{ "test_fullscreen_tree_label_edit_is_literal_and_keeps_the_branch", editableTreeLabels },
     .{ "test_fullscreen_tree_label_edit_rebinds_and_disables_on_filtered_rows", scopedTreeLabelEdit },
+    .{ "test_fullscreen_owned_tree_user_parent_returns_literal_draft_without_forking", ownedTreeUserParentDraft },
     .{ "test_posix_owned_tree_current_assistant_selection_is_read_only", sameOwnedAssistantTreeTip },
     .{ "test_fullscreen_picker_commit_keys_require_a_visible_choice", pickerCommitKeys },
     .{ "test_fullscreen_tree_viewport_changes_page_distance_on_next_key", pickerResizes },
@@ -2400,6 +2401,116 @@ fn sameOwnedAssistantTreeTip(ctx: *Case) !void {
     try std.testing.expectEqualStrings(profile_bytes, try ctx.read(profile));
     try std.testing.expectEqual(@as(usize, 0), (try network.finish()).len);
     try std.testing.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
+}
+
+fn ownedTreeUserParentDraft(ctx: *Case) !void {
+    const t = std.testing;
+    const Stage = @import("terminal_drive.zig").Stage;
+    const tail_marker = "TREE-DRAFT-TAIL-6C21";
+    const draft = "/quit fictional editable row\n" ++ (" " ** 260) ++ "\n" ++ tail_marker;
+    const profile = "{\"treeFilterMode\":\"all\"}";
+    const receipt = "session id=tree-user-parent-owner ";
+    const draft_notice = "Edit the literal draft; Enter sends, Ctrl+C discards.";
+    try ctx.write("agent/settings.json", profile);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+    var network: Endpoint = undefined;
+    const address = try network.create(ctx, &.{});
+    defer network.destroy();
+
+    const Scenario = struct {
+        name: []const u8,
+        before_tip: []const u8 = "current",
+        expected_tip: []const u8,
+        query: []const u8 = "editable row",
+        needle: []const u8 = "[1/1] all Filter: editable row",
+        body: []const u8 = draft,
+        prefill: bool = false,
+        unchanged: bool = false,
+        cancel: bool = false,
+        linked: bool = false,
+        explicit: bool = false,
+    };
+    for ([_]Scenario{
+        .{ .name = "sibling", .expected_tip = "left-parent", .prefill = true },
+        .{ .name = "active-parent", .before_tip = "left-parent", .expected_tip = "left-parent", .prefill = true, .unchanged = true },
+        .{ .name = "cancel", .expected_tip = "current", .unchanged = true, .cancel = true },
+        .{ .name = "root", .query = "root choice", .needle = "[1/1] all Filter: root choice", .expected_tip = "root" },
+        .{ .name = "linked", .expected_tip = "chosen", .linked = true },
+        .{ .name = "image-marker", .expected_tip = "chosen", .body = draft ++ " [image omitted]" },
+        .{ .name = "attachment-marker", .expected_tip = "chosen", .body = draft ++ " [1 image attachment(s) omitted from history]" },
+        .{ .name = "explicit-id", .expected_tip = "chosen", .explicit = true },
+    }) |arm| {
+        const archive = try std.fmt.allocPrint(ctx.a, "tree-user-parent-{s}.jsonl", .{arm.name});
+        const quoted = try std.json.Stringify.valueAlloc(ctx.a, arm.body, .{});
+        const link = if (arm.linked) ", \"parentSession\": \"inert-parent-not-opened.jsonl\"" else "";
+        const source = try std.fmt.allocPrint(
+            ctx.a,
+            "{{ \"type\": \"header\", \"id\": \"tree-user-parent-owner\", \"cwd\": \".\", \"tipId\": \"{s}\", \"next_seq\": 8{s} }}\n" ++
+                "{{ \"type\": \"message\", \"id\": \"root\", \"parentId\": null, \"role\": \"user\", \"content\": \"fictional root choice\" }}\n" ++
+                "{{ \"type\": \"message\", \"id\": \"left-parent\", \"parentId\": \"root\", \"role\": \"assistant\", \"content\": \"left parent reply\" }}\n" ++
+                "{{ \"type\": \"message\", \"id\": \"chosen\", \"parentId\": \"left-parent\", \"role\": \"user\", \"content\": {s} }}\n" ++
+                "{{ \"type\": \"message\", \"id\": \"left-reply\", \"parentId\": \"chosen\", \"role\": \"assistant\", \"content\": \"retained old answer\" }}\n" ++
+                "{{ \"type\": \"message\", \"id\": \"right-parent\", \"parentId\": \"root\", \"role\": \"assistant\", \"content\": \"right parent reply\" }}\n" ++
+                "{{ \"type\": \"message\", \"id\": \"right-user\", \"parentId\": \"right-parent\", \"role\": \"user\", \"content\": \"right user question\" }}\n" ++
+                "{{ \"type\": \"message\", \"id\": \"current\", \"parentId\": \"right-user\", \"role\": \"assistant\", \"content\": \"active sibling answer\" }}\n",
+            .{ arm.before_tip, link, quoted },
+        );
+        try ctx.write(archive, source);
+        const stages: []const Stage = if (arm.explicit) &.{
+            .{ .keys = "/tree chosen\r" },
+            .{ .wait_for = .prompt, .keys = "/session\r" },
+            .{ .wait_for = .{ .saw = receipt }, .keys = "/quit\r" },
+        } else if (arm.prefill) &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "Select branch tip" }, .keys = arm.query },
+            .{ .wait_for = .{ .saw = arm.needle }, .keys = "\r" },
+            // The tail is beyond the tree's 256-byte preview. Observe the
+            // actual literal composer before discarding it, not a row paint.
+            .{ .wait_for = .{ .saw = tail_marker }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = "/session\r" },
+            .{ .wait_for = .{ .saw = receipt }, .keys = "/quit\r" },
+        } else &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "Select branch tip" }, .keys = arm.query },
+            .{ .wait_for = .{ .saw = arm.needle }, .keys = if (arm.cancel) "\x03" else "\r" },
+            .{ .wait_for = .prompt, .keys = "/session\r" },
+            .{ .wait_for = .{ .saw = receipt }, .keys = "/quit\r" },
+        };
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .fixture_url = address,
+            .flags = &.{"--no-tools"},
+            .timeout_ms = 16000,
+            .report_timeout_state = true,
+            .stages = stages,
+        }));
+        const expected_tip = try std.fmt.allocPrint(ctx.a, "tip={s}", .{arm.expected_tip});
+        try Case.contains(output, receipt);
+        try Case.contains(output, expected_tip);
+        if (arm.prefill) {
+            try Case.contains(output, draft_notice);
+            try Case.contains(output, tail_marker);
+        } else {
+            try Case.absent(output, draft_notice);
+            try Case.absent(output, tail_marker);
+        }
+        const saved = try ctx.read(archive);
+        if (arm.unchanged) try t.expectEqualStrings(source, saved);
+        const rows = try ctx.jsonLines(saved);
+        try t.expectEqual(@as(usize, 8), rows.len);
+        try t.expectEqualStrings("tree-user-parent-owner", try Case.text(rows[0], "id"));
+        try t.expectEqualStrings(arm.expected_tip, try Case.text(rows[0], "tipId"));
+        const ids = [_][]const u8{ "root", "left-parent", "chosen", "left-reply", "right-parent", "right-user", "current" };
+        for (rows[1..], ids) |row, id| try t.expectEqualStrings(id, try Case.text(row, "id"));
+        try t.expectEqualStrings(arm.body, try Case.text(rows[3], "content"));
+        try t.expectEqualStrings("left-parent", try Case.text(rows[3], "parentId"));
+        try t.expectEqualStrings("active sibling answer", try Case.text(rows[7], "content"));
+    }
+    try t.expectEqualStrings(profile, try ctx.read("agent/settings.json"));
+    try t.expectEqual(@as(usize, 0), (try network.finish()).len);
+    try t.expectEqual(@as(usize, 0), (try ctx.sessionFiles()).len);
 }
 
 fn pickerCommitKeys(ctx: *Case) !void {
