@@ -13,6 +13,7 @@ pub const cases = .{
     .{ "test_posix_fullscreen_copy_projects_only_safe_authored_assistant_text", fullscreenAuthoredClipboard },
     .{ "test_pi_branch_listing_and_selection_keep_siblings_out_of_context", selectPiBranch },
     .{ "test_fullscreen_fork_seeds_only_safe_owned_authored_draft_bytes", foregroundForkAuthoredDraft },
+    .{ "test_fullscreen_fork_picker_chronology_preserves_latest_match_and_exact_drafts", forkChronologyDrafts },
     .{ "test_posix_owned_fork_bare_escape_cancels_filtered_row_without_mutation", forkBareEscapeFilteredCancel },
     .{ "test_branch_topology_matches_independent_walk_of_large_forest", forest },
     .{ "test_rpc_context_counts_match_active_messages_after_branch_selection", contextCounts },
@@ -634,6 +635,113 @@ fn foregroundForkAuthoredDraft(ctx: *Case) !void {
     try t.expectEqualStrings(before, try ctx.read(cancelled));
 }
 
+fn forkChronologyDrafts(ctx: *Case) !void {
+    const t = std.testing;
+    const terminal = if (@import("builtin").os.tag == .windows) @import("windows_pty.zig") else @import("posix_pty.zig");
+    const Stage = @import("terminal_drive.zig").Stage;
+    const common = "FORK-CHRON-SHARED-6D7C";
+    const tails = [_][]const u8{ "FORK-CHRON-OLDEST-TAIL", "FORK-CHRON-MIDDLE-TAIL", "FORK-CHRON-NEWEST-TAIL" };
+    // The visible picker label clips at 256 bytes. Only the actual literal
+    // editor can produce these complete, distinct trailing markers.
+    const drafts = [_][]const u8{
+        "/quit " ++ common ++ " oldest draft" ++ (" " ** 260) ++ "\n" ++ tails[0],
+        "/quit fictional middle draft" ++ (" " ** 260) ++ "\n" ++ tails[1],
+        "/quit " ++ common ++ " newest draft" ++ (" " ** 260) ++ "\n" ++ tails[2],
+    };
+    const quoted = [_][]const u8{
+        try std.json.Stringify.valueAlloc(ctx.a, drafts[0], .{}),
+        try std.json.Stringify.valueAlloc(ctx.a, drafts[1], .{}),
+        try std.json.Stringify.valueAlloc(ctx.a, drafts[2], .{}),
+    };
+    const profile = "{\"showHardwareCursor\":true}";
+    try ctx.write("agent/settings.json", profile);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+
+    const Scenario = struct { moves: []const Stage, selected: usize };
+    for ([_]Scenario{
+        .{ .moves = &.{.{ .wait_for = .{ .saw = "[3/3] Filter:" }, .keys = "\r" }}, .selected = 2 },
+        .{ .moves = &.{
+            .{ .wait_for = .{ .saw = "[3/3] Filter:" }, .keys = "\x1b[A" },
+            .{ .wait_for = .{ .saw = "[2/3] Filter:" }, .keys = "\r" },
+        }, .selected = 1 },
+        .{ .moves = &.{
+            .{ .wait_for = .{ .saw = "[3/3] Filter:" }, .keys = "\x1b[B" },
+            .{ .wait_for = .{ .saw = "[1/3] Filter:" }, .keys = "\r" },
+        }, .selected = 0 },
+        .{ .moves = &.{
+            .{ .wait_for = .{ .saw = "[3/3] Filter:" }, .keys = "\x1b[B" },
+            .{ .wait_for = .{ .saw = "[1/3] Filter:" }, .keys = "\x1b[A" },
+            .{ .wait_for = .{ .saw = "[3/3] Filter:" }, .keys = "\r" },
+        }, .selected = 2 },
+        .{ .moves = &.{
+            .{ .wait_for = .{ .saw = "[3/3] Filter:" }, .keys = "\x1b[A" },
+            .{ .wait_for = .{ .saw = "[2/3] Filter:" }, .keys = common },
+            .{ .wait_for = .{ .saw = "[2/2] Filter: " ++ common }, .keys = "\x1b[A" },
+            .{ .wait_for = .{ .saw = "[1/2] Filter: " ++ common }, .keys = "X" },
+            .{ .wait_for = .{ .saw = "[0/0] Filter: " ++ common ++ "X" }, .keys = "\x7f" },
+            .{ .wait_for = .{ .saw = "[2/2] Filter: " ++ common }, .keys = "\r" },
+        }, .selected = 2 },
+    }, 0..) |arm, i| {
+        const id = try std.fmt.allocPrint(ctx.a, "fork-chronology-origin-{d}", .{i});
+        const archive = try std.fmt.allocPrint(ctx.a, "{s}.jsonl", .{id});
+        // Deliberately use nonchronological lexical IDs. Stored order, not
+        // sorting labels, IDs or timestamps, determines the picker sequence.
+        const source = try std.fmt.allocPrint(
+            ctx.a,
+            "{{ \"type\": \"header\", \"id\": \"{s}\", \"cwd\": \".\", \"tipId\": \"last-reply\", \"next_seq\": 7 }}\n" ++
+                "{{ \"type\": \"message\", \"id\": \"z-old\", \"parentId\": null, \"role\": \"user\", \"content\": {s} }}\n" ++
+                "{{ \"type\": \"message\", \"id\": \"old-reply\", \"parentId\": \"z-old\", \"role\": \"assistant\", \"content\": \"fictional old reply\" }}\n" ++
+                "{{ \"type\": \"message\", \"id\": \"a-middle\", \"parentId\": \"old-reply\", \"role\": \"user\", \"content\": {s} }}\n" ++
+                "{{ \"type\": \"message\", \"id\": \"middle-reply\", \"parentId\": \"a-middle\", \"role\": \"assistant\", \"content\": \"fictional middle reply\" }}\n" ++
+                "{{ \"type\": \"message\", \"id\": \"m-new\", \"parentId\": \"middle-reply\", \"role\": \"user\", \"content\": {s} }}\n" ++
+                "{{ \"type\": \"message\", \"id\": \"last-reply\", \"parentId\": \"m-new\", \"role\": \"assistant\", \"content\": \"fictional last reply\" }}\n",
+            .{ id, quoted[0], quoted[1], quoted[2] },
+        );
+        try ctx.write(archive, source);
+        const before_files = try ctx.sessionFiles();
+        const reply = try std.fmt.allocPrint(ctx.a, "fictional chronology receipt {d}", .{i});
+        try ctx.answers(&.{reply});
+        var stages: std.ArrayList(Stage) = .empty;
+        defer stages.deinit(ctx.a);
+        try stages.append(ctx.a, .{ .keys = "/fork\r" });
+        try stages.appendSlice(ctx.a, arm.moves);
+        try stages.appendSlice(ctx.a, &.{
+            .{ .wait_for = .{ .saw = tails[arm.selected] }, .keys = "\r" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        });
+        const result = try terminal.run(ctx, .{
+            .session = archive,
+            .flags = &.{ "--no-tools", "--no-mcp" },
+            .stages = stages.items,
+            .timeout_ms = 15_000,
+            .report_timeout_state = true,
+        });
+        try t.expect(result.term == .exited and result.term.exited == 0);
+        try Case.contains(result.output, "Fork before a user turn and edit its text");
+        try Case.contains(result.output, "Forked. Edit the literal draft; Enter sends, Ctrl+C discards.");
+        try Case.contains(result.output, reply);
+        try t.expectEqualStrings(source, try ctx.read(archive));
+        const after_files = try ctx.sessionFiles();
+        try t.expectEqual(before_files.len + 1, after_files.len);
+        const child_path = found: {
+            for (after_files) |path| {
+                const existed = for (before_files) |previous| {
+                    if (Case.eql(path, previous)) break true;
+                } else false;
+                if (!existed) break :found path;
+            }
+            return error.MissingFixture;
+        };
+        // Includes exactly the selected edited user text and its older
+        // ancestry, with no automatic prompt from the abandoned suffix.
+        try ctx.expectUsers(child_path, drafts[0 .. arm.selected + 1]);
+        try Case.contains(try ctx.read(child_path), reply);
+        try t.expectEqualStrings(profile, try ctx.read("agent/settings.json"));
+    }
+}
+
 fn forkBareEscapeFilteredCancel(ctx: *Case) !void {
     if (comptime @import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.SkipZigTest;
     const terminal = @import("posix_pty.zig");
@@ -668,8 +776,8 @@ fn forkBareEscapeFilteredCancel(ctx: *Case) !void {
             .{ .keys = "/fork\r" },
             // A complete CSI Down must still move the ordinary picker with
             // the explicit timeout enabled. Require a fresh changed position.
-            .{ .wait_for = .{ .saw = "[1/2] Filter:" }, .keys = "\x1b[B" },
-            .{ .wait_for = .{ .saw = "[2/2] Filter:" }, .keys = query },
+            .{ .wait_for = .{ .saw = "[2/2] Filter:" }, .keys = "\x1b[B" },
+            .{ .wait_for = .{ .saw = "[1/2] Filter:" }, .keys = query },
             // The unique filtered older row is actually visible. A single
             // Escape must finish without receiving a continuation byte.
             .{ .wait_for = .{ .saw = filter_receipt }, .keys = "\x1b" },
@@ -684,9 +792,9 @@ fn forkBareEscapeFilteredCancel(ctx: *Case) !void {
     });
     try t.expect(result.term == .exited and result.term.exited == 0);
     const opened = std.mem.indexOf(u8, result.output, "Fork before a user turn and edit its text") orelse return error.MissingFixture;
-    const initial = std.mem.indexOfPos(u8, result.output, opened, "[1/2] Filter:") orelse return error.MissingFixture;
-    const moved = std.mem.indexOfPos(u8, result.output, initial + "[1/2] Filter:".len, "[2/2] Filter:") orelse return error.MissingFixture;
-    const filtered = std.mem.indexOfPos(u8, result.output, moved + "[2/2] Filter:".len, filter_receipt) orelse return error.MissingFixture;
+    const initial = std.mem.indexOfPos(u8, result.output, opened, "[2/2] Filter:") orelse return error.MissingFixture;
+    const moved = std.mem.indexOfPos(u8, result.output, initial + "[2/2] Filter:".len, "[1/2] Filter:") orelse return error.MissingFixture;
+    const filtered = std.mem.indexOfPos(u8, result.output, moved + "[1/2] Filter:".len, filter_receipt) orelse return error.MissingFixture;
     const info = std.mem.indexOfPos(u8, result.output, filtered + filter_receipt.len, "session id=fork-escape-filtered-owner ") orelse return error.MissingFixture;
     try Case.contains(result.output[filtered + filter_receipt.len .. info], query ++ " fictional older candidate");
     try Case.contains(result.output[info..], "messages=4 tip=active-reply");

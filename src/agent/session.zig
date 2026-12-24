@@ -2527,6 +2527,18 @@ pub const Store = struct {
         return self.resumeAtImpl(io, name, leaf, null);
     }
 
+    pub fn resumeRpcAt(self: *Store, io: Io, name: []const u8, leaf: ?[]const u8) !void {
+        if (isExplicitSessionPath(name)) return self.resumeAt(io, name, leaf);
+        const gpa = self.session.gpa;
+        var catalogue_id: ?[]u8 = null;
+        defer if (catalogue_id) |id| gpa.free(id);
+        const path = try resolvePathWithCatalogueId(gpa, io, self.dir, name, null, &catalogue_id);
+        defer gpa.free(path);
+        const expected_prefix = if (catalogue_id == null) name else null;
+        try self.save(io);
+        if (!try self.loadIfPresentWithSourceId(io, path, self.path != null, leaf, true, null, catalogue_id, expected_prefix, null)) return error.FileNotFound;
+    }
+
     pub fn resumeSessionWithNativeOrigin(self: *Store, io: Io, name: []const u8, native_origin: *bool) !void {
         native_origin.* = false;
         return self.resumeAtImpl(io, name, null, native_origin);

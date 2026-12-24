@@ -1829,8 +1829,12 @@ fn directRegistrySelector(rows: []const Package, cwd: ?[]const u8, selector: []c
 
 fn directRegistrySelectorWithNested(rows: []const Package, cwd: ?[]const u8, selector: []const u8, allow_nested: bool) !?usize {
     const base = cwd orelse return null;
-    if (!std.mem.startsWith(u8, selector, "./")) return null;
-    const relative = selector[2..];
+    const relative = if (std.mem.startsWith(u8, selector, "./"))
+        selector[2..]
+    else if (allow_nested and std.mem.indexOfScalar(u8, selector, '/') != null)
+        selector
+    else
+        return null;
     if ((!allow_nested and std.mem.indexOfScalar(u8, relative, '/') != null) or std.mem.indexOf(u8, relative, "..") != null or
         !@import("configured_files.zig").isPortableRelativePath(relative) or !isLiteralLocalRegistryIdentity(base))
         return null;

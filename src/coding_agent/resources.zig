@@ -55,6 +55,12 @@ fn eq(a: []const u8, b: []const u8) bool {
 fn pathArg(arg: []const u8) bool {
     return std.mem.endsWith(u8, arg, ".md") or std.mem.indexOfAny(u8, arg, "/\\") != null or std.fs.path.isAbsolute(arg) or eq(arg, ".");
 }
+// Only the two admitted leading-dot spellings share a comparison key.
+// Loading still uses the original input and the existing owned path reader.
+fn markedPromptComparisonKey(arg: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, arg, "././") and configured_files.isPortableRelativePath(arg[4..])) return arg[2..];
+    return arg;
+}
 const ExplicitParts = struct {
     parts: [32][]const u8 = undefined,
     len: usize = 0,
@@ -700,13 +706,14 @@ const Inventory = struct {
         defer admitted.deinit(self.a);
         for (args) |arg| {
             const marked = pathArg(arg);
-            // Exact CLI spelling, never an alias. Remember only the marked
-            // prompt inputs that were already admitted into this snapshot.
+            // Remember only marked prompts already admitted into this
+            // snapshot; the narrow comparison never changes the loaded path.
             const track = !skill and marked and args.len > 1;
-            if (track and admitted.contains(arg)) continue;
+            const key = if (track) markedPromptComparisonKey(arg) else arg;
+            if (track and admitted.contains(key)) continue;
 
             if (try self.explicitOwned(cwd, arg, marked, skill)) {
-                if (track) try admitted.put(self.a, arg, {});
+                if (track) try admitted.put(self.a, key, {});
                 if (!skill and !marked) try self.bare_template_paths.append(self.a, arg);
                 continue;
             }
@@ -727,7 +734,7 @@ const Inventory = struct {
             } else {
                 if (!try self.scanExplicitPresence(path, .temporary, skill)) return error.NoResourcesAtPath;
             }
-            if (track) try admitted.put(self.a, arg, {});
+            if (track) try admitted.put(self.a, key, {});
         }
     }
 };
@@ -2334,6 +2341,195 @@ test "conventional skill negative basenames deny bodies and keep the last snapsh
             try Probe.hasBody(&current, "/skill:project-ordinary", "Fictional project-ordinary body");
             try Probe.noSkill(&current, "/skill:project-review");
             try Probe.noSkill(&current, "/skill:project-other-marker");
+        }
+    }
+}
+
+test "configured skill directory children apply negative basename rules before probes" {
+    const t = std.testing;
+    const plain = t.io;
+    const Probe = struct {
+        threadlocal var review_dirs: usize = 0;
+        threadlocal var other_dirs: usize = 0;
+        threadlocal var flat_stats: usize = 0;
+        threadlocal var example_probes: usize = 0;
+        threadlocal var block_review = false;
+        threadlocal var block_other = false;
+        threadlocal var block_flat = false;
+
+        fn reset(review: bool, other: bool, flat: bool) void {
+            review_dirs = 0;
+            other_dirs = 0;
+            flat_stats = 0;
+            example_probes = 0;
+            block_review = review;
+            block_other = other;
+            block_flat = flat;
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            const leaf = std.fs.path.basename(path);
+            if (eq(leaf, "review")) {
+                review_dirs += 1;
+                if (block_review) return error.AccessDenied;
+            }
+            if (eq(leaf, "other-marker")) {
+                other_dirs += 1;
+                if (block_other) return error.AccessDenied;
+            }
+            if (eq(leaf, "nested-example")) example_probes += 1;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, flags);
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            const leaf = std.fs.path.basename(path);
+            if (eq(leaf, "review")) {
+                review_dirs += 1;
+                if (block_review) return error.AccessDenied;
+            }
+            if (eq(leaf, "other-marker")) {
+                other_dirs += 1;
+                if (block_other) return error.AccessDenied;
+            }
+            if (eq(leaf, "flat-denied.md")) {
+                flat_stats += 1;
+                if (block_flat) return error.AccessDenied;
+            }
+            if (eq(leaf, "side-example.md")) example_probes += 1;
+            return t.io.vtable.dirStatFile(userdata, dir, path, flags);
+        }
+
+        fn hasBody(snap: *const Snapshot, command: []const u8, expected: []const u8) !void {
+            const body = (try snap.expand(t.allocator, command, "fixture", "fixture")) orelse return error.TestUnexpectedResult;
+            defer t.allocator.free(body);
+            try t.expect(std.mem.indexOf(u8, body, expected) != null);
+        }
+
+        fn noSkill(snap: *const Snapshot, command: []const u8) !void {
+            try t.expectError(error.UnknownSkill, snap.expand(t.allocator, command, "fixture", "fixture"));
+            for (snap.commands) |item| try t.expect(!eq(item.name, command[1..]));
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const scopes = [_]struct { dir: []const u8, prefix: []const u8 }{
+        .{ .dir = "profile", .prefix = "owner" },
+        .{ .dir = "work/.pi", .prefix = "project" },
+    };
+    for (scopes) |scope| {
+        for ([_][]const u8{ "review", "review-extra", "other-marker" }) |name| {
+            const directory = try std.fmt.allocPrint(a, "{s}/training/{s}", .{ scope.dir, name });
+            try tmp.dir.createDirPath(plain, directory);
+            try tmp.dir.writeFile(plain, .{
+                .sub_path = try std.fmt.allocPrint(a, "{s}/SKILL.md", .{directory}),
+                .data = try std.fmt.allocPrint(a, "---\nname: {s}-{s}\ndescription: Fictional marker\n---\nFictional {s}-{s} body", .{ scope.prefix, name, scope.prefix, name }),
+            });
+        }
+        for ([_][]const u8{ "flat-denied", "flat-keep", "ordinary" }) |name| {
+            try tmp.dir.writeFile(plain, .{
+                .sub_path = try std.fmt.allocPrint(a, "{s}/training/{s}.md", .{ scope.dir, name }),
+                .data = try std.fmt.allocPrint(a, "---\nname: {s}-{s}\ndescription: Fictional flat skill\n---\nFictional {s}-{s} body", .{ scope.prefix, name, scope.prefix, name }),
+            });
+        }
+        const example = try std.fmt.allocPrint(a, "{s}/training/review/nested-example", .{scope.dir});
+        try tmp.dir.createDirPath(plain, example);
+        try tmp.dir.writeFile(plain, .{
+            .sub_path = try std.fmt.allocPrint(a, "{s}/SKILL.md", .{example}),
+            .data = try std.fmt.allocPrint(a, "---\nname: {s}-nested-example\n---\nFictional nested example", .{scope.prefix}),
+        });
+        try tmp.dir.writeFile(plain, .{
+            .sub_path = try std.fmt.allocPrint(a, "{s}/training/review/side-example.md", .{scope.dir}),
+            .data = try std.fmt.allocPrint(a, "---\nname: {s}-side-example\n---\nFictional side example", .{scope.prefix}),
+        });
+        try tmp.dir.createDirPath(plain, try std.fmt.allocPrint(a, "{s}/explicit/isolated", .{scope.dir}));
+        try tmp.dir.writeFile(plain, .{
+            .sub_path = try std.fmt.allocPrint(a, "{s}/explicit/isolated/SKILL.md", .{scope.dir}),
+            .data = try std.fmt.allocPrint(a, "---\nname: {s}-explicit\n---\nFictional {s} named FILE body", .{ scope.prefix, scope.prefix }),
+        });
+    }
+    try tmp.dir.createDirPath(plain, "work/manual-cli");
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/manual-cli/SKILL.md", .data = "---\nname: explicit-cli\n---\nFictional CLI body" });
+    const owner_setting = "profile/settings.json";
+    const project_setting = "work/.pi/settings.json";
+    const initial_policy = "{\"skills\":[\"training\",\"explicit/isolated/SKILL.md\"]}";
+    try tmp.dir.writeFile(plain, .{ .sub_path = owner_setting, .data = initial_policy });
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_setting, .data = initial_policy });
+    const owner = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenDir = Probe.openDir;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    defer Probe.reset(false, false, false);
+    const opts: Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .no_prompt_templates = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "Fictional instructions.",
+        .skill_args = &.{"./manual-cli"},
+    };
+    Probe.reset(false, false, false);
+    var initial = try Snapshot.load(t.allocator, io, cwd, owner, opts);
+    defer initial.deinit();
+    try t.expect(Probe.review_dirs >= 2 and Probe.other_dirs >= 2 and Probe.flat_stats >= 2);
+    try t.expectEqual(@as(usize, 0), Probe.example_probes);
+    try Probe.hasBody(&initial, "/skill:owner-review", "Fictional owner-review body");
+    try Probe.hasBody(&initial, "/skill:project-flat-denied", "Fictional project-flat-denied body");
+    const policies = [_][]const u8{
+        "{\"skills\":[\"training\",\"explicit/isolated/SKILL.md\",\"!review\",\"!flat-denied.md\",\"!flat-keep.md\",\"+training/flat-keep.md\"]}",
+        "{\"skills\":[\"training\",\"explicit/isolated/SKILL.md\",\"!SKILL.md\",\"+training/review-extra/SKILL.md\",\"!flat-denied.md\"]}",
+        "{\"skills\":[\"training\",\"explicit/isolated/SKILL.md\",\"!flat-denied.md\",\"+training/review-extra/SKILL.md\",\"!SKILL.md\"]}",
+        "{\"skills\":[\"training\",\"explicit/isolated/SKILL.md\",\"!SKILL.md\",\"!flat-keep.md\",\"-training/review/SKILL.md\",\"+training/review/SKILL.md\",\"-training/flat-denied.md\",\"+training/flat-denied.md\",\"+training/review-extra/SKILL.md\",\"+training/flat-keep.md\"]}",
+        "{\"skills\":[\"training\",\"explicit/isolated/SKILL.md\",\"+training/flat-keep.md\",\"+training/review-extra/SKILL.md\",\"+training/flat-denied.md\",\"-training/flat-denied.md\",\"+training/review/SKILL.md\",\"-training/review/SKILL.md\",\"!flat-keep.md\",\"!SKILL.md\"]}",
+    };
+    for (policies, 0..) |policy, index| {
+        try tmp.dir.writeFile(plain, .{ .sub_path = owner_setting, .data = policy });
+        try tmp.dir.writeFile(plain, .{ .sub_path = project_setting, .data = policy });
+        Probe.reset(true, index != 0, true);
+        var current = try Snapshot.load(t.allocator, io, cwd, owner, opts);
+        defer current.deinit();
+        try t.expectEqual(@as(usize, 0), Probe.review_dirs + Probe.flat_stats + Probe.example_probes);
+        if (index == 0) {
+            try t.expect(Probe.other_dirs >= 2);
+        } else try t.expectEqual(@as(usize, 0), Probe.other_dirs);
+        for (scopes) |scope| {
+            for ([_][]const u8{ "review", "flat-denied", "nested-example", "side-example" }) |name| {
+                try Probe.noSkill(&current, try std.fmt.allocPrint(a, "/skill:{s}-{s}", .{ scope.prefix, name }));
+            }
+            for ([_][]const u8{ "review-extra", "ordinary", "flat-keep" }) |name| {
+                try Probe.hasBody(&current, try std.fmt.allocPrint(a, "/skill:{s}-{s}", .{ scope.prefix, name }), try std.fmt.allocPrint(a, "Fictional {s}-{s} body", .{ scope.prefix, name }));
+            }
+            const other = try std.fmt.allocPrint(a, "/skill:{s}-other-marker", .{scope.prefix});
+            if (index == 0) {
+                try Probe.hasBody(&current, other, try std.fmt.allocPrint(a, "Fictional {s}-other-marker body", .{scope.prefix}));
+            } else try Probe.noSkill(&current, other);
+            // Direct configured FILE declarations do not acquire the
+            // enumerated directory child's additional negative keys.
+            try Probe.hasBody(&current, try std.fmt.allocPrint(a, "/skill:{s}-explicit", .{scope.prefix}), try std.fmt.allocPrint(a, "Fictional {s} named FILE body", .{scope.prefix}));
+        }
+        try Probe.hasBody(&current, "/skill:explicit-cli", "Fictional CLI body");
+        try t.expectEqual(@as(usize, 0), Probe.review_dirs + Probe.flat_stats + Probe.example_probes);
+        if (index != 0) try t.expectEqual(@as(usize, 0), Probe.other_dirs);
+        if (index == policies.len - 1) {
+            var untrusted = opts;
+            untrusted.trusted = false;
+            Probe.reset(true, true, true);
+            var personal_only = try Snapshot.load(t.allocator, io, cwd, owner, untrusted);
+            defer personal_only.deinit();
+            try Probe.hasBody(&personal_only, "/skill:owner-review-extra", "Fictional owner-review-extra body");
+            try Probe.noSkill(&personal_only, "/skill:project-review-extra");
+            try t.expectEqual(@as(usize, 0), Probe.review_dirs + Probe.other_dirs + Probe.flat_stats + Probe.example_probes);
+            try tmp.dir.writeFile(plain, .{ .sub_path = project_setting, .data = "{\"skills\":[\"training\",false]}" });
+            Probe.reset(true, true, true);
+            try t.expectError(error.InvalidConfiguredSkillPath, Snapshot.load(t.allocator, io, cwd, owner, opts));
+            try t.expectEqual(@as(usize, 0), Probe.review_dirs + Probe.other_dirs + Probe.flat_stats + Probe.example_probes);
+            try Probe.hasBody(&current, "/skill:project-review-extra", "Fictional project-review-extra body");
+            try Probe.hasBody(&current, "/skill:project-explicit", "Fictional project named FILE body");
+            try Probe.noSkill(&current, "/skill:project-review");
         }
     }
 }
@@ -4019,6 +4215,27 @@ test "conventional prompt rules use held settings and preserve the last staged e
     try t.expectEqual(@as(usize, 1), PromptProbe.project_reads);
 }
 
+test "marked prompt comparison folds only the validated single and double leading dot pair" {
+    const t = std.testing;
+    for ([_][]const u8{ "name.md", "prompts", "nested/prompt.md", "nested/directory" }) |suffix| {
+        const first = try std.fmt.allocPrint(t.allocator, "./{s}", .{suffix});
+        defer t.allocator.free(first);
+        const second = try std.fmt.allocPrint(t.allocator, "././{s}", .{suffix});
+        defer t.allocator.free(second);
+        const third = try std.fmt.allocPrint(t.allocator, "./././{s}", .{suffix});
+        defer t.allocator.free(third);
+        try t.expectEqualStrings(first, markedPromptComparisonKey(first));
+        try t.expectEqualStrings(first, markedPromptComparisonKey(second));
+        try t.expectEqualStrings(third, markedPromptComparisonKey(third));
+        try t.expectEqualStrings(suffix, markedPromptComparisonKey(suffix));
+    }
+    for ([_][]const u8{
+        "name",      "name.md",    "./",       "././",          "././.hidden.md", "././name/..", "././a//b",   "././directory/",
+        "././a/./b", "././con.md", "././a\\b", ".\\.\\name.md", "/name.md",       "C:/name.md",  "../name.md",
+    }) |raw| try t.expectEqualStrings(raw, markedPromptComparisonKey(raw));
+    try t.expect(!eq(markedPromptComparisonKey("./one.md"), markedPromptComparisonKey("././two.md")));
+}
+
 test "repeated exact marked prompt files and directories are admitted once per reload" {
     const t = std.testing;
     const gpa = t.allocator;
@@ -4088,6 +4305,17 @@ test "repeated exact marked prompt files and directories are admitted once per r
         "./m04-dedup-directory",
         "././m04-dedup-marked.md",
         "./m04-dedup-marked.md",
+        "././m04-dedup-directory",
+    };
+    const reversed = [_][]const u8{
+        "././m04-dedup-marked.md",
+        "././m04-dedup-directory",
+        "./m04-dedup-other.md",
+        "././m04-dedup-marked.md",
+        "././m04-dedup-directory",
+        "./m04-dedup-marked.md",
+        "./m04-dedup-directory",
+        "././m04-dedup-marked.md",
     };
     const opts: Options = .{
         .no_context_files = true,
@@ -4103,52 +4331,81 @@ test "repeated exact marked prompt files and directories are admitted once per r
     const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
     defer Probe.reset(false);
 
-    try Fixture.bodies(tmp.dir, "first marked body", "first directory body");
-    Probe.reset(true);
-    try t.expectError(error.AccessDenied, Snapshot.load(gpa, io, cwd, null, opts));
-    try t.expectEqualSlices(usize, &.{ 1, 0, 0, 0 }, &Probe.opens);
+    for ([_][]const []const u8{ &selectors, &reversed }) |order| {
+        var order_opts = opts;
+        order_opts.template_args = order;
+        try Fixture.bodies(tmp.dir, "first marked body", "first directory body");
+        Probe.reset(true);
+        try t.expectError(error.AccessDenied, Snapshot.load(gpa, io, cwd, null, order_opts));
+        try t.expectEqualSlices(usize, &.{ 1, 0, 0, 0 }, &Probe.opens);
 
-    Probe.reset(false);
-    var current = try Snapshot.load(gpa, io, cwd, null, opts);
-    defer current.deinit();
-    // The two different raw spellings still open separately. Identical
-    // nonadjacent file and directory arguments do not.
-    try t.expectEqualSlices(usize, &.{ 2, 1, 1, 1 }, &Probe.opens);
-    try Fixture.expectBodies(a, &current, "first marked body", "first directory body");
+        Probe.reset(false);
+        var current = try Snapshot.load(gpa, io, cwd, null, order_opts);
+        defer current.deinit();
+        // The approved pair and nonadjacent identical arguments share one
+        // successful open per snapshot, independently of argument order.
+        try t.expectEqualSlices(usize, &.{ 1, 1, 1, 1 }, &Probe.opens);
+        try Fixture.expectBodies(a, &current, "first marked body", "first directory body");
 
-    var owned_system: ?[]u8 = try current.systemPrompt(gpa, null);
-    defer if (owned_system) |bytes| gpa.free(bytes);
-    var owned_context: ?[]u8 = null;
-    defer if (owned_context) |bytes| gpa.free(bytes);
-    var cfg = @import("../agent/loop.zig").AgentConfig{ .system_prompt = owned_system.?, .context_prompt = current.context_prompt };
-    var model: ?[]const u8 = null;
-    var model_owned = false;
-    var live: live_state.LiveState = .{
-        .gpa = gpa,
-        .io = io,
-        .cwd = cwd,
-        .agent_dir = null,
-        .snapshot = &current,
-        .agent_cfg = &cfg,
-        .owned_system = &owned_system,
-        .owned_context = &owned_context,
-        .model_display = &model,
-        .model_display_owned = &model_owned,
+        var owned_system: ?[]u8 = try current.systemPrompt(gpa, null);
+        defer if (owned_system) |bytes| gpa.free(bytes);
+        var owned_context: ?[]u8 = null;
+        defer if (owned_context) |bytes| gpa.free(bytes);
+        var cfg = @import("../agent/loop.zig").AgentConfig{ .system_prompt = owned_system.?, .context_prompt = current.context_prompt };
+        var model: ?[]const u8 = null;
+        var model_owned = false;
+        var live: live_state.LiveState = .{
+            .gpa = gpa,
+            .io = io,
+            .cwd = cwd,
+            .agent_dir = null,
+            .snapshot = &current,
+            .agent_cfg = &cfg,
+            .owned_system = &owned_system,
+            .owned_context = &owned_context,
+            .model_display = &model,
+            .model_display_owned = &model_owned,
+        };
+
+        try Fixture.bodies(tmp.dir, "\xff", "withheld directory body");
+        Probe.reset(false);
+        try t.expectError(error.InvalidMarkdown, live_state.applyReload(&live));
+        try t.expectEqualSlices(usize, &.{ 1, 0, 0, 0 }, &Probe.opens);
+        try Fixture.expectBodies(a, &current, "first marked body", "first directory body");
+
+        try Fixture.bodies(tmp.dir, "fresh marked body", "fresh directory body");
+        Probe.reset(false);
+        const summary = try live_state.applyReload(&live);
+        defer gpa.free(summary);
+        try t.expectEqualStrings("Reloaded: 0 context file(s), 0 skill(s), 3 template(s)", summary);
+        try t.expectEqualSlices(usize, &.{ 1, 1, 1, 1 }, &Probe.opens);
+        try Fixture.expectBodies(a, &current, "fresh marked body", "fresh directory body");
+    }
+
+    // Neither a third dot prefix nor a bare marked FILE spelling belongs to
+    // the new key pair. A genuinely distinct same-name FILE is also read,
+    // and must not replace the first selected template.
+    try tmp.dir.createDirPath(plain, "work/m04-dedup-collision");
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/m04-dedup-collision/m04-dedup-marked.md", .data = "later colliding body" });
+    const distinct = [_][]const u8{
+        "././m04-dedup-marked.md",
+        "./m04-dedup-marked.md",
+        "./././m04-dedup-marked.md",
+        "m04-dedup-marked.md",
+        "./m04-dedup-directory",
+        "././m04-dedup-directory",
+        "./././m04-dedup-directory",
+        "./m04-dedup-other.md",
+        "./m04-dedup-collision/m04-dedup-marked.md",
+        "m04-dedup-marked",
     };
-
-    try Fixture.bodies(tmp.dir, "\xff", "withheld directory body");
+    var distinct_opts = opts;
+    distinct_opts.template_args = &distinct;
     Probe.reset(false);
-    try t.expectError(error.InvalidMarkdown, live_state.applyReload(&live));
-    try t.expectEqualSlices(usize, &.{ 1, 0, 0, 0 }, &Probe.opens);
-    try Fixture.expectBodies(a, &current, "first marked body", "first directory body");
-
-    try Fixture.bodies(tmp.dir, "fresh marked body", "fresh directory body");
-    Probe.reset(false);
-    const summary = try live_state.applyReload(&live);
-    defer gpa.free(summary);
-    try t.expectEqualStrings("Reloaded: 0 context file(s), 0 skill(s), 3 template(s)", summary);
-    try t.expectEqualSlices(usize, &.{ 2, 1, 1, 1 }, &Probe.opens);
-    try Fixture.expectBodies(a, &current, "fresh marked body", "fresh directory body");
+    var separate = try Snapshot.load(gpa, io, cwd, null, distinct_opts);
+    defer separate.deinit();
+    try t.expectEqualSlices(usize, &.{ 4, 2, 1, 2 }, &Probe.opens);
+    try Fixture.expectBodies(a, &separate, "fresh marked body", "fresh directory body");
 }
 
 test "snapshot resolves explicit path while automatic discovery is disabled" {

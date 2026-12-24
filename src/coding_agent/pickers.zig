@@ -64,17 +64,18 @@ fn selectFlatWithStatus(ctx: slash.SlashContext, reader: *Io.Reader, title: []co
 }
 
 fn selectFlatTracked(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, state: @import("../tui/capabilities.zig").ProgramState, cancelled: ?*bool) !?usize {
-    return selectFlatTrackedWithForkEscapeTimeout(ctx, reader, title, labels, initial, state, cancelled, null);
+    return selectFlatTrackedWithForkEscapeTimeout(ctx, reader, title, labels, initial, state, cancelled, false, null);
 }
 
-fn selectFlatTrackedWithForkEscapeTimeout(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, state: @import("../tui/capabilities.zig").ProgramState, cancelled: ?*bool, fork_escape_timeout_ms: ?u16) !?usize {
+fn selectFlatTrackedWithForkEscapeTimeout(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, state: @import("../tui/capabilities.zig").ProgramState, cancelled: ?*bool, fork_rows: bool, fork_escape_timeout_ms: ?u16) !?usize {
     const status = if (labels.len != 0) ctx.program_status else null;
     if (status) |active| active.report(state);
     defer if (status) |active| active.restoreSettled();
-    if (fork_escape_timeout_ms) |timeout_ms| {
-        std.debug.assert(cancelled == null);
-        return picker.selectForkMenuWithEscapeTimeout(ctx.gpa, ctx.io, reader, title, labels, initial, profileMoves(ctx), timeout_ms);
+    if (fork_rows) {
+        std.debug.assert(fork_escape_timeout_ms == null or cancelled == null);
+        return picker.selectForkMenuWithEscapeTimeout(ctx.gpa, ctx.io, reader, title, labels, initial, profileMoves(ctx), fork_escape_timeout_ms, cancelled);
     }
+    std.debug.assert(fork_escape_timeout_ms == null);
     return selectTracked(ctx, reader, title, labels, initial, .flat, .{ .moves = profileMoves(ctx) }, cancelled);
 }
 
@@ -1322,18 +1323,15 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
     var labels: std.ArrayList([]const u8) = .empty;
     var indices: std.ArrayList(usize) = .empty;
     const active = ctx.sess.lastEntryId() orelse "";
-    var remaining = entries.len;
-    while (remaining > 0) {
-        remaining -= 1;
-        const e = entries[remaining];
+    for (entries, 0..) |e, index| {
         if (!e.canForkBefore()) continue;
         const text = if (editor.validDraft(preview(e.content))) preview(e.content) else "[unavailable]";
         try labels.append(a, try std.fmt.allocPrint(a, "{s}{s} {s} {s}  {s}", .{
             if (eq(e.id, active)) "* " else "  ", preview(e.id), preview(e.role), preview(e.label orelse ""), text,
         }));
-        try indices.append(a, remaining);
+        try indices.append(a, index);
     }
-    const chosen = try selectFlatTrackedWithForkEscapeTimeout(ctx, reader, "Fork before a user turn and edit its text", labels.items, 0, .blocked_question, cancelled, fork_escape_timeout_ms) orelse return .handled;
+    const chosen = try selectFlatTrackedWithForkEscapeTimeout(ctx, reader, "Fork before a user turn and edit its text", labels.items, labels.items.len -| 1, .blocked_question, cancelled, true, fork_escape_timeout_ms) orelse return .handled;
     const entry = entries[indices.items[chosen]];
     if (!editor.validDraft(entry.content)) return error.InvalidDraft;
     const authored = try ownedImportedForkDraft(ctx.gpa, &entry);
