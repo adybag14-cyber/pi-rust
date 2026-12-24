@@ -4332,7 +4332,8 @@ test "repeated exact marked prompt files and directories are admitted once per r
         }
 
         fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
-            if (eq(std.fs.path.basename(path), "m04-dedup-directory")) opens[3] += 1;
+            const leaf = std.fs.path.basename(path);
+            if (eq(leaf, "m04-dedup-directory") or eq(leaf, "m04-dedup-folder.md")) opens[3] += 1;
             return t.io.vtable.dirOpenDir(userdata, dir, path, opts);
         }
     };
@@ -4346,6 +4347,7 @@ test "repeated exact marked prompt files and directories are admitted once per r
         "././m04-dedup-marked.md",
         "./m04-dedup-marked.md",
         "././m04-dedup-directory",
+        "m04-dedup-marked.md",
     };
     const reversed = [_][]const u8{
         "././m04-dedup-marked.md",
@@ -4356,6 +4358,17 @@ test "repeated exact marked prompt files and directories are admitted once per r
         "./m04-dedup-marked.md",
         "./m04-dedup-directory",
         "././m04-dedup-marked.md",
+        "m04-dedup-marked.md",
+    };
+    const bare_first = [_][]const u8{
+        "m04-dedup-marked.md",
+        "./m04-dedup-directory",
+        "./m04-dedup-other.md",
+        "./m04-dedup-marked.md",
+        "./m04-dedup-directory",
+        "././m04-dedup-marked.md",
+        "././m04-dedup-directory",
+        "m04-dedup-marked.md",
     };
     const opts: Options = .{
         .no_context_files = true,
@@ -4371,7 +4384,7 @@ test "repeated exact marked prompt files and directories are admitted once per r
     const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
     defer Probe.reset(false);
 
-    for ([_][]const []const u8{ &selectors, &reversed }) |order| {
+    for ([_][]const []const u8{ &selectors, &reversed, &bare_first }) |order| {
         var order_opts = opts;
         order_opts.template_args = order;
         try Fixture.bodies(tmp.dir, "first marked body", "first directory body");
@@ -4382,8 +4395,8 @@ test "repeated exact marked prompt files and directories are admitted once per r
         Probe.reset(false);
         var current = try Snapshot.load(gpa, io, cwd, null, order_opts);
         defer current.deinit();
-        // The approved pair and nonadjacent identical arguments share one
-        // successful open per snapshot, independently of argument order.
+        // All three approved regular-file spellings and the directory pair
+        // share one successful open per snapshot, independent of first spelling.
         try t.expectEqualSlices(usize, &.{ 1, 1, 1, 1 }, &Probe.opens);
         try Fixture.expectBodies(a, &current, "first marked body", "first directory body");
 
@@ -4422,9 +4435,8 @@ test "repeated exact marked prompt files and directories are admitted once per r
         try Fixture.expectBodies(a, &current, "fresh marked body", "fresh directory body");
     }
 
-    // Neither a third dot prefix nor a bare marked FILE spelling belongs to
-    // the new key pair. A genuinely distinct same-name FILE is also read,
-    // and must not replace the first selected template.
+    // A third dot prefix still opens separately. A genuinely distinct
+    // same-name FILE is also read, and must not replace the first template.
     try tmp.dir.createDirPath(plain, "work/m04-dedup-collision");
     try tmp.dir.writeFile(plain, .{ .sub_path = "work/m04-dedup-collision/m04-dedup-marked.md", .data = "later colliding body" });
     const distinct = [_][]const u8{
@@ -4444,8 +4456,39 @@ test "repeated exact marked prompt files and directories are admitted once per r
     Probe.reset(false);
     var separate = try Snapshot.load(gpa, io, cwd, null, distinct_opts);
     defer separate.deinit();
-    try t.expectEqualSlices(usize, &.{ 4, 2, 1, 2 }, &Probe.opens);
+    try t.expectEqualSlices(usize, &.{ 3, 2, 1, 2 }, &Probe.opens);
     try Fixture.expectBodies(a, &separate, "fresh marked body", "fresh directory body");
+
+    // A bare .md directory remains distinct from the existing dotted pair.
+    // The successful directory classification must not install a FILE key.
+    try tmp.dir.createDirPath(plain, "work/m04-dedup-folder.md");
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/m04-dedup-folder.md/m04-dedup-child.md", .data = "folder child body" });
+    const folder_bare = [_][]const u8{ "m04-dedup-folder.md", "./m04-dedup-folder.md", "././m04-dedup-folder.md" };
+    const folder_dotted = [_][]const u8{ "./m04-dedup-folder.md", "././m04-dedup-folder.md", "m04-dedup-folder.md" };
+    const folder_doubled = [_][]const u8{ "././m04-dedup-folder.md", "m04-dedup-folder.md", "./m04-dedup-folder.md" };
+    for ([_][]const []const u8{ &folder_bare, &folder_dotted, &folder_doubled }) |folder_order| {
+        var folder_opts = opts;
+        folder_opts.template_args = folder_order;
+        Probe.reset(false);
+        var folder_snapshot = try Snapshot.load(gpa, io, cwd, null, folder_opts);
+        defer folder_snapshot.deinit();
+        try t.expectEqualSlices(usize, &.{ 0, 2, 0, 2 }, &Probe.opens);
+        try t.expectEqual(@as(usize, 1), folder_snapshot.commands.len);
+        try t.expectEqualStrings("folder child body", (try folder_snapshot.expand(a, "/m04-dedup-child", "offline", "fixture")) orelse return error.TestUnexpectedResult);
+    }
+
+    // Explicit skills still visit every original spelling; the new key is
+    // marked-prompt-only, not a general path alias.
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/m04-dedup-marked.md", .data = "---\nname: m04-dedup-skill\ndescription: Fictional skill\n---\nFictional skill body" });
+    var skill_opts = opts;
+    skill_opts.template_args = &.{};
+    skill_opts.skill_args = &.{ "m04-dedup-marked.md", "./m04-dedup-marked.md", "././m04-dedup-marked.md" };
+    Probe.reset(false);
+    var skill_snapshot = try Snapshot.load(gpa, io, cwd, null, skill_opts);
+    defer skill_snapshot.deinit();
+    try t.expectEqualSlices(usize, &.{ 3, 0, 0, 0 }, &Probe.opens);
+    try t.expectEqual(@as(usize, 1), skill_snapshot.found.len);
+    try t.expectEqualStrings("m04-dedup-skill", skill_snapshot.found[0].name);
 }
 
 test "snapshot resolves explicit path while automatic discovery is disabled" {
