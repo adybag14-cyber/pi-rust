@@ -2710,7 +2710,27 @@ test "held registered force restores keep precedence and deny unlisted members a
 
         fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
             if (refuses(path)) return error.AccessDenied;
-            return t.io.vtable.dirOpenFile(userdata, dir, path, flags);
+            const file = try t.io.vtable.dirOpenFile(userdata, dir, path, flags);
+            // The counting wrapper changes the open function pointer used by
+            // the package reader to recognize Windows 0.16 Threaded handles.
+            // Preserve that native no-follow handle's actual asynchronous mode
+            // for the admitted fixture's manifest and palette positional reads.
+            const target = @import("builtin");
+            if (comptime target.os.tag == .windows and std.mem.eql(u8, target.zig_version_string, "0.16.0")) {
+                const threaded = Io.Threaded.global_single_threaded.io().vtable;
+                const leaf = std.fs.path.basename(path);
+                if ((std.mem.eql(u8, leaf, "package.json") or
+                    std.mem.eql(u8, leaf, std.fs.path.basename(palette_keep)) or
+                    std.mem.eql(u8, leaf, std.fs.path.basename(palette_pick))) and
+                    flags.mode == .read_only and !flags.allow_directory and !flags.follow_symlinks and flags.resolve_beneath and
+                    t.io.vtable.dirOpenFile == threaded.dirOpenFile and t.io.vtable.fileReadPositional == threaded.fileReadPositional)
+                {
+                    var adjusted = file;
+                    adjusted.flags.nonblocking = true;
+                    return adjusted;
+                }
+            }
+            return file;
         }
     };
 
