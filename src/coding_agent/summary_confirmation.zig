@@ -15,11 +15,12 @@ const Io = std.Io;
 const eq = std.mem.eql;
 
 /// Embedding owner, operated only on the thread that owns LiveState.
-/// Grant changes must use replaceGrant/revoke; every ordinary model, route
-/// or limit change must call selectionChanged, including changes that later
-/// return to identical metadata. Snapshot comparison also rejects current
-/// differences even if a notifying caller missed them. No live configuration
-/// is installed or modified by this layer.
+/// Grant changes must use replaceGrant/revoke. LiveState's existing
+/// metadata update boundary automatically invalidates model revisions,
+/// including exact round trips. Call selectionChanged for independent
+/// embedding policy changes outside that boundary. Snapshot comparison
+/// also rejects current differences. No live configuration is installed
+/// or modified by this layer.
 pub const Owner = struct {
     live: *const live_state.LiveState,
     receipt_sink: ?dedicated.ReceiptSink = null,
@@ -62,6 +63,7 @@ pub const Owner = struct {
     /// owner action on this exact offer may expose its one-shot factory.
     pub fn prepare(self: *Owner, a: Allocator, purpose: summary.Purpose) !*Confirmation {
         if (self.exhausted or self.grant == null) return error.SummaryProviderUnavailable;
+        const model_revision = self.live.summary_selection_revision orelse return error.SummaryConfirmationGenerationExhausted;
         const binding = self.asBinding();
         var snapshot = try binding.confirmationSnapshot(a);
         errdefer snapshot.deinit(a);
@@ -72,6 +74,7 @@ pub const Owner = struct {
             .purpose = purpose,
             .grant_generation = self.grant_generation,
             .selection_generation = self.selection_generation,
+            .model_revision = model_revision,
         };
         return out;
     }
@@ -91,6 +94,7 @@ pub const Details = struct {
     context_window: ?usize,
     grant_generation: u64,
     selection_generation: u64,
+    model_revision: u64,
 };
 
 const Phase = enum { offered, affirmed, consumed };
@@ -101,6 +105,7 @@ pub const Confirmation = struct {
     purpose: summary.Purpose,
     grant_generation: u64,
     selection_generation: u64,
+    model_revision: u64,
     phase: Phase = .offered,
 
     pub fn details(self: *const Confirmation) Details {
@@ -115,6 +120,7 @@ pub const Confirmation = struct {
             .context_window = self.selected.context_window,
             .grant_generation = self.grant_generation,
             .selection_generation = self.selection_generation,
+            .model_revision = self.model_revision,
         };
     }
 
@@ -131,9 +137,11 @@ pub const Confirmation = struct {
     }
 
     fn generationCurrent(self: *const Confirmation) bool {
+        const model_revision = self.owner.live.summary_selection_revision orelse return false;
         return !self.owner.exhausted and self.owner.grant != null and
             self.grant_generation == self.owner.grant_generation and
-            self.selection_generation == self.owner.selection_generation;
+            self.selection_generation == self.owner.selection_generation and
+            self.model_revision == model_revision;
     }
 
     pub fn affirm(self: *Confirmation) !attempts.Factory {
@@ -384,37 +392,58 @@ test "offline summary confirmation binds owned selected identity purpose limits 
             try t.expectEqualStrings("fictional-a", stale.details().physical_model_id);
             try t.expectEqualStrings("fictional-b", physical);
             var control: summary.AttemptControl = .{};
-            // Current snapshot mismatch fails even before a late owner
-            // notification. The owner must still notify to invalidate all.
+            // The actual model setter automatically advances the selected
+            // metadata revision. No manual owner notification is needed.
+            try t.expect(stale.details().model_revision != live.summary_selection_revision.?);
             try t.expectError(error.StaleSummaryConfirmation, confirmed.open(confirmed.context, a, io, &control));
-            try owner.selectionChanged();
         }
         {
-            // Even a round trip to bit-identical selected metadata cannot
-            // resurrect an outstanding confirmation if the owner reports
-            // both selection changes as its contract requires.
+            // Exact A→B→A round trip through the actual setters: no manual
+            // test notification, same physical id and effective bounds at
+            // the end, but the old model revision must not be resurrected.
+            try live_state.applyModel(&live, "fictional-a");
             const stale = try owner.prepare(a, .branch);
             defer stale.deinit(a);
+            const detail = stale.details();
             const confirmed = try stale.affirm();
-            try live_state.applyModel(&live, "fictional-a");
-            try owner.selectionChanged();
             try live_state.applyModel(&live, "fictional-b");
+            try live_state.applyModel(&live, "fictional-a");
+            try t.expectEqualStrings(detail.physical_model_id, physical);
+            try t.expectEqual(detail.grant_generation, owner.grant_generation);
+            try t.expectEqual(detail.selection_generation, owner.selection_generation);
+            try t.expectEqual(detail.model_revision + 2, live.summary_selection_revision.?);
+            const binding = owner.asBinding();
+            var current = try binding.confirmationSnapshot(a);
+            defer current.deinit(a);
+            try t.expect(Confirmation.sameSelection(&stale.selected, &current));
+            var control: summary.AttemptControl = .{};
+            try t.expectError(error.StaleSummaryConfirmation, confirmed.open(confirmed.context, a, io, &control));
+            try live_state.applyModel(&live, "fictional-b");
+        }
+        {
+            // Independent embedding policy changes retain the explicit
+            // notification path, without changing ordinary metadata.
+            const stale = try owner.prepare(a, .branch);
+            defer stale.deinit(a);
+            const detail = stale.details();
+            const confirmed = try stale.affirm();
             try owner.selectionChanged();
+            try t.expectEqual(detail.model_revision, live.summary_selection_revision.?);
             var control: summary.AttemptControl = .{};
             try t.expectError(error.StaleSummaryConfirmation, confirmed.open(confirmed.context, a, io, &control));
         }
         {
             // Compare actual effective limits again even if a changed
-            // setting was not notified: a tighter current cap is stale.
+            // setting has not yet passed through metadata application.
             const stale = try owner.prepare(a, .branch);
             defer stale.deinit(a);
             try t.expectEqual(@as(usize, 9), stale.details().output_tokens);
             const confirmed = try stale.affirm();
             live.requested_output_limit = 5;
-            live.applyMetadata(physical);
+            try t.expectEqual(stale.details().model_revision, live.summary_selection_revision.?);
             var control: summary.AttemptControl = .{};
             try t.expectError(error.StaleSummaryConfirmation, confirmed.open(confirmed.context, a, io, &control));
-            try owner.selectionChanged();
+            live.applyMetadata(physical);
         }
         try t.expectEqual(@as(usize, 0), witness.calls);
         try t.expectEqual(@as(usize, 0), witness.receipts);
@@ -427,6 +456,7 @@ test "offline summary confirmation binds owned selected identity purpose limits 
             try t.expectEqual(@as(usize, 1024), detail.input_bytes);
             try t.expectEqual(owner.grant_generation, detail.grant_generation);
             try t.expectEqual(owner.selection_generation, detail.selection_generation);
+            try t.expectEqual(live.summary_selection_revision.?, detail.model_revision);
             const confirmed = try fresh.affirm();
             try t.expectError(error.SummaryConfirmationUsed, fresh.affirm());
             var control: summary.AttemptControl = .{};
@@ -468,8 +498,31 @@ test "offline summary confirmation binds owned selected identity purpose limits 
         try t.expectEqualStrings("fictional-b", config.model.?);
         try t.expectEqual(@as(?usize, 5), effective_output);
         try t.expectEqual(@as(?usize, 1024), effective_input.maxRequestBytes);
-        // Checked generations fail closed rather than wrap to an earlier
-        // grant value and re-admit a stale confirmation.
+        // The model revision independently fails closed after the last
+        // representable value, while actual ordinary model selections and
+        // all derived metadata continue to update. No raw call can recur.
+        live.summary_selection_revision = std.math.maxInt(u64) - 1;
+        try live_state.applyModel(&live, "fictional-a");
+        try t.expectEqual(@as(?u64, std.math.maxInt(u64)), live.summary_selection_revision);
+        {
+            const last = try owner.prepare(a, .branch);
+            defer last.deinit(a);
+            const confirmed = try last.affirm();
+            try live_state.applyModel(&live, "fictional-b");
+            try t.expect(live.summary_selection_revision == null);
+            try t.expectEqualStrings("fictional-b", physical);
+            try t.expectEqual(@as(?usize, 5), effective_output);
+            try t.expectEqual(@as(?usize, 1024), effective_input.maxRequestBytes);
+            var control: summary.AttemptControl = .{};
+            try t.expectError(error.StaleSummaryConfirmation, confirmed.open(confirmed.context, a, io, &control));
+            try t.expectError(error.SummaryConfirmationGenerationExhausted, owner.prepare(a, .branch));
+            try live_state.applyModel(&live, "fictional-a");
+            try t.expect(live.summary_selection_revision == null);
+            try t.expectEqualStrings("fictional-a", physical);
+            try t.expectEqual(@as(?usize, 1536), effective_input.maxRequestBytes);
+        }
+        // Checked grant generations also fail closed rather than wrap to an
+        // earlier grant value and re-admit a stale confirmation.
         owner.grant_generation = std.math.maxInt(u64);
         try t.expectError(error.SummaryConfirmationGenerationExhausted, owner.replaceGrant(grant));
         try t.expectError(error.SummaryProviderUnavailable, owner.prepare(a, .branch));

@@ -66,6 +66,11 @@ pub const LiveState = struct {
     active_input_limits: ?*@import("../ai/transport.zig").InputLimits = null,
     requested_input_bytes: ?usize = null,
 
+    /// Owner-thread metadata revision used only by optional offline
+    /// summary confirmations. Null permanently disables new confirmations
+    /// after checked revision exhaustion; ordinary model behavior is intact.
+    summary_selection_revision: ?u64 = 0,
+
     pub fn installModelAlias(self: *LiveState, name: []const u8, physical_model: []const u8, client_model: *[]const u8) !void {
         if (self.model_alias != null or self.model_alias_generation != 1) return error.ModelAliasCannotRebind;
         if (!self.aliasClientIsCurrent(client_model)) return error.ModelAliasRequiresCanonicalResponses;
@@ -180,6 +185,16 @@ pub const LiveState = struct {
         if (self.active_output_limit) |field| {
             const cap = if (selected) |m| m.maxTokens else null;
             field.* = if (self.requested_output_limit) |n| @min(n, cap orelse n) else null;
+        }
+        // Every actual metadata application invalidates a pending
+        // model-bound summary confirmation, even an A→B→A round trip.
+        // Never wrap or change the ordinary selected metadata on overflow.
+        if (self.summary_selection_revision) |prior| {
+            if (std.math.add(u64, prior, 1)) |next| {
+                self.summary_selection_revision = next;
+            } else |_| {
+                self.summary_selection_revision = null;
+            }
         }
     }
 };
