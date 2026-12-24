@@ -735,6 +735,15 @@ fn isExactHeldProjectSettingsBase(cwd: []const u8, base: []const u8) bool {
         std.mem.eql(u8, base[cwd.len..], suffix);
 }
 
+// A project delta retains the original path: grammar. Only the exact held
+// project settings base can additionally spell the same retained personal
+// registry key as a bare absolute path; relative aliases remain forbidden.
+fn isPersonalDeltaSource(cwd: []const u8, settings_base: ?[]const u8, source: []const u8) bool {
+    if (std.mem.startsWith(u8, source, "path:")) return true;
+    const base = settings_base orelse return false;
+    return isExactHeldProjectSettingsBase(cwd, base) and packages.isLiteralLocalRegistryIdentity(source);
+}
+
 // A held settings base contributes only an exact key for rows already in the
 // trusted project registry. It is never another resource root or opening path.
 fn matchProjectMemberSource(
@@ -991,7 +1000,7 @@ fn compileProjectPackagePolicyWithPlan(
             if (entry.object.count() != fields + 1) return error.UnsupportedProjectPackageMemberField;
         } else if (fields == 1 or entry.object.count() != fields) return error.UnsupportedProjectPackageMemberField;
         if (source != .string) return error.UnsupportedProjectPackageMemberSource;
-        if (autoload != null and !std.mem.startsWith(u8, source.string, "path:")) return error.UnsupportedProjectPackageMemberSource;
+        if (autoload != null and !isPersonalDeltaSource(cwd, settings_base, source.string)) return error.UnsupportedProjectPackageMemberSource;
         const selection = try matchProjectMemberSource(a, cwd, settings_base, source.string, registered);
         const selected = selection.key;
         for (seen[0..seen_count]) |prior| {
@@ -1138,7 +1147,7 @@ fn projectPaletteFilterProjection(a: Allocator, settings: std.json.Value, cwd: [
             if (entry.object.count() != fields + 1) return error.UnsupportedProjectPackageMemberField;
         } else if (entry.object.count() != fields) return error.UnsupportedProjectPackageMemberField;
         if (source != .string) return error.UnsupportedProjectPackageMemberSource;
-        if (autoload != null and !std.mem.startsWith(u8, source.string, "path:")) return error.UnsupportedProjectPackageMemberSource;
+        if (autoload != null and !isPersonalDeltaSource(cwd, settings_base, source.string)) return error.UnsupportedProjectPackageMemberSource;
         const selection = try matchProjectMemberSource(a, cwd, settings_base, source.string, registered);
         const key = selection.key;
         if (autoload != null) {
