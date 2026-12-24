@@ -619,7 +619,7 @@ fn foregroundForkAuthoredDraft(ctx: *Case) !void {
         .flags = &.{ "--no-tools", "--no-mcp", "--no-session" },
         .stages = &.{
             .{ .keys = "/fork\r" },
-            .{ .wait_for = .{ .saw = Fixture.chooser }, .keys = "\x1b" },
+            .{ .wait_for = .{ .saw = Fixture.chooser }, .keys = "\x03" },
             .{ .wait_for = .prompt, .keys = "/quit\r" },
         },
         .timeout_ms = 15_000,
