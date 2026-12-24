@@ -164,6 +164,10 @@ fn matchesExactRule(path: []const u8, canonical_relative_file: []const u8, basen
 }
 
 fn allowedByRulesWithBasename(rules: []const Rule, canonical_relative_file: []const u8, basename: ?[]const u8) bool {
+    return allowedByRuleCandidates(rules, canonical_relative_file, basename, null);
+}
+
+fn allowedByRuleCandidates(rules: []const Rule, canonical_relative_file: []const u8, basename: ?[]const u8, marker_parent: ?[]const u8) bool {
     var listed: ?bool = null;
     var pattern_excluded = false;
     for (rules) |rule| switch (rule) {
@@ -178,7 +182,8 @@ fn allowedByRulesWithBasename(rules: []const Rule, canonical_relative_file: []co
                 pattern.prefix.len == 0 and !pattern.descendants and pattern.matches(leaf)
             else
                 false;
-            pattern_excluded = pattern_excluded or pattern.matches(canonical_relative_file) or matches_leaf;
+            const matches_parent = if (marker_parent) |parent| pattern.matches(parent) else false;
+            pattern_excluded = pattern_excluded or pattern.matches(canonical_relative_file) or matches_leaf or matches_parent;
         },
     };
     // The last exact decision outranks exclusions, but cannot add a new
@@ -658,7 +663,14 @@ pub const SkillPlan = struct {
         logical.items.len = key_len;
         @memcpy(logical.items[0..prefix.len], prefix);
         for (logical.items[prefix.len..], relative) |*dest, byte| dest.* = if (std.fs.path.isSep(byte)) '/' else byte;
-        return allowedByRules(self.scope.rules[0..self.scope.rule_count], logical.items);
+        // Only an admitted exclusive SKILL.md marker gets a second,
+        // pattern-only key for its immediate relative directory.
+        const marker_suffix = "/SKILL.md";
+        const parent = if (std.mem.endsWith(u8, logical.items, marker_suffix))
+            logical.items[0 .. logical.items.len - marker_suffix.len]
+        else
+            null;
+        return allowedByRuleCandidates(self.scope.rules[0..self.scope.rule_count], logical.items, null, parent);
     }
 };
 
@@ -709,6 +721,46 @@ fn compileScopeFiles(kind: Kind, settings_value: std.json.Value) !?ScopeFilePlan
 fn loadScopeFiles(gpa: Allocator, io: Io, dir: Io.Dir, base: []const u8, kind: Kind, budget: usize, settings_value: std.json.Value) ![]File {
     const plan = (try compileScopeFiles(kind, settings_value)) orelse return &.{};
     return plan.load(gpa, io, dir, base, kind, budget);
+}
+
+test "conventional skill marker parent rules preserve exact file priority" {
+    const t = std.testing;
+    const first = "{\"skills\":[\"!skills/review\",\"!skills/review-keep\",\"+skills/review-keep/SKILL.md\"," ++
+        "\"!skills/review-blocked\",\"-skills/review-blocked/SKILL.md\",\"+skills/review-blocked/SKILL.md\"]}";
+    const reversed = "{\"skills\":[\"+skills/review-blocked/SKILL.md\",\"-skills/review-blocked/SKILL.md\"," ++
+        "\"!skills/review-blocked\",\"+skills/review-keep/SKILL.md\",\"!skills/review-keep\",\"!skills/review\"]}";
+    for ([_][]const u8{ first, reversed }) |input| {
+        const raw = try t.allocator.dupe(u8, input);
+        defer t.allocator.free(raw);
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, raw, .{});
+        defer parsed.deinit();
+        const scope: ScopeSettings = .{
+            .io = t.io,
+            .dir = Io.Dir.cwd(),
+            .base = "fixture/.pi",
+            .raw = raw,
+            .parsed = parsed,
+        };
+        const plan = (try scope.skillPlan()) orelse return error.TestUnexpectedResult;
+        var logical: std.ArrayList(u8) = .empty;
+        defer logical.deinit(t.allocator);
+        const root = "fixture/.agents/skills";
+        try t.expect(!try plan.allowsAutomatic(t.allocator, &logical, root, root ++ "/review/SKILL.md"));
+        try t.expect(try plan.allowsAutomatic(t.allocator, &logical, root, root ++ "/review-extra/SKILL.md"));
+        try t.expect(try plan.allowsAutomatic(t.allocator, &logical, root, root ++ "/review-keep/SKILL.md"));
+        try t.expect(!try plan.allowsAutomatic(t.allocator, &logical, root, root ++ "/review-blocked/SKILL.md"));
+        // A folder pattern names the immediate marker parent only; the
+        // actual scanner still owns the exclusive marker/nested boundary.
+        try t.expect(try plan.allowsAutomatic(t.allocator, &logical, root, root ++ "/review/examples/SKILL.md"));
+        try t.expect(try plan.allowsAutomatic(t.allocator, &logical, root, root ++ "/review/ordinary.md"));
+        try t.expect(try plan.allowsAutomatic(t.allocator, &logical, root, root ++ "/review.md"));
+        try t.expect(!try plan.allowsAutomatic(t.allocator, &logical, root, "fixture/other/review/SKILL.md"));
+        // The existing declared and other category matcher has no parent
+        // candidate, and exact paths still refer to files only.
+        const rules = plan.scope.rules[0..plan.scope.rule_count];
+        try t.expect(allowedByRules(rules, "skills/review/SKILL.md"));
+        try t.expect(!allowedByRules(rules, "skills/review-blocked/SKILL.md"));
+    }
 }
 
 test "retained conventional skill rules own only the validated decisions" {
