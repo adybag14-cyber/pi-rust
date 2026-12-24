@@ -20,6 +20,7 @@ pub const cases = .{
     .{ "test_explicit_archive_migration_validates_references_before_publishing", migrateReferences },
     .{ "test_archive_migration_report_only_accepts_one_leading_utf8_marker", migrationArchiveMarker },
     .{ "test_archive_migration_json_reports_only_validated_version_and_count", migrationJsonValidation },
+    .{ "test_direct_named_leaf_jsonl_export_uses_selected_failure_status_without_changing_other_routes", directNamedLeafFailureStatus },
     .{ "test_selected_pi_archive_export_preserves_legacy_assistant_failure", namedLegacyAssistantFailure },
     .{ "test_pi_v3_export_offline_round_trip_tools_and_unknown_usage", roundtrip },
     .{ "test_importing_context_edits_and_compaction_keeps_accounting_but_resets_measurements", barrierUsage },
@@ -292,6 +293,104 @@ fn legacy(ctx: *Case) !void {
         try has(migrated, "retained");
         _ = try ctx.pi(&.{ "--session", name, "-p", "follow up" }, .{});
         try eql(input, try ctx.read(name));
+    }
+}
+
+fn directNamedLeafFailureStatus(ctx: *Case) !void {
+    try ctx.env.put("PI_OFFLINE", "1");
+    const native =
+        \\{"type":"header","id":"fixture-native-leaf","cwd":".","tipId":"alternate"}
+        \\{"type":"message","id":"root","role":"user","content":"fictional question","timestamp":1704067200000}
+        \\{"type":"message","id":"legacy","parentId":"root","role":"assistant","content":"legacy failure fixture","isError":true,"timestamp":1704067200001}
+        \\{"type":"message","id":"limit","parentId":"legacy","role":"assistant","content":"explicit cutoff fixture","stopReason":"length","timestamp":1704067200002}
+        \\{"type":"message","id":"alternate","parentId":"legacy","role":"assistant","content":"inactive alternative fixture","stopReason":"stop","timestamp":1704067200003}
+        \\
+    ;
+    const imported =
+        \\{"type":"session","version":3,"id":"fixture-pi-leaf","cwd":".","timestamp":"2024-01-01T00:00:00.000Z"}
+        \\{"type":"message","id":"root","parentId":null,"timestamp":"2024-01-01T00:00:00.000Z","message":{"role":"user","content":"fictional question","timestamp":1704067200000}}
+        \\{"type":"message","id":"legacy","parentId":"root","timestamp":"2024-01-01T00:00:00.001Z","message":{"role":"assistant","content":"legacy failure fixture","isError":true,"timestamp":1704067200001}}
+        \\{"type":"message","id":"limit","parentId":"legacy","timestamp":"2024-01-01T00:00:00.002Z","message":{"role":"assistant","content":"explicit cutoff fixture","stopReason":"length","timestamp":1704067200002}}
+        \\{"type":"message","id":"alternate","parentId":"legacy","timestamp":"2024-01-01T00:00:00.003Z","message":{"role":"assistant","content":"inactive alternative fixture","stopReason":"stop","timestamp":1704067200003}}
+        \\
+    ;
+    for ([_]struct { source: []const u8, bytes: []const u8 }{
+        .{ .source = "native-direct-leaf.jsonl", .bytes = native },
+        .{ .source = "pi-direct-leaf.jsonl", .bytes = imported },
+    }, 0..) |input, index| {
+        const selected = try std.fmt.allocPrint(ctx.a, "direct-leaf-selected-{d}.jsonl", .{index});
+        const named = try std.fmt.allocPrint(ctx.a, "direct-leaf-reference-{d}.jsonl", .{index});
+        const baseline = try std.fmt.allocPrint(ctx.a, "direct-leaf-default-{d}.jsonl", .{index});
+        const saved = try std.fmt.allocPrint(ctx.a, "direct-leaf-saved-{d}.jsonl", .{index});
+        const omitted = try std.fmt.allocPrint(ctx.a, "direct-leaf-omit-{d}.jsonl", .{index});
+        const invalid = try std.fmt.allocPrint(ctx.a, "direct-leaf-invalid-{d}.jsonl", .{index});
+        const invalid_reference = try std.fmt.allocPrint(ctx.a, "direct-leaf-invalid-reference-{d}.jsonl", .{index});
+        const resume_output = try std.fmt.allocPrint(ctx.a, "direct-leaf-resume-{d}.jsonl", .{index});
+        try ctx.write(input.source, input.bytes);
+
+        const direct = try ctx.pi(&.{ "--export", input.source, "--session-leaf", "limit", selected }, .{ .mock = false });
+        try eql("", direct.stderr);
+        const reference = try ctx.pi(&.{ "--export-jsonl", input.source, "--session-leaf", "limit", named }, .{ .mock = false });
+        try eql("", reference.stderr);
+        const selected_bytes = try ctx.read(selected);
+        try eql(try ctx.read(named), selected_bytes);
+        const rows = try ctx.jsonLines(selected_bytes);
+        try expect(rows.len == 4);
+        try eql("root", try text(rows[1], "id"));
+        try eql("legacy", try text(rows[2], "id"));
+        try eql("root", try text(rows[2], "parentId"));
+        try eql("error", try text(try field(rows[2], "message"), "stopReason"));
+        try eql("limit", try text(rows[3], "id"));
+        try eql("legacy", try text(rows[3], "parentId"));
+        try eql("length", try text(try field(rows[3], "message"), "stopReason"));
+        try has(selected_bytes, "explicit cutoff fixture");
+        try not(selected_bytes, "inactive alternative fixture");
+
+        // Without an explicit leaf, the direct convenience route retains
+        // its old ordinary status mapping and its default active alternative.
+        _ = try ctx.pi(&.{ "--export", input.source, baseline }, .{ .mock = false });
+        const default_rows = try ctx.jsonLines(try ctx.read(baseline));
+        try expect(default_rows.len == 4);
+        try eql("stop", try text(try field(default_rows[2], "message"), "stopReason"));
+        try eql("alternate", try text(default_rows[3], "id"));
+        try not(try ctx.read(baseline), "explicit cutoff fixture");
+
+        // Existing saved-session selection and explicit omit-hidden mode
+        // remain on their own ordinary writers even with a selected leaf.
+        _ = try ctx.pi(&.{ "--session", input.source, "--session-leaf", "limit", "--export", saved }, .{ .mock = false });
+        _ = try ctx.pi(&.{ "--export", input.source, "--session-leaf", "limit", "--export-omit-hidden-custom", omitted }, .{ .mock = false });
+        for ([_][]const u8{ saved, omitted }) |path| {
+            const old_bytes = try ctx.read(path);
+            const old_rows = try ctx.jsonLines(old_bytes);
+            try expect(old_rows.len == 4);
+            try eql("legacy", try text(old_rows[2], "id"));
+            try eql("stop", try text(try field(old_rows[2], "message"), "stopReason"));
+            try eql("limit", try text(old_rows[3], "id"));
+            try eql("length", try text(try field(old_rows[3], "message"), "stopReason"));
+            try not(old_bytes, "inactive alternative fixture");
+        }
+
+        const bad = try ctx.pi(&.{ "--export", input.source, "--session-leaf", "absent-leaf", invalid }, .{ .mock = false, .success = false });
+        const bad_reference = try ctx.pi(&.{ "--export-jsonl", input.source, "--session-leaf", "absent-leaf", invalid_reference }, .{ .mock = false, .success = false });
+        try expect(bad.term == .exited and bad.term.exited == 1);
+        try expect(bad_reference.term == .exited and bad_reference.term.exited == 1);
+        try eql("", bad.stdout);
+        try eql("", bad_reference.stdout);
+        try expect(bad.stderr.len != 0);
+        try eql(bad_reference.stderr, bad.stderr);
+        try expect(!(try ctx.exists(invalid)));
+        try expect(!(try ctx.exists(invalid_reference)));
+
+        const refused_resume = try ctx.pi(&.{ "--resume", "--export", input.source, "--session-leaf", "limit", resume_output }, .{ .mock = false, .success = false });
+        try expect(refused_resume.term == .exited and refused_resume.term.exited == 1);
+        try eql("", refused_resume.stdout);
+        try eql("pi: ConflictingSessions", std.mem.trimEnd(u8, refused_resume.stderr, "\r\n"));
+        try expect(!(try ctx.exists(resume_output)));
+        const refused_overwrite = try ctx.pi(&.{ "--export", input.source, "--session-leaf", "limit", selected }, .{ .mock = false, .success = false });
+        try expect(refused_overwrite.term == .exited and refused_overwrite.term.exited == 1);
+        try eql("", refused_overwrite.stdout);
+        try eql(selected_bytes, try ctx.read(selected));
+        try eql(input.bytes, try ctx.read(input.source));
     }
 }
 

@@ -14,6 +14,7 @@ pub const cases = .{
     .{ "test_system_and_paired_terminal_palettes_preserve_explicit_overrides_and_plain_output", terminalAppearanceThemes },
     .{ "test_terminal_progress_is_only_for_opted_in_fullscreen_turns", terminalProgress },
     .{ "test_posix_fullscreen_terminal_progress_reload_preserves_startup_veto", reloadTerminalProgress },
+    .{ "test_posix_owned_clone_and_fork_reset_status_only_after_saved_navigation", cloneForkProgramStatus },
     .{ "test_posix_owned_new_session_resets_settled_program_status", newSessionProgramStatus },
     .{ "test_manual_terminal_program_status_is_structural_and_tty_only", manualProgramStatus },
     .{ "test_posix_owned_manual_compaction_reports_redacted_settled_status", manualCompactionProgramStatus },
@@ -4527,6 +4528,182 @@ fn pickerRestoresSettledProgramStatus(ctx: *Case) !void {
             try t.expectEqualStrings(state, report[0..last]);
         }
         try t.expect(reports.next() == null);
+    }
+}
+
+fn cloneForkProgramStatus(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const Stage = @import("terminal_drive.zig").Stage;
+    const marker = "\x1b]7501;";
+    const end = "\x1b\\";
+    const idle = "state=idle:app=pi";
+    const working = "state=working:app=pi";
+    const done = "state=done:app=pi";
+    const failed = "state=error:app=pi";
+    const blocked = "state=blocked:kind=question:app=pi";
+    const clear = "state=clear:app=pi";
+    const prompt = "private derived status fixture prompt";
+    const answer = "private derived status fixture response";
+    const root_user = "fictional retained root question";
+    const root_reply = "fictional retained root answer";
+    const query = "status-fork-selection-7A2C";
+    const tail_marker = "STATUS-FORK-LITERAL-TAIL-8B1E";
+    const literal_draft = "/quit " ++ query ++ (" " ** 260) ++ "\n" ++ tail_marker;
+    const quoted_draft = try std.json.Stringify.valueAlloc(ctx.a, literal_draft, .{});
+    const blocker = "status-derived-blocked-directory";
+    const blocker_bytes = "fictional regular file, not a session directory\n";
+    const profile = "{\"showHardwareCursor\":true}";
+    try ctx.write(blocker, blocker_bytes);
+    try ctx.write("agent/settings.json", profile);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "1");
+
+    const Scenario = struct {
+        fork_picker: bool = false,
+        clone_all: bool = false,
+        error_turn: bool = false,
+        cancel: bool = false,
+        failed_save: bool = false,
+        enabled: bool = true,
+    };
+    for ([_]Scenario{
+        .{},
+        .{ .clone_all = true, .error_turn = true },
+        .{ .fork_picker = true },
+        .{ .fork_picker = true, .error_turn = true },
+        .{ .fork_picker = true, .cancel = true },
+        .{ .fork_picker = true, .error_turn = true, .cancel = true },
+        .{ .failed_save = true },
+        .{ .fork_picker = true, .error_turn = true, .failed_save = true },
+        .{ .enabled = false },
+        .{ .fork_picker = true, .enabled = false },
+    }, 0..) |arm, index| {
+        const origin_id = try std.fmt.allocPrint(ctx.a, "derived-status-origin-{d}", .{index});
+        const archive = try std.fmt.allocPrint(ctx.a, "{s}.jsonl", .{origin_id});
+        const source = try std.fmt.allocPrint(
+            ctx.a,
+            "{{ \"type\": \"header\", \"id\": \"{s}\", \"cwd\": \".\", \"tipId\": \"old-reply\", \"next_seq\": 5 }}\n" ++
+                "{{ \"type\": \"message\", \"id\": \"root-user\", \"parentId\": null, \"role\": \"user\", \"content\": \"" ++ root_user ++ "\" }}\n" ++
+                "{{ \"type\": \"message\", \"id\": \"root-reply\", \"parentId\": \"root-user\", \"role\": \"assistant\", \"content\": \"" ++ root_reply ++ "\" }}\n" ++
+                "{{ \"type\": \"message\", \"id\": \"old-user\", \"parentId\": \"root-reply\", \"role\": \"user\", \"content\": {s} }}\n" ++
+                "{{ \"type\": \"message\", \"id\": \"old-reply\", \"parentId\": \"old-user\", \"role\": \"assistant\", \"content\": \"fictional prior active answer\" }}\n",
+            .{ origin_id, quoted_draft },
+        );
+        try ctx.write(archive, source);
+        try ctx.env.put("PI_PROGRAM_STATUS", if (arm.enabled) "1" else "0");
+        const before_files = (try ctx.sessionFiles()).len;
+        const replies = [_]Endpoint.Reply{if (arm.error_turn)
+            .{ .status = 401, .body = "{\"error\":{\"message\":\"private derived fixture refusal\"}}" }
+        else
+            .{ .content_type = "text/event-stream", .body = "data: {\"choices\":[{\"delta\":{\"content\":\"" ++ answer ++ "\"},\"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]\r\n\r\n" }};
+        var server: Endpoint = undefined;
+        const url = try server.create(ctx, &replies);
+        defer server.destroy();
+
+        var stages: std.ArrayList(Stage) = .empty;
+        defer stages.deinit(ctx.a);
+        try stages.append(ctx.a, .{ .keys = prompt ++ "\r" });
+        const command = if (arm.fork_picker) "/fork\r" else if (arm.clone_all) "/clone --all-branches\r" else "/clone\r";
+        try stages.append(ctx.a, .{ .wait_for = .prompt, .keys = command });
+        if (arm.fork_picker) {
+            try stages.appendSlice(ctx.a, &.{
+                .{ .wait_for = .{ .saw = "Fork before a user turn and edit its text" }, .keys = query },
+                .{ .wait_for = .{ .saw = "[1/1] Filter: " ++ query }, .keys = if (arm.cancel) "\x03" else "\r" },
+            });
+            if (!arm.cancel and !arm.failed_save) {
+                // The suffix beyond the old 256-byte label cannot come from
+                // the picker. Discard only after the real literal editor paints it.
+                try stages.append(ctx.a, .{ .wait_for = .{ .saw = tail_marker }, .keys = "\x03" });
+            }
+        }
+        try stages.appendSlice(ctx.a, &.{
+            .{ .wait_for = .prompt, .keys = "/session\r" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        });
+        const output = try checkTerm(try terminal.run(ctx, .{
+            .session = archive,
+            .fixture_url = url,
+            .force_stream = true,
+            .flags = if (arm.failed_save) &.{ "--no-tools", "--session-dir", blocker } else &.{"--no-tools"},
+            .stages = stages.items,
+            .timeout_ms = 18000,
+            .report_timeout_state = true,
+        }));
+        if (arm.error_turn) try Case.contains(output, "Turn failed:") else try Case.contains(output, answer);
+        const succeeded = !arm.cancel and !arm.failed_save;
+        const notice = if (arm.fork_picker) "Forked. Edit the literal draft; Enter sends, Ctrl+C discards." else "Session cloned.";
+        const info = std.mem.indexOf(u8, output, "session id=") orelse return error.MissingFixture;
+        const id_start = info + "session id=".len;
+        const id_end = id_start + (std.mem.indexOfScalar(u8, output[id_start..], ' ') orelse return error.MissingFixture);
+        const active_id = output[id_start..id_end];
+        if (succeeded) {
+            try Case.contains(output, notice);
+            try t.expectEqual(@as(usize, 36), active_id.len);
+            try t.expect(!std.mem.eql(u8, origin_id, active_id));
+            for (active_id, 0..) |ch, i| {
+                if (i == 8 or i == 13 or i == 18 or i == 23) try t.expectEqual(@as(u8, '-'), ch) else try t.expect((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'));
+            }
+            const child_path = try std.fmt.allocPrint(ctx.a, "sessions/{s}.jsonl", .{active_id});
+            const child = try ctx.jsonLines(try ctx.read(child_path));
+            try t.expectEqualStrings(active_id, try Case.text(child[0], "id"));
+            if (arm.fork_picker) {
+                try Case.contains(output, tail_marker);
+                try Case.contains(output[info..], "messages=2 tip=root-reply");
+                try t.expectEqual(@as(usize, 3), child.len);
+                try t.expectEqualStrings("root-reply", try Case.text(child[0], "tipId"));
+                try ctx.expectUsers(child_path, &.{root_user});
+            } else {
+                try ctx.expectUsers(child_path, if (arm.error_turn) &.{ root_user, literal_draft } else &.{ root_user, literal_draft, prompt });
+            }
+        } else {
+            try t.expectEqualStrings(origin_id, active_id);
+            try Case.absent(output, notice);
+            try Case.absent(output, tail_marker);
+            if (arm.failed_save) try Case.contains(output, "NotDir");
+        }
+        try t.expectEqual(before_files + @as(usize, @intFromBool(succeeded)), (try ctx.sessionFiles()).len);
+        const saved = try ctx.read(archive);
+        if (arm.error_turn) try t.expectEqualStrings(source, saved);
+        try ctx.expectUsers(archive, if (arm.error_turn) &.{ root_user, literal_draft } else &.{ root_user, literal_draft, prompt });
+        const rows = try ctx.jsonLines(saved);
+        try t.expectEqualStrings(origin_id, try Case.text(rows[0], "id"));
+        try t.expectEqualStrings("root-user", try Case.text(rows[1], "id"));
+        try t.expectEqualStrings("root-reply", try Case.text(rows[2], "id"));
+        try t.expectEqualStrings(literal_draft, try Case.text(rows[3], "content"));
+        if (!arm.error_turn) try Case.contains(saved, answer);
+        try t.expectEqualStrings(blocker_bytes, try ctx.read(blocker));
+        try t.expectEqualStrings(profile, try ctx.read("agent/settings.json"));
+        const requests = try server.finish();
+        try t.expectEqual(@as(usize, 1), requests.len);
+        try Case.contains(requests[0].bytes, prompt);
+
+        if (!arm.enabled) {
+            try Case.absent(output, marker);
+            continue;
+        }
+        const settled = if (arm.error_turn) failed else done;
+        var expected: std.ArrayList([]const u8) = .empty;
+        defer expected.deinit(ctx.a);
+        try expected.appendSlice(ctx.a, &.{ idle, working, settled });
+        if (arm.fork_picker) try expected.appendSlice(ctx.a, &.{ blocked, settled });
+        if (succeeded) try expected.append(ctx.a, idle);
+        try expected.append(ctx.a, clear);
+        var reports = std.mem.splitSequence(u8, output, marker);
+        _ = reports.next();
+        for (expected.items) |state| {
+            const report = reports.next() orelse return error.MissingFixture;
+            const last = std.mem.indexOf(u8, report, end) orelse return error.MissingFixture;
+            try t.expectEqualStrings(state, report[0..last]);
+        }
+        try t.expect(reports.next() == null);
+        const prior = std.mem.indexOf(u8, output, settled) orelse return error.MissingFixture;
+        if (succeeded) {
+            const navigated = std.mem.indexOfPos(u8, output, prior, notice) orelse return error.MissingFixture;
+            const reset = std.mem.indexOfPos(u8, output, navigated + notice.len, marker ++ idle ++ end) orelse return error.MissingFixture;
+            try t.expect(prior < navigated and navigated < reset and reset < info);
+        } else try t.expect(std.mem.indexOfPos(u8, output, prior, marker ++ idle ++ end) == null);
     }
 }
 

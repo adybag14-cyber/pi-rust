@@ -1103,6 +1103,8 @@ test "dirty stale source save refuses native resume and new without a navigation
     try t.expectEqualStrings("failed-save-origin", store.session.id);
 
     try t.expectError(error.SessionChanged, handle(ctx, "/new"));
+    try t.expectError(error.SessionChanged, handle(ctx, "/clone"));
+    try t.expectError(error.SessionChanged, store.forkBefore(io, gpa, source_tip));
     try t.expectEqualStrings("failed-save-origin", store.session.id);
     try t.expectEqualStrings(source_path, store.path.?);
     try t.expectEqualStrings(source_tip, store.session.lastEntryId().?);
@@ -1824,6 +1826,370 @@ test "held project identity and personal palette subtraction share the staged re
     try inactive.registry.select("unified-personal-keep");
     try inactive.registry.select("unified-personal-drop");
     try t.expect(Probe.kept > 0 and Probe.denied > 0 and Probe.empty_leaf > 0);
+}
+
+test "installed project exact member subtraction precedes reads and reload commits atomically" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    const resources = @import("resources.zig");
+    const packages = @import("packages.zig");
+    const keys = @import("../tui/keys.zig");
+
+    tui_render.setSilent(true);
+    defer tui_render.setSilent(false);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const bundle = "m04-installed-subtraction";
+    const root = "work/.pi/" ++ bundle;
+    const skill_keep = "skills/signed-keep-skill.md";
+    const skill_drop = "skills/signed-drop-skill.md";
+    const prompt_keep = "prompts/signed-keep-prompt.md";
+    const prompt_drop = "prompts/signed-drop-prompt.md";
+    const palette_keep = "palettes/signed-keep-color.json";
+    const palette_drop = "palettes/signed-drop-color.json";
+    const policy_path = "work/.pi/settings.json";
+    const owner_path = "profile/settings.json";
+    const binding_path = "profile/keybindings.json";
+    const Selector = struct {
+        source: []const u8 = "./" ++ bundle,
+        skills: []const []const u8,
+        prompts: []const []const u8,
+        themes: []const []const u8,
+    };
+    const Fixture = struct {
+        fn write(dir: Io.Dir, path: []const u8, data: []const u8) !void {
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = data });
+        }
+
+        fn policy(alloc: std.mem.Allocator, dir: Io.Dir, entry: Selector) !void {
+            const raw = try std.json.Stringify.valueAlloc(alloc, .{ .packages = [_]Selector{entry} }, .{});
+            try write(dir, policy_path, raw);
+        }
+
+        fn hasBody(alloc: std.mem.Allocator, snap: *const resources.Snapshot, command: []const u8, expected: []const u8) !void {
+            const expanded = (try snap.expand(alloc, command, "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expect(std.mem.indexOf(u8, expanded, expected) != null);
+        }
+
+        fn absent(snap: *const resources.Snapshot, command: []const u8) !void {
+            if (std.mem.startsWith(u8, command, "/skill:")) {
+                try t.expectError(error.UnknownSkill, snap.expand(t.allocator, command, "offline", "fixture"));
+            } else {
+                const expanded = try snap.expand(t.allocator, command, "offline", "fixture");
+                defer if (expanded) |body| t.allocator.free(body);
+                try t.expect(expanded == null);
+            }
+            for (snap.commands) |item| try t.expect(!std.mem.eql(u8, item.name, command[1..]));
+        }
+    };
+    const Probe = struct {
+        threadlocal var total: usize = 0;
+        threadlocal var kept: usize = 0;
+        threadlocal var denied: usize = 0;
+        threadlocal var markdown_members: usize = 0;
+        threadlocal var block_all = false;
+        threadlocal var block_denied = false;
+
+        fn reset(all: bool, drop: bool) void {
+            total = 0;
+            kept = 0;
+            denied = 0;
+            markdown_members = 0;
+            block_all = all;
+            block_denied = drop;
+        }
+
+        // The existing held Markdown and palette readers stat every named
+        // member before opening it; keep the real native open backend intact.
+        fn refuses(path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            const keep = std.mem.startsWith(u8, leaf, "signed-keep-");
+            const drop = std.mem.startsWith(u8, leaf, "signed-drop-");
+            if (keep) kept += 1;
+            if (drop) denied += 1;
+            if ((keep or drop) and std.mem.endsWith(u8, leaf, ".md")) markdown_members += 1;
+            if (keep or drop or std.mem.eql(u8, leaf, bundle) or std.mem.eql(u8, leaf, "package.json")) {
+                total += 1;
+                return block_all or (drop and block_denied);
+            }
+            return false;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (refuses(path)) return error.AccessDenied;
+            return t.io.vtable.dirStatFile(userdata, dir, path, flags);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (refuses(path)) return error.AccessDenied;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, flags);
+        }
+    };
+    try tmp.dir.createDirPath(plain, root ++ "/skills");
+    try tmp.dir.createDirPath(plain, root ++ "/prompts");
+    try tmp.dir.createDirPath(plain, root ++ "/palettes");
+    try tmp.dir.createDirPath(plain, "profile");
+    const manifest = try std.json.Stringify.valueAlloc(a, .{
+        .name = "installed-subtract",
+        .pi = .{
+            .skills = [_][]const u8{ skill_keep, skill_drop },
+            .prompts = [_][]const u8{ prompt_keep, prompt_drop },
+            .themes = [_][]const u8{ palette_keep, palette_drop },
+        },
+    }, .{});
+    try Fixture.write(tmp.dir, root ++ "/package.json", manifest);
+    try Fixture.write(tmp.dir, root ++ "/" ++ skill_keep, "---\nname: signed-keep-skill\n---\nFirst fictional skill.");
+    try Fixture.write(tmp.dir, root ++ "/" ++ skill_drop, "---\nname: signed-drop-skill\n---\nFictional dropped skill.");
+    try Fixture.write(tmp.dir, root ++ "/" ++ prompt_keep, "First fictional prompt.");
+    try Fixture.write(tmp.dir, root ++ "/" ++ prompt_drop, "Fictional dropped prompt.");
+    try Fixture.write(tmp.dir, root ++ "/" ++ palette_keep, "{\"name\":\"signed-keep-color\",\"colors\":{\"accent\":42}}");
+    try Fixture.write(tmp.dir, root ++ "/" ++ palette_drop, "{\"name\":\"signed-drop-color\",\"colors\":{\"accent\":44}}");
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const key_path = try std.fs.path.join(a, &.{ profile, "keybindings.json" });
+    const row: packages.Package = .{ .name = "installed-subtract", .path = try tmp.dir.realPathFileAlloc(plain, root, a) };
+    const registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{row}, .{ .emit_null_optional_fields = false });
+    try Fixture.write(tmp.dir, "work/.pi/packages.json", registry);
+    const initial: Selector = .{ .skills = &.{ skill_keep, skill_drop }, .prompts = &.{ prompt_keep, prompt_drop }, .themes = &.{ palette_keep, palette_drop } };
+    try Fixture.policy(a, tmp.dir, initial);
+    try Fixture.write(tmp.dir, owner_path, "{\"autocompleteMaxVisible\":5}");
+    try Fixture.write(tmp.dir, binding_path, "{\"app.message.copy\":\"f6\"}");
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "First fictional signed system.");
+
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenDir = Probe.openDir;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    Probe.reset(false, false);
+    defer Probe.reset(false, false);
+    var snapshot = try resources.Snapshot.load(gpa, io, cwd, profile, .{
+        .trusted = true,
+        .no_context_files = true,
+        .project_package_member_filters = true,
+        .project_package_palette_filters = true,
+        .no_default_append_system_prompt = true,
+    });
+    defer snapshot.deinit();
+    const options: theme.Snapshot.Options = .{
+        .agent_dir = profile,
+        .project_dir = cwd,
+        .paths = &.{},
+        .disabled = false,
+        .package_themes = true,
+        .project_package_palette_filters = true,
+    };
+    var themes = try theme.Snapshot.init(gpa, io, options);
+    defer themes.deinit();
+    defer tui_render.setPalette(.{});
+    try Fixture.hasBody(a, &snapshot, "/skill:signed-drop-skill", "Fictional dropped skill.");
+    try Fixture.hasBody(a, &snapshot, "/signed-drop-prompt", "Fictional dropped prompt.");
+    try themes.registry.select("signed-drop-color");
+    try themes.selectExplicitCli("signed-keep-color");
+    try t.expect(Probe.kept >= 3 and Probe.denied >= 3);
+    try t.expectEqualStrings("\x1b[38;5;42m", themes.registry.get().accent);
+
+    const retained: Selector = .{
+        .skills = &.{ skill_keep, skill_drop, "-./" ++ skill_drop },
+        .prompts = &.{ prompt_keep, prompt_drop, "-" ++ prompt_drop },
+        .themes = &.{ palette_keep, palette_drop, "-./" ++ palette_drop },
+    };
+    const reversed: Selector = .{
+        .skills = &.{ "-./" ++ skill_drop, skill_keep, skill_drop },
+        .prompts = &.{ "-" ++ prompt_drop, prompt_keep, prompt_drop },
+        .themes = &.{ "-./" ++ palette_drop, palette_keep, palette_drop },
+    };
+    // Signed selection is also valid on a fresh startup, not just reload.
+    try Fixture.policy(a, tmp.dir, retained);
+    Probe.reset(false, true);
+    {
+        var signed_snapshot = try resources.Snapshot.load(gpa, io, cwd, profile, snapshot.opts);
+        defer signed_snapshot.deinit();
+        var signed_themes = try theme.Snapshot.init(gpa, io, options);
+        defer signed_themes.deinit();
+        try Fixture.hasBody(a, &signed_snapshot, "/skill:signed-keep-skill", "First fictional skill.");
+        try Fixture.hasBody(a, &signed_snapshot, "/signed-keep-prompt", "First fictional prompt.");
+        try Fixture.absent(&signed_snapshot, "/skill:signed-drop-skill");
+        try Fixture.absent(&signed_snapshot, "/signed-drop-prompt");
+        try signed_themes.registry.select("signed-keep-color");
+        try t.expectError(error.UnknownTheme, signed_themes.registry.select("signed-drop-color"));
+        try t.expect(Probe.kept >= 3);
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+    }
+    try Fixture.policy(a, tmp.dir, initial);
+
+    var presentation = try settings_mod.LocalPresentation.stage(gpa, io, profile);
+    const binding_source: keys.Source = .{ .profile = key_path };
+    var bindings = try binding_source.load(gpa, io);
+    var sess = try session_mod.Session.init(gpa, "installed-subtraction-reload", cwd);
+    defer sess.deinit();
+    var model: ?[]const u8 = null;
+    var provider: ?[]const u8 = null;
+    var model_owned = false;
+    var owned_system: ?[]u8 = try snapshot.systemPrompt(gpa, null);
+    defer if (owned_system) |value| gpa.free(value);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snapshot.context_prompt);
+    defer if (owned_context) |value| gpa.free(value);
+    var cfg = @import("../agent/loop.zig").AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var live: LiveState = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snapshot,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &model,
+        .model_display_owned = &model_owned,
+    };
+    const ctx: SlashContext = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .sess = &sess,
+        .session_dir = null,
+        .agent_dir = profile,
+        .model = &model,
+        .provider = &provider,
+        .settings_text = "",
+        .live = &live,
+        .themes = &themes,
+        .local_presentation = &presentation,
+        .local_fullscreen = true,
+        .bindings = &bindings,
+        .keybindings_source = binding_source,
+    };
+    try Fixture.write(tmp.dir, root ++ "/" ++ skill_keep, "---\nname: signed-keep-skill\n---\nFresh fictional skill.");
+    try Fixture.write(tmp.dir, root ++ "/" ++ prompt_keep, "Fresh fictional prompt.");
+    try Fixture.write(tmp.dir, root ++ "/" ++ palette_keep, "{\"name\":\"signed-keep-color\",\"colors\":{\"accent\":77}}");
+    for ([_][]const u8{ skill_drop, prompt_drop, palette_drop }) |leaf| {
+        try Fixture.write(tmp.dir, try std.fmt.allocPrint(a, "{s}/{s}", .{ root, leaf }), "\xff");
+    }
+    try Fixture.write(tmp.dir, owner_path, "{\"autocompleteMaxVisible\":9}");
+    try Fixture.write(tmp.dir, binding_path, "{\"app.message.copy\":\"ctrl+x\"}");
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "Fresh fictional signed system.");
+    for ([_]Selector{ retained, reversed }) |requested| {
+        try Fixture.policy(a, tmp.dir, requested);
+        Probe.reset(false, true);
+        try t.expectEqual(.handled, try handle(ctx, "/reload"));
+        try t.expect(Probe.kept >= 3 and Probe.total > 0);
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+        try Fixture.hasBody(a, &snapshot, "/skill:signed-keep-skill", "Fresh fictional skill.");
+        try Fixture.hasBody(a, &snapshot, "/signed-keep-prompt", "Fresh fictional prompt.");
+        try Fixture.absent(&snapshot, "/skill:signed-drop-skill");
+        try Fixture.absent(&snapshot, "/signed-drop-prompt");
+        try t.expectError(error.UnknownTheme, themes.registry.select("signed-drop-color"));
+        try t.expectEqualStrings("signed-keep-color", themes.cli_selection.?);
+        try t.expectEqualStrings("signed-keep-color", themes.registry.get().name);
+        try t.expectEqualStrings("\x1b[38;5;77m", themes.registry.get().accent);
+        try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Fresh fictional signed system.") != null);
+        try t.expectEqual(@as(usize, 9), presentation.autocomplete_max_visible);
+        try t.expect(bindings.copiesMessage(.@"ctrl+x") and !bindings.copiesMessage(.f6));
+    }
+    const last = .{
+        .commands = snapshot.commands.ptr,
+        .system = cfg.system_prompt.ptr,
+        .context = cfg.context_prompt.ptr,
+        .arena = themes.arena,
+        .presentation = presentation,
+        .bindings = bindings,
+    };
+    try Fixture.write(tmp.dir, owner_path, "{\"autocompleteMaxVisible\":11}");
+    try Fixture.write(tmp.dir, binding_path, "{\"app.message.copy\":\"f6\"}");
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "Next fictional signed system.");
+    const InvalidArm = enum { skill_unmatched, skill_malformed, prompt_unmatched, prompt_malformed, palette_unmatched, palette_malformed };
+    for (std.meta.tags(InvalidArm)) |arm| {
+        var requested = retained;
+        const failure: anyerror = switch (arm) {
+            .skill_unmatched => blk: {
+                requested.skills = &.{ skill_keep, "-skills/not-listed.md" };
+                break :blk error.InvalidPackageSkillFilter;
+            },
+            .skill_malformed => blk: {
+                requested.skills = &.{ skill_keep, "-../skills/not-listed.md" };
+                break :blk error.InvalidPackageSkillPath;
+            },
+            .prompt_unmatched => blk: {
+                requested.prompts = &.{ prompt_keep, "-prompts/not-listed.md" };
+                break :blk error.InvalidPackagePromptFilter;
+            },
+            .prompt_malformed => blk: {
+                requested.prompts = &.{ prompt_keep, "-prompts/*.md" };
+                break :blk error.InvalidPackagePromptPath;
+            },
+            .palette_unmatched => blk: {
+                requested.themes = &.{ palette_keep, "-palettes/not-listed.json" };
+                break :blk error.InvalidPackagePaletteFilter;
+            },
+            .palette_malformed => blk: {
+                requested.themes = &.{ palette_keep, "-../palettes/not-listed.json" };
+                break :blk error.InvalidPackagePalettePath;
+            },
+        };
+        try Fixture.policy(a, tmp.dir, requested);
+        Probe.reset(true, true);
+        try t.expectError(failure, handle(ctx, "/reload"));
+        try t.expectEqual(@as(usize, 0), Probe.total);
+        try t.expect(snapshot.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context);
+        try t.expect(themes.arena == last.arena);
+        try t.expect(std.meta.eql(presentation, last.presentation) and std.meta.eql(bindings, last.bindings));
+        try Fixture.hasBody(a, &snapshot, "/signed-keep-prompt", "Fresh fictional prompt.");
+        try Fixture.hasBody(a, &snapshot, "/skill:signed-keep-skill", "Fresh fictional skill.");
+        try t.expectEqualStrings("signed-keep-color", themes.registry.get().name);
+        try t.expectEqualStrings("\x1b[38;5;77m", themes.registry.get().accent);
+    }
+    const exhausted: Selector = .{
+        .skills = &.{ skill_keep, "-" ++ skill_keep },
+        .prompts = &.{ "-./" ++ prompt_keep, prompt_keep },
+        .themes = &.{ palette_keep, "-" ++ palette_keep },
+    };
+    try Fixture.policy(a, tmp.dir, exhausted);
+    Probe.reset(true, true);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 0), Probe.total);
+    try Fixture.absent(&snapshot, "/skill:signed-keep-skill");
+    try Fixture.absent(&snapshot, "/signed-keep-prompt");
+    try t.expectError(error.UnknownTheme, themes.registry.select("signed-keep-color"));
+    try t.expectEqualStrings("signed-keep-color", themes.cli_selection.?);
+    try t.expectEqualStrings("system", themes.registry.get().name);
+    try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Next fictional signed system.") != null);
+    try t.expectEqual(@as(usize, 11), presentation.autocomplete_max_visible);
+    try t.expect(bindings.copiesMessage(.f6) and !bindings.copiesMessage(.@"ctrl+x"));
+
+    // The palette-only stage must enforce its own exact subtraction before
+    // package access when both Markdown categories are disabled.
+    var no_markdown = snapshot.opts;
+    no_markdown.no_skills = true;
+    no_markdown.no_prompt_templates = true;
+    var empty = try resources.Snapshot.load(gpa, io, cwd, profile, no_markdown);
+    defer empty.deinit();
+    try t.expectEqual(@as(usize, 0), empty.commands.len);
+    live.snapshot = &empty;
+    try Fixture.policy(a, tmp.dir, retained);
+    Probe.reset(false, true);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try t.expect(Probe.kept > 0);
+    try t.expectEqual(@as(usize, 0), Probe.denied + Probe.markdown_members);
+    try t.expectEqual(@as(usize, 0), empty.commands.len);
+    try t.expectEqualStrings("signed-keep-color", themes.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;77m", themes.registry.get().accent);
+    const palette_last = .{ .commands = empty.commands.ptr, .system = cfg.system_prompt.ptr, .context = cfg.context_prompt.ptr, .arena = themes.arena, .presentation = presentation, .bindings = bindings };
+    var invalid_palette = exhausted;
+    invalid_palette.themes = &.{ palette_keep, "-palettes/not-listed.json" };
+    try Fixture.policy(a, tmp.dir, invalid_palette);
+    Probe.reset(true, true);
+    try t.expectError(error.InvalidPackagePaletteFilter, handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 0), Probe.total);
+    try t.expect(empty.commands.ptr == palette_last.commands and cfg.system_prompt.ptr == palette_last.system and cfg.context_prompt.ptr == palette_last.context);
+    try t.expect(themes.arena == palette_last.arena);
+    try t.expect(std.meta.eql(presentation, palette_last.presentation) and std.meta.eql(bindings, palette_last.bindings));
+    try t.expectEqualStrings("signed-keep-color", themes.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;77m", themes.registry.get().accent);
 }
 
 test "plain registered project identities validate before both reload routes and keep last good" {

@@ -307,6 +307,8 @@ fn start(init: std.process.Init) !void {
                 if (std.ascii.endsWithIgnoreCase(path, ".jsonl")) {
                     if (cli.export_omit_hidden_custom) {
                         try coding.pi_archive.writeFileOmittingHiddenCustom(gpa, io, &archived, path, null);
+                    } else if (!selector and cli.session_leaf != null and !cli.resume_session) {
+                        try coding.pi_archive.writeNamedActiveFile(gpa, io, &archived, path);
                     } else try coding.pi_archive.writeFile(gpa, io, &archived, path);
                 } else try coding.export_html.writeFile(gpa, io, &archived, input, path);
                 break :blk path;
@@ -1646,6 +1648,16 @@ fn start(init: std.process.Init) !void {
             if (try coding.slash.handleReadOnly(slash_ctx, trimmed)) continue;
             const resume_picker = std.mem.eql(u8, trimmed, "/resume");
             const resume_direct = std.mem.startsWith(u8, trimmed, "/resume ");
+            const fork_picker = std.mem.eql(u8, trimmed, "/fork");
+            const clone_direct = std.mem.eql(u8, trimmed, "/clone") or std.mem.startsWith(u8, trimmed, "/clone ");
+            var status_derived_id_buffer: [128]u8 = undefined;
+            const status_derived_previous: ?[]const u8 = identity: {
+                if ((!fork_picker and !clone_direct) or !local_fullscreen_terminal or !screen_open or !paste_enabled or !program_status.enabled or sess.foreign_source or store.path == null)
+                    break :identity null;
+                agent.session.validateSessionId(sess.id) catch break :identity null;
+                @memcpy(status_derived_id_buffer[0..sess.id.len], sess.id);
+                break :identity status_derived_id_buffer[0..sess.id.len];
+            };
             var native_resume_origin = false;
             var status_resume_id_buffer: [128]u8 = undefined;
             const status_resume_previous: ?[]const u8 = identity: {
@@ -1686,6 +1698,8 @@ fn start(init: std.process.Init) !void {
                         history.clear(gpa);
                         try store.save(io);
                         if (native_resume_origin) ResumeStatus.report(program_status, status_resume_previous, sess);
+                        if (fork_picker and prefill != null and store.exists and store.path != null and !sess.dirty)
+                            ResumeStatus.report(program_status, status_derived_previous, sess);
                         continue;
                     },
                 }
@@ -1718,6 +1732,8 @@ fn start(init: std.process.Init) !void {
                 .handled, .navigated => {
                     try store.save(io);
                     if (sr == .navigated and native_resume_origin) ResumeStatus.report(program_status, status_resume_previous, sess);
+                    if (sr == .navigated and clone_direct and store.exists and store.path != null and !sess.dirty)
+                        ResumeStatus.report(program_status, status_derived_previous, sess);
                     if (sr == .navigated) {
                         if (status_new_previous) |prior_id| {
                             if (!sess.foreign_source) {
@@ -1952,7 +1968,7 @@ fn runPackageCommand(
         }
     } else if (std.mem.eql(u8, cmd, "remove") or std.mem.eql(u8, cmd, "uninstall")) {
         const selector = source.?;
-        const removed = if (local and allow_direct_local and std.mem.startsWith(u8, selector, "./"))
+        const removed = if (allow_direct_local and std.mem.startsWith(u8, selector, "./"))
             try coding.packages.removeFromCwd(gpa, io, agent_dir, cwd, selector)
         else
             try coding.packages.remove(gpa, io, agent_dir, selector);
