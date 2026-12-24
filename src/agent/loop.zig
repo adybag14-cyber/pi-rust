@@ -589,10 +589,11 @@ pub const StartingCustomBlock = struct {
     lengths: [9]usize = undefined,
     count: usize = 0,
     rejected: bool = false,
+    accepted_activity: bool = false,
     committed: bool = false,
 
     fn validate(block: *const StartingCustomBlock) !void {
-        if (block.count != 0 or block.rejected or block.committed) return error.InvalidStartingCustomBlock;
+        if (block.count != 0 or block.rejected or block.accepted_activity or block.committed) return error.InvalidStartingCustomBlock;
         if (block.messages.len > 8) return error.TooManyNextTurnCustomMessages;
         var bytes: usize = 0;
         for (block.messages) |message| {
@@ -628,7 +629,7 @@ pub const StartingCustomBlock = struct {
     }
 
     fn recordCommit(block: *StartingCustomBlock) void {
-        if (!block.rejected and block.count == block.messages.len + 1) block.committed = true;
+        if (block.accepted_activity and !block.rejected and block.count == block.messages.len + 1) block.committed = true;
     }
 };
 
@@ -818,6 +819,7 @@ fn runObserved(
 
         // From the first completed assistant onward the old rollback and
         // tool/checkpoint boundaries apply without a mixed-input exception.
+        if (starting) |block| block.accepted_activity = true;
         mixed = null;
         const current_text = try gpa.dupe(u8, response.content);
         gpa.free(last_text);

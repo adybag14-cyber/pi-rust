@@ -3208,6 +3208,18 @@ pub const AgentSession = struct {
 
     fn deliverNextTurnCustomPairs(self: *AgentSession, block: *const agent.loop.StartingCustomBlock, listener: CustomCommitListener) void {
         std.debug.assert(!self.running and !self.queue.busy());
+        // Projections normally retain original stored IDs. Verify the whole
+        // bounded receipt before publishing any pair; never substitute a
+        // projected copy or describe an unexpected missing record.
+        var rows: [8]*const agent.SessionEntry = undefined;
+        for (block.messages, 0..) |message, i| {
+            const row = self.store.session.entry(block.customIdAt(i)) orelse return;
+            const kind = row.custom_type orelse return;
+            if (row.kind != .message or !std.mem.eql(u8, row.role, "custom") or
+                !std.mem.eql(u8, kind, message.custom_type) or !std.mem.eql(u8, row.content, message.content) or
+                row.display != message.display) return;
+            rows[i] = row;
+        }
         self.running = true;
         self.reading_archive = true;
         self.next_turn_commit_delivery = true;
@@ -3216,8 +3228,7 @@ pub const AgentSession = struct {
             self.reading_archive = false;
             self.running = false;
         }
-        for (block.messages, 0..) |_, i| {
-            const committed = self.store.session.entry(block.customIdAt(i)).?;
+        for (rows[0..block.messages.len]) |committed| {
             var event: CustomCommitEvent = .{
                 .kind = .message_start,
                 .entry_id = committed.id,
