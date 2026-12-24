@@ -2139,7 +2139,6 @@ test "plain registered project identities validate before both reload routes and
     try t.expectError(error.UnknownTheme, no_package_palettes.registry.select("plain-choice"));
     try t.expectEqual(@as(usize, 0), Probe.count);
 
-
     // A valid reload subsequently restores the held row and commits all
     // staged generations rather than leaving the failed edits half-applied.
     try Fixture.registry(a, tmp.dir, &.{ held_row, other_row });
