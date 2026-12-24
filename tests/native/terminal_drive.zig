@@ -75,7 +75,10 @@ const owned_tree_escape_tape = [_]Stage{
     .{ .keys = "/tree\r" },
     .{ .wait_for = .{ .saw = "[4/4] default Filter:" }, .keys = "\x1b[A" },
     .{ .wait_for = .{ .saw = "[3/4] default Filter:" }, .keys = "\x1b[B" },
-    .{ .wait_for = .{ .saw = "[4/4] default Filter:" }, .keys = owned_tree_escape_query },
+    // The following focus-restoration keeper preserves the actual selected
+    // original through the query, so deliberately start from m2 for this
+    // independent parent-fold and Escape witness.
+    .{ .wait_for = .{ .saw = "[4/4] default Filter:" }, .keys = "\x1b[A\x1b[A" ++ owned_tree_escape_query },
     .{ .wait_for = .{ .saw = "[1/2] default Filter: " ++ owned_tree_escape_query }, .keys = "\x1b[1;5D" },
     .{ .wait_for = .{ .saw = "[1/1] default Filter: " ++ owned_tree_escape_query }, .keys = "\x1b[200~/quit\nignored paste\x1b[201~" },
     .{ .wait_for = .{ .saw = "[1/1] default Filter: " ++ owned_tree_escape_query }, .keys = "\x1b" },
@@ -84,7 +87,7 @@ const owned_tree_escape_tape = [_]Stage{
     .{ .wait_for = .{ .saw = "[2/4] default Filter:" }, .keys = "\x1b" },
     .{ .wait_for = .prompt, .keys = "/tree\r" },
     .{ .wait_for = .{ .saw = "[4/4] default Filter:" }, .keys = owned_tree_escape_query },
-    .{ .wait_for = .{ .saw = "[1/2] default Filter: " ++ owned_tree_escape_query }, .keys = "\x03" },
+    .{ .wait_for = .{ .saw = "[2/2] default Filter: " ++ owned_tree_escape_query }, .keys = "\x03" },
     .{ .wait_for = .prompt, .keys = "/quit\r" },
 };
 

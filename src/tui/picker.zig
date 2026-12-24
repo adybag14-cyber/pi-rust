@@ -1769,6 +1769,93 @@ pub fn summaryReopenInitial(layout: Layout, original: usize) usize {
     return 0;
 }
 
+test "owned tree filter and query transitions retain original through empty and unfold" {
+    const t = std.testing;
+    const labels = [_][]const u8{ "common root", "common parent", "common @ child", "common ~ tip", "common peer", "common @ last" };
+    var nodes = [_]Node{
+        .{ .parent = null, .end = 4, .user_turn = true },
+        .{ .parent = 0, .end = 4 },
+        .{ .parent = 1, .end = 4, .user_turn = true, .labeled = true },
+        .{ .parent = 2, .end = 4 },
+        .{ .parent = null, .end = 6, .user_turn = true },
+        .{ .parent = 4, .end = 6, .labeled = true },
+    };
+    var matches: [labels.len]usize = undefined;
+    var projected: [labels.len]bool = @splat(false);
+    var menu: Menu = .{
+        .labels = &labels,
+        .matches = &matches,
+        .tree = &nodes,
+        .projected_folds = &projected,
+        .mode = .default,
+        .configured_tree = true,
+        .direct_tree_filter_toggles = true,
+        .owned_tree_all_toggle = true,
+    };
+    menu.filter();
+    menu.pos = 3; // actual tip, whose nearest user ancestor is original 2
+    menu.query[0] = '~';
+    menu.changeQueryLength(1);
+    try t.expectEqualSlices(usize, &.{3}, menu.matches[0..menu.count]);
+    try t.expect(menu.treeShortcut(.@"ctrl+u"));
+    try t.expectEqual(@as(usize, 0), menu.count);
+    try t.expectEqual(@as(?usize, 3), menu.owned_tree_original);
+    menu.changeQueryLength(0);
+    try t.expectEqualSlices(usize, &.{ 0, 2, 4 }, menu.matches[0..menu.count]);
+    try t.expectEqual(@as(usize, 2), menu.matches[menu.pos]);
+    try t.expect(menu.treeShortcut(.@"ctrl+d"));
+    try t.expectEqual(@as(usize, 2), menu.matches[menu.pos]);
+
+    menu.pos = 0; // hidden root has no labeled ancestor; use last visible
+    try t.expect(menu.treeShortcut(.@"ctrl+l"));
+    try t.expectEqualSlices(usize, &.{ 2, 5 }, menu.matches[0..menu.count]);
+    try t.expectEqual(@as(usize, 5), menu.matches[menu.pos]);
+    try t.expect(menu.treeShortcut(.@"ctrl+l"));
+    try t.expectEqual(@as(usize, 5), menu.matches[menu.pos]);
+
+    menu.pos = 0;
+    menu.query[0] = '@';
+    menu.changeQueryLength(1);
+    try t.expectEqual(@as(usize, 5), menu.matches[menu.pos]);
+    menu.query[1] = 'z';
+    menu.changeQueryLength(2);
+    try t.expectEqual(@as(usize, 0), menu.count);
+    try t.expectEqual(@as(?usize, 5), menu.owned_tree_original);
+    menu.changeQueryLength(1);
+    try t.expectEqual(@as(usize, 5), menu.matches[menu.pos]);
+    menu.changeQueryLength(0);
+    try t.expectEqual(@as(usize, 5), menu.matches[menu.pos]);
+
+    for ([_]Key{ .@"ctrl+a", .@"ctrl+o", .@"ctrl+shift+o" }) |key| {
+        nodes[0].folded = true;
+        menu.filter();
+        menu.pos = 0;
+        try t.expectEqualSlices(usize, &.{ 0, 4, 5 }, menu.matches[0..menu.count]);
+        try t.expect(menu.treeShortcut(key));
+        try t.expectEqualSlices(usize, &.{ 0, 1, 2, 3, 4, 5 }, menu.matches[0..menu.count]);
+        try t.expectEqual(@as(usize, 0), menu.matches[menu.pos]);
+        try t.expect(!nodes[0].folded);
+    }
+    nodes[0].folded = true;
+    menu.filter();
+    menu.pos = 0;
+    @memcpy(menu.query[0..6], "common");
+    menu.changeQueryLength(6);
+    try t.expect(!nodes[0].folded);
+    try t.expectEqual(@as(usize, 6), menu.count);
+    projected[0] = true;
+    menu.filter();
+    try t.expectEqual(@as(usize, 3), menu.count);
+    menu.query[6] = 'x';
+    menu.changeQueryLength(7);
+    try t.expectEqual(@as(usize, 0), menu.count);
+    try t.expectEqual(@as(?usize, 0), menu.owned_tree_original);
+    try t.expect(!projected[0]);
+    try t.expect(menu.clearTreeQueryForCancel());
+    try t.expectEqual(@as(usize, 6), menu.count);
+    try t.expectEqual(@as(usize, 0), menu.matches[menu.pos]);
+}
+
 test "summary modal reopen anchors visible originals nearest ancestor or last visible fallback" {
     const t = std.testing;
     var nodes = [_]Node{

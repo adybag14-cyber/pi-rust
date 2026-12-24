@@ -150,6 +150,7 @@ pub const cases = .{
     .{ "test_offline_injected_tree_summary_restore_failure_fatal", restoreFailureFatal },
     .{ "test_offline_injected_tree_summary_factory_fresh_retries", factoryTerminal },
     .{ "test_owned_tree_standalone_escape_clears_query_then_closes", ownedTreeEscape },
+    .{ "test_owned_tree_live_filter_focus_and_fold_reset", ownedTreeLiveFocus },
 };
 
 fn realTerminalDispatch(ctx: *Case) !void {
@@ -636,6 +637,77 @@ fn ownedTreeEscape(ctx: *Case) !void {
         try std.testing.expectEqualStrings(source, try ctx.read(archive));
         try std.testing.expectEqual(before_files, (try ctx.sessionFiles()).len);
     }
+}
+
+fn ownedTreeLiveFocus(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    const archive = "owned-tree-live-focus.jsonl";
+    const source =
+        \\{"type":"header","id":"fictional-tree-live-focus","cwd":".","tipId":"m4","next_seq":7}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"fixture-common root"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"fixture-common parent"}
+        \\{"type":"message","id":"m3","parentId":"m2","role":"user","content":"fixture-common @ chosen","piZigLabel":"first-label"}
+        \\{"type":"message","id":"m4","parentId":"m3","role":"assistant","content":"fixture-common ~ active tip"}
+        \\{"type":"message","id":"m5","parentId":null,"role":"user","content":"fixture-common other root"}
+        \\{"type":"message","id":"m6","parentId":"m5","role":"assistant","content":"fixture-common @ fallback","piZigLabel":"last-label"}
+        \\
+    ;
+    try ctx.write(archive, source);
+    try ctx.answers(&.{});
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const before_files = (try ctx.sessionFiles()).len;
+    const home = "\x1b[H";
+    const fold = "\x1b[1;5D";
+    const result = try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--no-tools", "--no-mcp" },
+        .timeout_ms = 20_000,
+        .report_timeout_state = true,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[4/6] default Filter:" }, .keys = "~" },
+            .{ .wait_for = .{ .saw = "[1/1] default Filter: ~" }, .keys = "\x15" },
+            .{ .wait_for = .{ .saw = "[0/0] users Filter: ~" }, .keys = "\x7f" },
+            // m4 was hidden by both the mode and query. Clearing that
+            // query must take its nearest visible parent m3, not m5/last.
+            .{ .wait_for = .{ .saw = "[2/3] users Filter:" }, .keys = "\x04" },
+            .{ .wait_for = .{ .saw = "[3/6] default Filter:" }, .keys = home },
+            .{ .wait_for = .{ .saw = "[1/6] default Filter:" }, .keys = "\x0c" },
+            // m1 has no labeled ancestor. Its fallback is m6, not m3.
+            .{ .wait_for = .{ .saw = "[2/2] labeled Filter:" }, .keys = "\x0c" },
+            .{ .wait_for = .{ .saw = "[6/6] default Filter:" }, .keys = home ++ "@" },
+            .{ .wait_for = .{ .saw = "[2/2] default Filter: @" }, .keys = "z" },
+            .{ .wait_for = .{ .saw = "[0/0] default Filter: @z" }, .keys = "\x7f" },
+            .{ .wait_for = .{ .saw = "[2/2] default Filter: @" }, .keys = "\x7f" },
+            .{ .wait_for = .{ .saw = "[6/6] default Filter:" }, .keys = home },
+            .{ .wait_for = .{ .saw = "[1/6] default Filter:" }, .keys = fold },
+            .{ .wait_for = .{ .saw = "[1/3] default Filter:" }, .keys = "\x01" },
+            // All and both cycles unfold the actual original topology.
+            .{ .wait_for = .{ .saw = "[1/6] all Filter:" }, .keys = fold },
+            .{ .wait_for = .{ .saw = "[1/3] all Filter:" }, .keys = "\x0f" },
+            .{ .wait_for = .{ .saw = "[1/6] default Filter:" }, .keys = fold },
+            .{ .wait_for = .{ .saw = "[1/3] default Filter:" }, .keys = "\x1b[111;6u" },
+            .{ .wait_for = .{ .saw = "[1/6] all Filter:" }, .keys = fold },
+            .{ .wait_for = .{ .saw = "[1/3] all Filter:" }, .keys = "fixture-common" },
+            // Typing clears raw folds. Folding within the query produces
+            // a projected fold, which must also clear on an empty edit.
+            .{ .wait_for = .{ .saw = "[1/6] all Filter: fixture-common" }, .keys = fold },
+            .{ .wait_for = .{ .saw = "[1/3] all Filter: fixture-common" }, .keys = "x" },
+            .{ .wait_for = .{ .saw = "[0/0] all Filter: fixture-commonx" }, .keys = "\x7f" },
+            .{ .wait_for = .{ .saw = "[1/6] all Filter: fixture-common" }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = "/session\r" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    });
+    if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+    try Case.contains(result.output, "session id=fictional-tree-live-focus");
+    try Case.contains(result.output, "tip=m4");
+    try Case.absent(result.output, "Branch selected");
+    try Case.absent(result.output, "Turn failed:");
+    try std.testing.expectEqualStrings(source, try ctx.read(archive));
+    try std.testing.expectEqual(before_files, (try ctx.sessionFiles()).len);
 }
 
 const SlashContext = pi.coding_agent.slash.SlashContext;
