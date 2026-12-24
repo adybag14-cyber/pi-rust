@@ -3784,9 +3784,14 @@ test "trusted autoload-false package delta only subtracts retained typed persona
         threadlocal var deny = false;
         threadlocal var deny_packages = false;
         threadlocal var package_attempts: usize = 0;
+        threadlocal var unselected_attempts: usize = 0;
 
         fn blocked(path: []const u8) bool {
             const leaf = std.fs.path.basename(path);
+            if (eq(leaf, "delta-unselected.md")) {
+                unselected_attempts += 1;
+                return true;
+            }
             if (eq(leaf, "shared") or eq(leaf, "unregistered") or eq(leaf, "package.json") or
                 std.mem.startsWith(u8, leaf, "delta-"))
             {
@@ -3810,6 +3815,7 @@ test "trusted autoload-false package delta only subtracts retained typed persona
             deny = block;
             deny_packages = false;
             package_attempts = 0;
+            unselected_attempts = 0;
             stats = .{ 0, 0, 0 };
             opens = .{ 0, 0, 0 };
         }
@@ -3840,6 +3846,7 @@ test "trusted autoload-false package delta only subtracts retained typed persona
         fn expectNone() !void {
             try t.expectEqual([3]usize{ 0, 0, 0 }, stats);
             try t.expectEqual([3]usize{ 0, 0, 0 }, opens);
+            try t.expectEqual(@as(usize, 0), unselected_attempts);
         }
     };
 
@@ -3851,9 +3858,10 @@ test "trusted autoload-false package delta only subtracts retained typed persona
     try Fixture.write(tmp.dir, "shared/prompts/delta-keep.md", "kept fictional prompt");
     try Fixture.write(tmp.dir, "shared/prompts/delta-drop.md", "otherwise admitted prompt");
     try Fixture.write(tmp.dir, "shared/prompts/delta-registry-denied.md", "Owner-disabled fictional prompt.");
+    try Fixture.write(tmp.dir, "shared/prompts/delta-unselected.md", "Never selected by the fictional personal profile.");
     const manifest =
         "{\"name\":\"delta-fixture\",\"pi\":{\"skills\":[\"skills/delta-keep-skill.md\",\"./skills/delta-drop-skill.md\"]," ++
-        "\"prompts\":[\"prompts/delta-keep.md\",\"prompts/delta-drop.md\",\"prompts/delta-registry-denied.md\"]}}";
+        "\"prompts\":[\"prompts/delta-keep.md\",\"prompts/delta-drop.md\",\"prompts/delta-registry-denied.md\",\"prompts/delta-unselected.md\"]}}";
     try Fixture.write(tmp.dir, "shared/package.json", manifest);
     const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
     const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
@@ -3941,6 +3949,30 @@ test "trusted autoload-false package delta only subtracts retained typed persona
     }
     opts.no_skills = false;
 
+    // Bounded bang exclusions are active only on an exact retained typed
+    // personal member under the same trusted held project opt-in.
+    const bang_delta = try Fixture.settings(a, shared, &.{"!./skills/delta-drop-skill.md"}, &.{ "!prompts/delta-drop.md", "-prompts/delta-registry-denied.md" });
+    try Fixture.write(tmp.dir, project_settings, bang_delta);
+    for ([_]bool{ false, true }) |trusted| {
+        Probe.begin(false);
+        opts.trusted = trusted;
+        opts.project_package_member_filters = !trusted;
+        var inert = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+        defer inert.deinit();
+        try Fixture.check(a, &inert, false);
+        try t.expectEqual([3]usize{ 1, 1, 0 }, Probe.opens);
+        try t.expectEqual(@as(usize, 0), Probe.unselected_attempts);
+    }
+    opts.project_package_member_filters = true;
+    for ([_][]const u8{ identity, shared }) |spelling| {
+        try Fixture.write(tmp.dir, project_settings, try Fixture.settings(a, spelling, &.{"!skills/delta-drop-skill.md"}, &.{ "-prompts/delta-registry-denied.md", "!./prompts/delta-drop.md" }));
+        Probe.begin(true);
+        var narrowed = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+        defer narrowed.deinit();
+        try Fixture.check(a, &narrowed, true);
+        try Probe.expectNone();
+    }
+
     // Unlike a positive member list, omitted and empty delta lists do nothing.
     try Fixture.write(tmp.dir, project_settings, try Fixture.settings(a, shared, null, &.{}));
     Probe.begin(false);
@@ -3953,7 +3985,11 @@ test "trusted autoload-false package delta only subtracts retained typed persona
 
     const invalid = try Fixture.settings(a, identity, null, &.{"+prompts/delta-drop.md"});
     const raw_invalid = try Fixture.settings(a, shared, null, &.{"+prompts/delta-drop.md"});
-    const raw_bang = try Fixture.settings(a, shared, null, &.{"!prompts/delta-drop.md"});
+    const raw_bang = try Fixture.settings(a, shared, null, &.{"!prompts/delta-unselected.md"});
+    const malformed_bang = try Fixture.settings(a, shared, null, &.{"!prompts/*.md"});
+    const bang_duplicate = try Fixture.settings(a, shared, null, &.{ "!prompts/delta-drop.md", "-./prompts/delta-drop.md" });
+    const bang_duplicate_reverse = try Fixture.settings(a, shared, &.{ "-skills/delta-drop-skill.md", "!./skills/delta-drop-skill.md" }, null);
+    const bang_unknown = try Fixture.settings(a, unregistered, null, &.{"!prompts/delta-drop.md"});
     const raw_unknown = try Fixture.settings(a, unregistered, null, &.{"-prompts/delta-drop.md"});
     const relative = try Fixture.settings(a, "../shared", null, &.{"-prompts/delta-drop.md"});
     const Duplicate = struct { source: []const u8, autoload: bool = false, prompts: []const []const u8 };
@@ -3967,6 +4003,10 @@ test "trusted autoload-false package delta only subtracts retained typed persona
         .{ .settings = unrelated, .reason = error.UnboundPersonalPackageDelta },
         .{ .settings = raw_invalid, .reason = error.InvalidPackagePromptFilter },
         .{ .settings = raw_bang, .reason = error.InvalidPackagePromptFilter },
+        .{ .settings = malformed_bang, .reason = error.InvalidPackagePromptPath },
+        .{ .settings = bang_duplicate, .reason = error.DuplicatePackagePromptPath },
+        .{ .settings = bang_duplicate_reverse, .reason = error.DuplicatePackageSkillPath },
+        .{ .settings = bang_unknown, .reason = error.UnboundPersonalPackageDelta },
         .{ .settings = raw_unknown, .reason = error.UnboundPersonalPackageDelta },
         .{ .settings = relative, .reason = error.UnsupportedProjectPackageMemberSource },
         .{ .settings = duplicate, .reason = error.DuplicateProjectPackageMemberSource },
@@ -3981,42 +4021,58 @@ test "trusted autoload-false package delta only subtracts retained typed persona
     }
 
     // A registered personal row withheld by owner policy stays unavailable.
-    try Fixture.write(tmp.dir, project_settings, raw_delta);
     try Fixture.write(tmp.dir, "profile/settings.json", "{\"packages\":[]}");
-    Probe.begin(true);
-    Probe.deny_packages = true;
-    try t.expectError(error.UnboundPersonalPackageDelta, Snapshot.load(t.allocator, io, cwd, profile, opts));
-    try Probe.expectNone();
-    try t.expectEqual(@as(usize, 0), Probe.package_attempts);
-    try Fixture.check(a, &current, true);
+    for ([_][]const u8{ raw_delta, bang_delta }) |policy| {
+        try Fixture.write(tmp.dir, project_settings, policy);
+        Probe.begin(true);
+        Probe.deny_packages = true;
+        try t.expectError(error.UnboundPersonalPackageDelta, Snapshot.load(t.allocator, io, cwd, profile, opts));
+        try Probe.expectNone();
+        try t.expectEqual(@as(usize, 0), Probe.package_attempts);
+        try Fixture.check(a, &current, true);
+    }
     try Fixture.write(tmp.dir, "profile/settings.json", profile_policy);
 
     // A still-admitted sibling keeps validation of the original manifest.
     try Fixture.write(tmp.dir, "shared/package.json", "{\"name\":\"changed-fixture\",\"pi\":{}}");
-    Probe.begin(true);
-    try t.expectError(error.PackageNameChanged, Snapshot.load(t.allocator, io, cwd, profile, opts));
-    try Probe.expectNone();
-    try Fixture.check(a, &current, true);
+    for ([_][]const u8{ raw_delta, bang_delta }) |policy| {
+        try Fixture.write(tmp.dir, project_settings, policy);
+        Probe.begin(true);
+        try t.expectError(error.PackageNameChanged, Snapshot.load(t.allocator, io, cwd, profile, opts));
+        try Probe.expectNone();
+        try Fixture.check(a, &current, true);
+    }
     try Fixture.write(tmp.dir, "shared/package.json", manifest);
 
-    // The delta must never cause a new legacy/null expansion.
+    // The delta must never cause a new legacy/null expansion. Bang needs
+    // the owner typed proof before even the package root or manifest.
     try Fixture.write(tmp.dir, "profile/settings.json", "{}");
+    Probe.begin(true);
+    Probe.deny_packages = true;
+    try t.expectError(error.ProjectPackageDeltaRequiresTypedMembers, Snapshot.load(t.allocator, io, cwd, profile, opts));
+    try Probe.expectNone();
+    try t.expectEqual(@as(usize, 0), Probe.package_attempts);
+    try Fixture.write(tmp.dir, project_settings, raw_delta);
     Probe.begin(true);
     try t.expectError(error.ProjectPackageDeltaRequiresTypedMembers, Snapshot.load(t.allocator, io, cwd, profile, opts));
     try Probe.expectNone();
     try Fixture.write(tmp.dir, "profile/settings.json", profile_policy);
+    try Fixture.write(tmp.dir, project_settings, bang_delta);
 
     // A disabled installed winner still shadows the whole personal row.
     var shadow = row;
     shadow.skills_enabled = false;
     shadow.prompts_enabled = false;
     try Fixture.write(tmp.dir, "work/.pi/packages.json", try std.json.Stringify.valueAlloc(a, [_]packages.Package{shadow}, .{}));
-    Probe.begin(true);
-    Probe.deny_packages = true;
-    try t.expectError(error.UnsupportedProjectPackageMemberField, Snapshot.load(t.allocator, io, cwd, profile, opts));
-    try Probe.expectNone();
-    try t.expectEqual(@as(usize, 0), Probe.package_attempts);
-    try Fixture.check(a, &current, true);
+    for ([_][]const u8{ raw_delta, bang_delta }) |policy| {
+        try Fixture.write(tmp.dir, project_settings, policy);
+        Probe.begin(true);
+        Probe.deny_packages = true;
+        try t.expectError(error.UnsupportedProjectPackageMemberField, Snapshot.load(t.allocator, io, cwd, profile, opts));
+        try Probe.expectNone();
+        try t.expectEqual(@as(usize, 0), Probe.package_attempts);
+        try Fixture.check(a, &current, true);
+    }
 
     // Remove the synthetic shadow and recover the same retained typed rule.
     try Fixture.write(tmp.dir, "work/.pi/packages.json", "[]");
@@ -4028,7 +4084,7 @@ test "trusted autoload-false package delta only subtracts retained typed persona
     try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, "profile/packages.json", a, .limited(16 * 1024)));
     try t.expectEqualStrings(profile_policy, try tmp.dir.readFileAlloc(plain, "profile/settings.json", a, .limited(16 * 1024)));
     try t.expectEqualStrings("[]", try tmp.dir.readFileAlloc(plain, "work/.pi/packages.json", a, .limited(16 * 1024)));
-    try t.expectEqualStrings(raw_delta, try tmp.dir.readFileAlloc(plain, project_settings, a, .limited(16 * 1024)));
+    try t.expectEqualStrings(bang_delta, try tmp.dir.readFileAlloc(plain, project_settings, a, .limited(16 * 1024)));
 }
 
 test "held explicit prompt leaf uses its exact byte cap without widening the shared ordinary reader" {
