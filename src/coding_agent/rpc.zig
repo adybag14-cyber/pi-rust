@@ -1600,7 +1600,14 @@ pub const Server = struct {
             return req.ok(.{ .path = path, .version = @as(usize, 3), .activeBranchOnly = true });
         }
         if (eq(cmd, "export_html")) {
-            const requested = if (obj.object.contains("outputPath")) try str(obj, "outputPath") else null;
+            const requested: ?[]const u8 = if (obj.object.get("outputPath")) |value|
+                if (value == .string and value.string.len == 0 and self.store.exists and
+                    self.store.path != null and !sess.dirty and !obj.object.contains("entryId"))
+                    null
+                else
+                    try str(obj, "outputPath")
+            else
+                null;
             const omit_hidden = if (obj.object.get("omitHiddenCustom")) |value| switch (value) {
                 .bool => value.bool,
                 else => return error.ExpectedBoolean,

@@ -2192,6 +2192,222 @@ test "installed project exact member subtraction precedes reads and reload commi
     try t.expectEqualStrings("\x1b[38;5;77m", themes.registry.get().accent);
 }
 
+test "held project skill marker parent subtraction denies only its listed leaf across reload" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    const resources = @import("resources.zig");
+    const packages = @import("packages.zig");
+    tui_render.setSilent(true);
+    defer tui_render.setSilent(false);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const bundle = "m04-listed-marker-parent";
+    const root = "work/.pi/" ++ bundle;
+    const review = "skills/review/SKILL.md";
+    const extra = "skills/review-extra/SKILL.md";
+    const nested = "skills/review/examples/SKILL.md";
+    const ordinary = "skills/review/ordinary.md";
+    const policy_path = "work/.pi/settings.json";
+    const Selector = struct { source: []const u8, skills: []const []const u8 };
+    const Fixture = struct {
+        fn write(dir: Io.Dir, path: []const u8, data: []const u8) !void {
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = data });
+        }
+
+        fn policy(alloc: std.mem.Allocator, dir: Io.Dir, members: []const []const u8) !void {
+            const raw = try std.json.Stringify.valueAlloc(alloc, .{ .packages = [_]Selector{.{ .source = "./" ++ bundle, .skills = members }} }, .{});
+            try write(dir, policy_path, raw);
+        }
+
+        fn hasBody(alloc: std.mem.Allocator, snap: *const resources.Snapshot, command: []const u8, expected: []const u8) !void {
+            const expanded = (try snap.expand(alloc, command, "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expect(std.mem.indexOf(u8, expanded, expected) != null);
+        }
+
+        fn absent(snap: *const resources.Snapshot, command: []const u8) !void {
+            try t.expectError(error.UnknownSkill, snap.expand(t.allocator, command, "offline", "fixture"));
+            for (snap.commands) |item| try t.expect(!std.mem.eql(u8, item.name, command[1..]));
+        }
+
+        fn survivors(alloc: std.mem.Allocator, snap: *const resources.Snapshot) !void {
+            try absent(snap, "/skill:listed-review");
+            try hasBody(alloc, snap, "/skill:listed-extra", "Fictional sibling skill.");
+            try hasBody(alloc, snap, "/skill:listed-nested", "Fictional nested skill.");
+            try hasBody(alloc, snap, "/skill:listed-ordinary", "Fictional ordinary Markdown.");
+        }
+    };
+    const Probe = struct {
+        threadlocal var review_dir: ?Io.Dir = null;
+        threadlocal var review_marker: usize = 0;
+        threadlocal var total: usize = 0;
+        threadlocal var block_all = false;
+        threadlocal var block_marker = false;
+
+        fn reset(all: bool, marker: bool) void {
+            review_dir = null;
+            review_marker = 0;
+            total = 0;
+            block_all = all;
+            block_marker = marker;
+        }
+
+        fn packageProbe(path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            if (std.mem.eql(u8, leaf, bundle) or std.mem.eql(u8, leaf, "package.json") or
+                std.mem.eql(u8, leaf, "SKILL.md") or std.mem.eql(u8, leaf, "ordinary.md"))
+            {
+                total += 1;
+                return block_all;
+            }
+            return false;
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (packageProbe(path)) return error.AccessDenied;
+            const opened = try t.io.vtable.dirOpenDir(userdata, dir, path, flags);
+            // A closed directory handle may be reused by another directory.
+            if (review_dir) |prior| if (prior.handle == opened.handle) {
+                review_dir = null;
+            };
+            if (std.mem.eql(u8, std.fs.path.basename(path), "review")) review_dir = opened;
+            return opened;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (packageProbe(path)) return error.AccessDenied;
+            if (std.mem.eql(u8, path, "SKILL.md")) {
+                if (review_dir) |held| if (held.handle == dir.handle) {
+                    review_marker += 1;
+                    if (block_marker) return error.AccessDenied;
+                };
+            }
+            // The held member reader must stat the actual leaf before open;
+            // leave its real platform-specific file backend unchanged.
+            return t.io.vtable.dirStatFile(userdata, dir, path, flags);
+        }
+    };
+    try tmp.dir.createDirPath(plain, root ++ "/skills/review/examples");
+    try tmp.dir.createDirPath(plain, root ++ "/skills/review-extra");
+    try tmp.dir.createDirPath(plain, "profile");
+    const positives = [_][]const u8{ review, extra, nested, ordinary };
+    const manifest = try std.json.Stringify.valueAlloc(a, .{ .name = "listed-marker-parent", .pi = .{ .skills = positives } }, .{});
+    try Fixture.write(tmp.dir, root ++ "/package.json", manifest);
+    try Fixture.write(tmp.dir, root ++ "/" ++ review, "---\nname: listed-review\n---\nFictional original marker.");
+    try Fixture.write(tmp.dir, root ++ "/" ++ extra, "---\nname: listed-extra\n---\nFictional sibling skill.");
+    try Fixture.write(tmp.dir, root ++ "/" ++ nested, "---\nname: listed-nested\n---\nFictional nested skill.");
+    try Fixture.write(tmp.dir, root ++ "/" ++ ordinary, "---\nname: listed-ordinary\n---\nFictional ordinary Markdown.");
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const row: packages.Package = .{ .name = "listed-marker-parent", .path = try tmp.dir.realPathFileAlloc(plain, root, a) };
+    const registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{row}, .{ .emit_null_optional_fields = false });
+    try Fixture.write(tmp.dir, "work/.pi/packages.json", registry);
+    try Fixture.policy(a, tmp.dir, &positives);
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "First fictional parent system.");
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenDir = Probe.openDir;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    Probe.reset(false, false);
+    defer Probe.reset(false, false);
+    const opts: resources.Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .no_prompt_templates = true,
+        .project_package_member_filters = true,
+        .no_default_append_system_prompt = true,
+    };
+    var snapshot = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+    defer snapshot.deinit();
+    try Fixture.hasBody(a, &snapshot, "/skill:listed-review", "Fictional original marker.");
+    try t.expect(Probe.review_marker > 0 and Probe.total > 0);
+    const retained = [_][]const u8{ review, extra, nested, ordinary, "-skills/review" };
+    const reversed = [_][]const u8{ "-./skills/review", review, extra, nested, ordinary };
+    try Fixture.write(tmp.dir, root ++ "/" ++ review, "\xff");
+    try Fixture.policy(a, tmp.dir, &retained);
+    Probe.reset(false, true);
+    {
+        var startup = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+        defer startup.deinit();
+        try Fixture.survivors(a, &startup);
+        try t.expect(Probe.total > 0);
+        try t.expectEqual(@as(usize, 0), Probe.review_marker);
+    }
+    var sess = try session_mod.Session.init(gpa, "listed-marker-parent-reload", cwd);
+    defer sess.deinit();
+    var model: ?[]const u8 = null;
+    var provider: ?[]const u8 = null;
+    var model_owned = false;
+    var owned_system: ?[]u8 = try snapshot.systemPrompt(gpa, null);
+    defer if (owned_system) |value| gpa.free(value);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snapshot.context_prompt);
+    defer if (owned_context) |value| gpa.free(value);
+    var cfg = @import("../agent/loop.zig").AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var live: LiveState = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snapshot,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &model,
+        .model_display_owned = &model_owned,
+    };
+    const ctx: SlashContext = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .sess = &sess,
+        .session_dir = null,
+        .agent_dir = profile,
+        .model = &model,
+        .provider = &provider,
+        .settings_text = "",
+        .live = &live,
+    };
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "Fresh fictional parent system.");
+    for ([_][]const []const u8{ &retained, &reversed }) |members| {
+        try Fixture.policy(a, tmp.dir, members);
+        Probe.reset(false, true);
+        try t.expectEqual(.handled, try handle(ctx, "/reload"));
+        try Fixture.survivors(a, &snapshot);
+        try t.expect(Probe.total > 0);
+        try t.expectEqual(@as(usize, 0), Probe.review_marker);
+        try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Fresh fictional parent system.") != null);
+    }
+    const last = .{ .commands = snapshot.commands.ptr, .system = cfg.system_prompt.ptr, .context = cfg.context_prompt.ptr };
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "Next fictional parent system.");
+    const rejected = [_]struct { members: []const []const u8, failure: anyerror }{
+        .{ .members = &.{ review, "-skills/missing" }, .failure = error.InvalidPackageSkillFilter },
+        .{ .members = &.{ ordinary, nested, "-skills/review" }, .failure = error.InvalidPackageSkillFilter },
+        .{ .members = &.{ review, "-../skills/review" }, .failure = error.InvalidPackageSkillPath },
+        .{ .members = &.{ review, "-skills/review", "-" ++ review }, .failure = error.DuplicatePackageSkillPath },
+    };
+    for (rejected) |example| {
+        try Fixture.policy(a, tmp.dir, example.members);
+        Probe.reset(true, true);
+        try t.expectError(example.failure, handle(ctx, "/reload"));
+        try t.expectEqual(@as(usize, 0), Probe.total);
+        try t.expect(snapshot.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context);
+        try Fixture.survivors(a, &snapshot);
+    }
+    try Fixture.policy(a, tmp.dir, &.{ "-skills/review", review });
+    Probe.reset(true, true);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 0), Probe.total);
+    try Fixture.absent(&snapshot, "/skill:listed-review");
+    try Fixture.absent(&snapshot, "/skill:listed-extra");
+    try Fixture.absent(&snapshot, "/skill:listed-nested");
+    try Fixture.absent(&snapshot, "/skill:listed-ordinary");
+    try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Next fictional parent system.") != null);
+}
+
 test "plain registered project identities validate before both reload routes and keep last good" {
     const t = std.testing;
     const gpa = t.allocator;

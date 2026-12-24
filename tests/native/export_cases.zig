@@ -21,8 +21,10 @@ pub const cases = .{
     .{ "test_print_html_export_preflights_destination_and_protects_its_loaded_input", printPreflight },
     .{ "test_interactive_session_stats_and_export_auto_format", interactive },
     .{ "test_rpc_exports_recorded_cost_and_model_changes", rpcCost },
+    .{ "test_rpc_html_preserves_recorded_model_cost_and_partial_usage_without_mutation", rpcHtmlRecordedCost },
     .{ "test_rpc_html_exports_an_explicit_inactive_branch_without_selecting_it", rpcBranchHtml },
     .{ "test_rpc_html_export_omits_hidden_custom_only_under_the_existing_file_policy", rpcHtmlOmitHidden },
+    .{ "test_rpc_html_empty_output_matches_omission_only_for_clean_saved_current_session", rpcHtmlEmptyCurrent },
     .{ "test_rpc_jsonl_exports_inactive_ancestry_and_keeps_metadata_on_its_tip", rpcBranchJsonl },
     .{ "test_rpc_jsonl_can_omit_hidden_custom_rows_without_breaking_branch_links", rpcJsonlOmitHidden },
     .{ "test_cli_jsonl_export_omits_hidden_custom_only_when_explicitly_requested", cliJsonlOmitHidden },
@@ -365,6 +367,90 @@ fn rpcCost(ctx: *Case) !void {
     try ctx.expectJson(try std.json.Stringify.valueAlloc(ctx.a, cost, .{}), try field(try field(found.items[1], "usage"), "cost"));
 }
 
+fn rpcHtmlRecordedCost(ctx: *Case) !void {
+    const source = "owned-rpc-html-cost.jsonl";
+    const inferred = "pi-session-owned-rpc-html-cost.html";
+    const explicit = "owned-rpc-html-explicit.html";
+    const input =
+        \\{"type":"header","id":"owned-rpc-html-cost","cwd":".","tipId":"unreported"}
+        \\{"type":"message","id":"q1","role":"user","content":"fictional first question"}
+        \\{"type":"message","id":"reported","parentId":"q1","role":"assistant","provider":"fixture-first","model":"model-reported","content":"BILLED-RECEIPT-MARKER","usage":{"input":4,"output":3,"cacheRead":2,"cacheWrite":1,"totalTokens":10,"cost":{"input":0.125,"output":0.125,"cacheRead":0,"cacheWrite":0,"total":0.25,"totalFromProvider":true}}}
+        \\{"type":"message","id":"inactive","parentId":"q1","role":"assistant","provider":"fixture-inactive","model":"model-inactive","content":"INACTIVE-RECEIPT-MARKER","usage":{"input":9000,"output":999,"totalTokens":9999,"cost":{"input":5.5,"output":0,"cacheRead":0,"cacheWrite":0,"total":5.5,"totalFromProvider":true}}}
+        \\{"type":"message","id":"q2","parentId":"reported","role":"user","content":"fictional changed model question"}
+        \\{"type":"message","id":"estimated","parentId":"q2","role":"assistant","provider":"fixture-second","model":"model-estimated","content":"ESTIMATED-RECEIPT-MARKER","usage":{"input":8,"output":6,"cacheRead":4,"cacheWrite":2,"totalTokens":20,"cost":{"input":0.5,"output":0.25,"cacheRead":0,"cacheWrite":0,"total":0.75,"totalFromProvider":false,"estimateSource":"local"}}}
+        \\{"type":"message","id":"q3","parentId":"estimated","role":"user","content":"fictional unpriced question"}
+        \\{"type":"message","id":"unpriced","parentId":"q3","role":"assistant","provider":"fixture-second","model":"model-no-cost","content":"UNPRICED-RECEIPT-MARKER","usage":{"input":2,"output":5,"totalTokens":7}}
+        \\{"type":"message","id":"q4","parentId":"unpriced","role":"user","content":"fictional unreported question"}
+        \\{"type":"message","id":"unreported","parentId":"q4","role":"assistant","provider":"fixture-third","model":"model-no-usage","content":"MISSING-USAGE-MARKER"}
+        \\
+    ;
+    try ctx.write(source, input);
+    try ctx.answers(&.{});
+    const replies = try ctx.rpc(
+        \\{"type":"get_entries","id":"before"}
+        \\{"type":"export_html","id":"explicit","outputPath":"owned-rpc-html-explicit.html"}
+        \\{"type":"export_html","id":"inferred"}
+        \\{"type":"get_entries","id":"after"}
+        \\
+    , &.{ "--session", source, "--no-tools", "--no-mcp" });
+    try expect(replies.len == 4);
+    const initial = try Case.data(replies[0]);
+    try eql("unreported", try text(initial, "leafId"));
+    try expect(Case.jsonEqual(initial, try Case.data(replies[3])));
+    try ctx.expectJson("{\"type\":\"response\",\"id\":\"explicit\",\"command\":\"export_html\",\"success\":true,\"data\":{\"path\":\"" ++ explicit ++ "\"}}", replies[1]);
+    try ctx.expectJson("{\"type\":\"response\",\"id\":\"inferred\",\"command\":\"export_html\",\"success\":true,\"data\":{\"path\":\"" ++ inferred ++ "\"}}", replies[2]);
+
+    const document = try ctx.read(explicit);
+    try eql(document, try ctx.read(inferred));
+    try has(document, "<dt>Reported tokens</dt><dd>37 <small>partial</small>");
+    try has(document, "Usage available for 3 of 4 assistant replies.");
+    try has(document, "Active branch only");
+    for ([_][]const u8{ "INACTIVE-RECEIPT-MARKER", "fixture-inactive/model-inactive", "9999 total tokens", "USD 5.500000", "USD 0.000000" }) |absent_marker| try not(document, absent_marker);
+    try expect(std.mem.count(u8, document, "<div class=\"usage\">") == 3);
+    try expect(std.mem.count(u8, document, "Provider total USD ") == 1);
+    try expect(std.mem.count(u8, document, "Recorded estimate USD ") == 1);
+
+    // Locate each complete rendered entry independently, so a price or model
+    // printed on the wrong reply cannot satisfy a document-wide assertion.
+    const Article = struct {
+        fn forMarker(rendered: []const u8, content_marker: []const u8) ![]const u8 {
+            var sections = std.mem.splitSequence(u8, rendered, "<article ");
+            _ = sections.next();
+            var found: ?[]const u8 = null;
+            while (sections.next()) |section| {
+                const ending = std.mem.indexOf(u8, section, "</article>") orelse return error.TestUnexpectedResult;
+                const article = section[0..ending];
+                if (std.mem.indexOf(u8, article, content_marker) == null) continue;
+                try expect(found == null);
+                found = article;
+            }
+            return found orelse error.TestUnexpectedResult;
+        }
+    };
+    const billed = try Article.forMarker(document, "BILLED-RECEIPT-MARKER");
+    const estimated = try Article.forMarker(document, "ESTIMATED-RECEIPT-MARKER");
+    const unpriced = try Article.forMarker(document, "UNPRICED-RECEIPT-MARKER");
+    const unreported = try Article.forMarker(document, "MISSING-USAGE-MARKER");
+    try has(billed, "fixture-first/model-reported");
+    try has(billed, "4 input · 3 output · 2 cache read · 1 cache write · 10 total tokens");
+    try has(billed, "Provider total USD 0.250000");
+    try not(billed, "Recorded estimate USD");
+    try not(billed, "fixture-second/model-estimated");
+    try has(estimated, "fixture-second/model-estimated");
+    try has(estimated, "8 input · 6 output · 4 cache read · 2 cache write · 20 total tokens");
+    try has(estimated, "Recorded estimate USD 0.750000");
+    try not(estimated, "Provider total USD");
+    try not(estimated, "fixture-first/model-reported");
+    try has(unpriced, "fixture-second/model-no-cost");
+    try has(unpriced, "2 input · 5 output · 0 cache read · 0 cache write · 7 total tokens");
+    try not(unpriced, "USD ");
+    try has(unreported, "fixture-third/model-no-usage");
+    try not(unreported, "<div class=\"usage\">");
+    try not(unreported, "total tokens");
+    try not(unreported, "USD ");
+    try eql(input, try ctx.read(source));
+}
+
 fn rpcBranchHtml(ctx: *Case) !void {
     const source = "branch-export.jsonl";
     const input =
@@ -548,6 +634,104 @@ fn rpcHtmlOmitHidden(ctx: *Case) !void {
     try expect(held.len == 1 and !try Case.truth(held[0], "success"));
     try expect(!held[0].object.contains("data"));
     try eql(current, try ctx.read(inferred));
+    try eql(input, try ctx.read(source));
+}
+
+fn rpcHtmlEmptyCurrent(ctx: *Case) !void {
+    const source = "owned-empty-default.jsonl";
+    const inferred = "pi-session-owned-empty-default.html";
+    const input =
+        \\{"type":"header","id":"owned-empty-default","cwd":".","tipId":"active"}
+        \\{"type":"message","id":"q","role":"user","content":"fictional question"}
+        \\{"type":"message","id":"WITHHELD-EMPTY-ID","parentId":"q","role":"custom","display":false,"content":"WITHHELD-EMPTY-BODY","piZigLabel":"WITHHELD-EMPTY-LABEL"}
+        \\{"type":"message","id":"other","parentId":"q","role":"assistant","content":"inactive alternative"}
+        \\{"type":"message","id":"active","parentId":"WITHHELD-EMPTY-ID","role":"assistant","content":"active fictional answer"}
+        \\
+    ;
+    try ctx.write(source, input);
+    try ctx.answers(&.{});
+    const flags: []const []const u8 = &.{ "--session", source, "--no-tools", "--no-mcp" };
+    const omitted = try ctx.rpc(
+        \\{"type":"get_entries","id":"before"}
+        \\{"type":"export_html","id":"default","omitHiddenCustom":true}
+        \\{"type":"export_html","id":"occupied-default","omitHiddenCustom":true}
+        \\{"type":"export_html","id":"occupied-empty","outputPath":"","omitHiddenCustom":true}
+        \\{"type":"get_entries","id":"after"}
+        \\
+    , flags);
+    try expect(omitted.len == 5);
+    try ctx.expectJson("{\"type\":\"response\",\"id\":\"default\",\"command\":\"export_html\",\"success\":true,\"data\":{\"path\":\"" ++ inferred ++ "\"}}", omitted[1]);
+    try expect(!try Case.truth(omitted[2], "success") and !try Case.truth(omitted[3], "success"));
+    try eql("occupied-default", try text(omitted[2], "id"));
+    try eql("occupied-empty", try text(omitted[3], "id"));
+    try eql(try text(omitted[2], "error"), try text(omitted[3], "error"));
+    try expect(!omitted[2].object.contains("data") and !omitted[3].object.contains("data"));
+    const before = try Case.data(omitted[0]);
+    try eql("active", try text(before, "leafId"));
+    try expect(Case.jsonEqual(before, try Case.data(omitted[4])));
+    try eql(input, try ctx.read(source));
+    const document = try ctx.read(inferred);
+    try has(document, "active fictional answer");
+    try not(document, "inactive alternative");
+    try not(document, "WITHHELD-EMPTY-");
+    try not(document, "[hidden custom message]");
+
+    // Reset only the owned output fixture; the original source stays intact.
+    try ctx.dir.deleteFile(ctx.io, inferred);
+    try ctx.write("explicit-empty-control.html", "replace only this explicit output");
+    const empty = try ctx.rpc(
+        \\{"type":"get_entries","id":"before"}
+        \\{"type":"export_html","id":"default","outputPath":"","omitHiddenCustom":true}
+        \\{"type":"export_html","id":"whitespace","outputPath":" \t"}
+        \\{"type":"export_html","id":"null","outputPath":null}
+        \\{"type":"export_html","id":"number","outputPath":0}
+        \\{"type":"export_html","id":"branch-empty","entryId":"other","outputPath":""}
+        \\{"type":"export_html","id":"branch-omitted","entryId":"other"}
+        \\{"type":"export_html","id":"bad-flag","outputPath":"","omitHiddenCustom":null}
+        \\{"type":"export_html","id":"explicit","outputPath":"explicit-empty-control.html","omitHiddenCustom":true}
+        \\{"type":"get_entries","id":"after"}
+        \\
+    , flags);
+    try expect(empty.len == 10);
+    try expect(Case.jsonEqual(omitted[1], empty[1]));
+    for (empty[2..8], [_][]const u8{ "whitespace", "null", "number", "branch-empty", "branch-omitted", "bad-flag" }, [_][]const u8{ "ExpectedNonEmptyString", "ExpectedNonEmptyString", "ExpectedNonEmptyString", "ExpectedNonEmptyString", "BranchExportRequiresOutputPath", "ExpectedBoolean" }) |row, id, reason| {
+        try eql(id, try text(row, "id"));
+        try expect(!try Case.truth(row, "success"));
+        try eql(reason, try text(row, "error"));
+        try expect(!row.object.contains("data"));
+    }
+    try ctx.expectJson("{\"type\":\"response\",\"id\":\"explicit\",\"command\":\"export_html\",\"success\":true,\"data\":{\"path\":\"explicit-empty-control.html\"}}", empty[8]);
+    try expect(Case.jsonEqual(before, try Case.data(empty[0])));
+    try expect(Case.jsonEqual(before, try Case.data(empty[9])));
+    try eql(document, try ctx.read(inferred));
+    try eql(document, try ctx.read("explicit-empty-control.html"));
+    try eql(input, try ctx.read(source));
+
+    const pending = try ctx.rpc(
+        \\{"type":"set_session_name","id":"title","name":"fictional pending title"}
+        \\{"type":"get_state","id":"before"}
+        \\{"type":"export_html","id":"empty","outputPath":""}
+        \\{"type":"get_state","id":"after"}
+        \\
+    , &.{ "--no-tools", "--no-mcp" });
+    try expect(pending.len == 4 and try Case.truth(pending[0], "success"));
+    try expect(!try Case.truth(pending[2], "success"));
+    try eql("ExpectedNonEmptyString", try text(pending[2], "error"));
+    const pending_state = try Case.data(pending[1]);
+    try expect(Case.jsonEqual(pending_state, try Case.data(pending[3])));
+    const pending_full = try text(pending_state, "sessionFile");
+    const pending_relative = try std.fs.path.join(ctx.a, &.{ "sessions", std.fs.path.basename(pending_full) });
+    try eql(try ctx.path(pending_relative), pending_full);
+    try expect(!try ctx.exists(pending_relative));
+    const pending_default = try std.fmt.allocPrint(ctx.a, "pi-session-{s}.html", .{std.fs.path.stem(pending_full)});
+    try expect(!try ctx.exists(pending_default));
+    const volatile_export = try ctx.rpc(
+        \\{"type":"export_html","id":"empty","outputPath":""}
+        \\
+    , &.{ "--no-session", "--no-tools", "--no-mcp" });
+    try expect(volatile_export.len == 1 and !try Case.truth(volatile_export[0], "success"));
+    try eql("ExpectedNonEmptyString", try text(volatile_export[0], "error"));
+    try expect(!try ctx.exists("session.html"));
     try eql(input, try ctx.read(source));
 }
 

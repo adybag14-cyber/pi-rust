@@ -13,6 +13,7 @@ pub const cases = .{
     .{ "test_posix_fullscreen_copy_projects_only_safe_authored_assistant_text", fullscreenAuthoredClipboard },
     .{ "test_pi_branch_listing_and_selection_keep_siblings_out_of_context", selectPiBranch },
     .{ "test_fullscreen_fork_seeds_only_safe_owned_authored_draft_bytes", foregroundForkAuthoredDraft },
+    .{ "test_posix_owned_fork_bare_escape_cancels_filtered_row_without_mutation", forkBareEscapeFilteredCancel },
     .{ "test_branch_topology_matches_independent_walk_of_large_forest", forest },
     .{ "test_rpc_context_counts_match_active_messages_after_branch_selection", contextCounts },
     .{ "test_cli_bare_session_refuses_unrelated_basename_before_resume", bareSessionBasenameIdentity },
@@ -631,6 +632,70 @@ fn foregroundForkAuthoredDraft(ctx: *Case) !void {
     try Case.absent(cancel_result.output, "MockExhausted");
     try t.expectEqual(files.len, (try ctx.sessionFiles()).len);
     try t.expectEqualStrings(before, try ctx.read(cancelled));
+}
+
+fn forkBareEscapeFilteredCancel(ctx: *Case) !void {
+    if (comptime @import("builtin").os.tag != .linux and @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const terminal = @import("posix_pty.zig");
+    const t = std.testing;
+    const archive = "fork-escape-filtered-owner.jsonl";
+    const query = "FORK-ESC-CANCEL-4A7B";
+    const filter_receipt = "[1/1] Filter: " ++ query;
+    const profile = "{\"showHardwareCursor\":false}";
+    const source =
+        \\{ "type": "header", "id": "fork-escape-filtered-owner", "cwd": ".", "tipId": "active-reply", "next_seq": 5 }
+        \\{ "type": "message", "id": "old-user", "parentId": null, "role": "user", "content": "FORK-ESC-CANCEL-4A7B fictional older candidate" }
+        \\{ "type": "message", "id": "old-reply", "parentId": "old-user", "role": "assistant", "content": "fictional old reply" }
+        \\{ "type": "message", "id": "active-user", "parentId": "old-reply", "role": "user", "content": "fictional active question" }
+        \\{ "type": "message", "id": "active-reply", "parentId": "active-user", "role": "assistant", "content": "fictional active reply" }
+        \\
+    ;
+    try ctx.write(archive, source);
+    try ctx.write("agent/settings.json", profile);
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_HARDWARE_CURSOR", "0");
+    try ctx.env.put("PI_TUI_ESC_TIMEOUT", "35");
+    const before_files = (try ctx.sessionFiles()).len;
+    var network: Endpoint = undefined;
+    const url = try network.create(ctx, &.{});
+    defer network.destroy();
+    const result = try terminal.run(ctx, .{
+        .session = archive,
+        .fixture_url = url,
+        .flags = &.{ "--no-tools", "--no-mcp" },
+        .stages = &.{
+            .{ .keys = "/fork\r" },
+            // A complete CSI Down must still move the ordinary picker with
+            // the explicit timeout enabled. Require a fresh changed position.
+            .{ .wait_for = .{ .saw = "[1/2] Filter:" }, .keys = "\x1b[B" },
+            .{ .wait_for = .{ .saw = "[2/2] Filter:" }, .keys = query },
+            // The unique filtered older row is actually visible. A single
+            // Escape must finish without receiving a continuation byte.
+            .{ .wait_for = .{ .saw = filter_receipt }, .keys = "\x1b" },
+            // The existing POSIX prompt receipt requires fresh raw input,
+            // session status and the complete empty software caret. It cannot
+            // advance on the picker or on a prefabricated cancellation notice.
+            .{ .wait_for = .prompt, .keys = "/session\r" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+        .timeout_ms = 15_000,
+        .report_timeout_state = true,
+    });
+    try t.expect(result.term == .exited and result.term.exited == 0);
+    const opened = std.mem.indexOf(u8, result.output, "Fork before a user turn and edit its text") orelse return error.MissingFixture;
+    const initial = std.mem.indexOfPos(u8, result.output, opened, "[1/2] Filter:") orelse return error.MissingFixture;
+    const moved = std.mem.indexOfPos(u8, result.output, initial + "[1/2] Filter:".len, "[2/2] Filter:") orelse return error.MissingFixture;
+    const filtered = std.mem.indexOfPos(u8, result.output, moved + "[2/2] Filter:".len, filter_receipt) orelse return error.MissingFixture;
+    const info = std.mem.indexOfPos(u8, result.output, filtered + filter_receipt.len, "session id=fork-escape-filtered-owner ") orelse return error.MissingFixture;
+    try Case.contains(result.output[filtered + filter_receipt.len .. info], query ++ " fictional older candidate");
+    try Case.contains(result.output[info..], "messages=4 tip=active-reply");
+    try Case.absent(result.output, "Forked. Edit the literal draft");
+    try Case.absent(result.output, "Turn failed:");
+    try t.expectEqualStrings(source, try ctx.read(archive));
+    try t.expectEqualStrings(profile, try ctx.read("agent/settings.json"));
+    try t.expectEqual(before_files, (try ctx.sessionFiles()).len);
+    try t.expectEqual(@as(usize, 0), (try network.finish()).len);
 }
 
 fn forest(ctx: *Case) !void {
