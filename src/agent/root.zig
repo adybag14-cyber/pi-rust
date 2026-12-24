@@ -32,5 +32,6 @@ pub const SessionEntry = session.SessionEntry;
 test {
     _ = @import("normalization.zig");
     _ = @import("summary_model.zig");
+    _ = @import("summary_decode.zig");
     std.testing.refAllDecls(@This());
 }
