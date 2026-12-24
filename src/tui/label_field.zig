@@ -133,10 +133,19 @@ pub fn read(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, original: [
     return readWithPickerKeys(a, reader, io, width, original, null);
 }
 
-/// The ordinary owned tree may supply its existing explicit selection F-key
-/// aliases. This does not replace raw Enter/Ctrl+C/EOF, admit Escape timeout,
-/// change literal editing, or grant a general editor/application action.
+/// Existing selector aliases do not replace raw Enter/Ctrl+C/EOF, change
+/// literal editing, or grant a general editor/application action.
 pub fn readWithPickerKeys(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, original: []const u8, aliases: ?*const keymap.PickerMoveBindings) !Result {
+    return readField(a, reader, io, width, original, aliases, null);
+}
+
+/// Only an ordinary owned tree can pass its already admitted bounded Escape
+/// timeout. Shared rename and summary fields continue using read above.
+pub fn readOwnedTree(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, original: []const u8, aliases: *const keymap.PickerMoveBindings, escape_timeout_ms: ?u16) !Result {
+    return readField(a, reader, io, width, original, aliases, escape_timeout_ms);
+}
+
+fn readField(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, original: []const u8, aliases: ?*const keymap.PickerMoveBindings, escape_timeout_ms: ?u16) !Result {
     var field: Field = .{};
     if (original.len > 0 and (!validLabel(original) or containsLogin(original))) {
         // Never show or mutate an imported label this field cannot safely edit.
@@ -179,6 +188,15 @@ pub fn readWithPickerKeys(a: Allocator, reader: *Io.Reader, io: ?Io, width: usiz
             },
             0x08, 0x7f => if (field.at != 0) field.remove(grapheme.previous(field.buf[0..field.len], field.at), field.at),
             0x1b => {
+                if (escape_timeout_ms) |timeout| {
+                    if (io) |channel| switch (try @import("terminal.zig").waitOwnedForkEscapeByte(reader, channel, timeout)) {
+                        .expired => return cancelField(io),
+                        // A buffered or readable sequence (including a split
+                        // CSI or paste prefix) still belongs to the decoder.
+                        // Unavailable input must keep its old EOF/read result.
+                        .readable, .closed_or_unavailable => {},
+                    };
+                }
                 var shortcut: ?keymap.Key = null;
                 const action = editor.escape(reader, &shortcut) catch |err| switch (err) {
                     error.InvalidInput, error.InvalidPaste => {
