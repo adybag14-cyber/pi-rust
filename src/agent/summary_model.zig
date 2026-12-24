@@ -41,7 +41,7 @@ pub const ManualDriver = struct {
 
 // Mark the exact client entry boundary separately from the caller's attempt.
 // Cancellation before the worker takes this admission keeps not_invoked.
-const Admission = enum { ready, invoked, stopped };
+const Admission = enum(u8) { ready, invoked, stopped };
 
 const ManualRequest = struct {
     io: Io,
