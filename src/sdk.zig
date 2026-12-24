@@ -835,6 +835,7 @@ pub const PromptWithDeferredCustom = struct {
 const DeferredCustomStage = struct {
     gpa: Allocator,
     message: ?CustomMessage = null,
+    fifo: ?*DeferredCustomFifo = null,
     refused: ?anyerror = null,
     store_owner: ?*const agent.session.Store = null,
     destination_allocation: ?usize = null,
@@ -893,6 +894,55 @@ const DeferredCustomStage = struct {
         return self.store_owner == &owner.store and self.destination_allocation == destinationAllocation(owner) and
             self.stamp == owner.history_selection_stamp and
             std.mem.eql(u8, self.owner_id[0..self.owner_id_len], owner.store.session.id);
+    }
+};
+
+const DeferredCustomFifo = struct {
+    rows: [8]CustomMessage = undefined,
+    count: usize = 0,
+    content_bytes: usize = 0,
+
+    fn clear(self: *DeferredCustomFifo, gpa: Allocator) void {
+        for (self.rows[0..self.count]) |message| {
+            gpa.free(message.custom_type);
+            gpa.free(message.content);
+        }
+        self.count = 0;
+        self.content_bytes = 0;
+    }
+
+    fn admit(self: *DeferredCustomFifo, slot: *DeferredCustomStage, owner: *AgentSession, message: CustomMessage) !DeferredCustomAdmission {
+        if (slot.refused != null) return error.DeferredCustomAdmissionClosed;
+        self.copyOne(slot, owner, message) catch |err| {
+            self.clear(slot.gpa);
+            slot.clear();
+            slot.refused = err;
+            return err;
+        };
+        return .staged;
+    }
+
+    fn copyOne(self: *DeferredCustomFifo, slot: *DeferredCustomStage, owner: *AgentSession, message: CustomMessage) !void {
+        if (owner.queue.aborted()) return error.Aborted;
+        try message.validateForStorage();
+        if (self.count == self.rows.len) return error.TooManyDeferredCustomMessages;
+        if (message.content.len > 64 * 1024 - self.content_bytes) return error.DeferredCustomBatchTooLarge;
+        const id = owner.store.session.id;
+        if (id.len == 0 or id.len > slot.owner_id.len) return error.DeferredCustomOwnerChanged;
+        if (self.count != 0 and !slot.sameOwner(owner)) return error.DeferredCustomOwnerChanged;
+        const kind = try slot.gpa.dupe(u8, message.custom_type);
+        errdefer slot.gpa.free(kind);
+        const content = try slot.gpa.dupe(u8, message.content);
+        if (self.count == 0) {
+            @memcpy(slot.owner_id[0..id.len], id);
+            slot.owner_id_len = id.len;
+            slot.store_owner = &owner.store;
+            slot.destination_allocation = DeferredCustomStage.destinationAllocation(owner);
+            slot.stamp = owner.history_selection_stamp;
+        }
+        self.rows[self.count] = .{ .custom_type = kind, .content = content, .display = message.display };
+        self.count += 1;
+        self.content_bytes += message.content.len;
     }
 };
 
@@ -2942,6 +2992,16 @@ pub const AgentSession = struct {
         const was_running = self.running;
         self.running = true;
         defer if (!was_running) self.finishDelivery();
+        // A nested draft observer is not the opted-in FIFO listener. Hide
+        // only the new batch slot, leaving the legacy singleton path intact.
+        const fifo_slot: ?*DeferredCustomStage = if (self.deferred_custom_delivery) |slot|
+            if (slot.fifo != null) slot else null
+        else
+            null;
+        if (fifo_slot != null) self.deferred_custom_delivery = null;
+        defer if (fifo_slot) |slot| {
+            self.deferred_custom_delivery = slot;
+        };
         listener.receive(listener.context, .{ .steering = text.steering, .follow_up = text.followUp });
     }
 
@@ -3026,6 +3086,19 @@ pub const AgentSession = struct {
         return .{ .prompt = deferred_prompt_outcome, .custom = self.settleDeferredCustom(&slot, std.meta.activeTag(deferred_prompt_outcome)) };
     }
 
+    /// Opt in to an inert deferred FIFO for this local listener only.
+    /// At most eight messages and 64 KiB cumulative content are copied.
+    /// Commit once after successful prompt settlement, then deliver each
+    /// committed pair in FIFO order. The old prompt outcome stays separate.
+    pub fn promptInputWithDeferredCustomMessages(self: *AgentSession, input: Input, listener: Listener, commits: CustomCommitListener) PromptWithDeferredCustom {
+        var fifo: DeferredCustomFifo = .{};
+        defer fifo.clear(self.gpa);
+        var slot: DeferredCustomStage = .{ .gpa = self.gpa, .fifo = &fifo };
+        defer slot.clear();
+        const deferred_prompt_outcome = self.runPromptCompletion(input, .{ .deferred_custom = .{ .listener = listener, .stage = &slot } });
+        return .{ .prompt = deferred_prompt_outcome, .custom = self.settleDeferredCustomFifo(&slot, &fifo, std.meta.activeTag(deferred_prompt_outcome), commits) };
+    }
+
     fn runPromptCompletion(self: *AgentSession, input: Input, listener: ?CallListener) PromptCompletion {
         var entered_run = false;
         const result = self.runPromptInput(input, listener, &entered_run) catch |err| {
@@ -3037,11 +3110,13 @@ pub const AgentSession = struct {
     }
 
     /// Copies bytes immediately, and never mutates history on this stack.
-    /// Only the local listener of promptInputWithDeferredCustomMessage may
-    /// call it. A refused admission closes this run's slot and frees any
-    /// prior tentative copy. Stage success is not a committed message.
+    /// Only an explicitly opted-in local listener may call it. The legacy
+    /// singleton still admits one message; the FIFO opt-in permits repeated
+    /// admission. Any refusal closes the slot and frees tentative copies.
+    /// Stage success is not a committed message.
     pub fn stageCustomMessageAfterRun(self: *AgentSession, message: CustomMessage) !DeferredCustomAdmission {
         const slot = self.deferred_custom_delivery orelse return error.DeferredCustomNotInLocalListener;
+        if (slot.fifo) |fifo| return fifo.admit(slot, self, message);
         return slot.admit(self, message);
     }
 
@@ -3062,6 +3137,71 @@ pub const AgentSession = struct {
         if (self.queue.busy()) return .{ .append_refused = error.AgentBusy };
         self.sendCustomMessage(message) catch |err| return .{ .append_refused = err };
         return .committed;
+    }
+
+    fn settleDeferredCustomFifo(self: *AgentSession, slot: *const DeferredCustomStage, fifo: *const DeferredCustomFifo, deferred_prompt_tag: std.meta.Tag(PromptCompletion), commits: CustomCommitListener) DeferredCustomSettlement {
+        if (slot.refused) |err| return .{ .stage_refused = err };
+        if (fifo.count == 0) return .not_staged;
+        switch (deferred_prompt_tag) {
+            .not_started => return .{ .discarded = .not_started },
+            .aborted => return .{ .discarded = .aborted },
+            .run_failed => return .{ .discarded = .run_failed },
+            .turn_limit => return .{ .discarded = .turn_limit },
+            .completed => {},
+        }
+        if (self.queue.aborted()) return .{ .discarded = .aborted };
+        if (!slot.sameOwner(self)) return .{ .discarded = .owner_changed };
+        if (self.queue.busy()) return .{ .append_refused = error.AgentBusy };
+        self.commitDeferredCustomFifo(fifo, commits) catch |err| return .{ .append_refused = err };
+        return .committed;
+    }
+
+    fn commitDeferredCustomFifo(self: *AgentSession, fifo: *const DeferredCustomFifo, listener: CustomCommitListener) !void {
+        try self.ensureSwitchable();
+        try self.queue.requireIdleModes();
+        const original = &self.store.session;
+        var staged = try original.fork(self.gpa, original.id);
+        errdefer staged.deinit();
+        staged.saved_hash = original.saved_hash;
+        staged.foreign_source = original.foreign_source;
+        var ids: [8][]const u8 = undefined;
+        for (fifo.rows[0..fifo.count], 0..) |message, index| {
+            ids[index] = try staged.append(.{
+                .id = "",
+                .parent_id = staged.lastEntryId(),
+                .role = "custom",
+                .custom_type = message.custom_type,
+                .display = message.display,
+                .content = message.content,
+                .timestamp_ms = @intCast(Io.Timestamp.now(self.io, .real).toMilliseconds()),
+            });
+        }
+        try self.store.commitProjection(self.io, staged);
+
+        // Repeat Part 1's non-run read-only fence for the whole committed
+        // FIFO. The stable row IDs and contents are already held; no
+        // allocation or other fallible operation remains after the save.
+        self.running = true;
+        self.reading_archive = true;
+        defer {
+            self.reading_archive = false;
+            self.running = false;
+        }
+        for (ids[0..fifo.count]) |id| {
+            const committed = self.store.session.entry(id).?;
+            var event: CustomCommitEvent = .{
+                .kind = .message_start,
+                .entry_id = committed.id,
+                .message = .{
+                    .custom_type = committed.custom_type.?,
+                    .content = committed.content,
+                    .display = committed.display,
+                },
+            };
+            listener.receive(listener.context, event);
+            event.kind = .message_end;
+            listener.receive(listener.context, event);
+        }
     }
 
     fn runPromptInput(self: *AgentSession, caller_input: Input, listener: ?CallListener, entered_run: ?*bool) !agent.RunResult {
@@ -6154,6 +6294,315 @@ test "SDK deferred custom staging and append failures preserve the old prompt di
             try t.expectEqual(@as(usize, 4), try owner.getEntryCount());
         }
     }
+}
+
+test "SDK explicit deferred custom FIFO commits owned ordered pairs atomically and keeps old prompt outcomes" {
+    const t = std.testing;
+    const a = t.allocator;
+    const row_types = [_][]const u8{ "one", "two", "three", "four", "five", "six", "seven", "eight" };
+    const row_texts = [_][]const u8{ "literal", "", " \t", "four", "five", "six", "seven", "z" ** (64 * 1024 - 25) };
+    const FifoCase = enum { success, count_refused, bytes_refused, invalid, admission_oom, append_oom, save_refused, cancel, limit, no_stage };
+    const FifoWitness = struct {
+        owner: *AgentSession = undefined,
+        mock: *ai.mock.MockModel,
+        failures: *t.FailingAllocator,
+        directory: []const u8,
+        mode: FifoCase,
+        clean: bool = true,
+        pairs: usize = 0,
+        ordinary_done: usize = 0,
+        registered_events: usize = 0,
+        local_events: usize = 0,
+        last_registered: ?agent.EventKind = null,
+        outcomes: usize = 0,
+        nested_observations: usize = 0,
+        winner: bool = false,
+        restored: bool = false,
+        cancel_accepted: bool = false,
+
+        const simple: CustomMessage = .{ .custom_type = "staged", .content = "fictional deferred row", .display = false };
+
+        fn stage(self: *@This(), message: CustomMessage) bool {
+            const admitted = self.owner.stageCustomMessageAfterRun(message) catch {
+                self.clean = false;
+                return false;
+            };
+            if (admitted != .staged) self.clean = false;
+            return admitted == .staged;
+        }
+
+        fn refuse(self: *@This(), message: CustomMessage, expected: anyerror) void {
+            t.expectError(expected, self.owner.stageCustomMessageAfterRun(message)) catch {
+                self.clean = false;
+            };
+            t.expectError(error.DeferredCustomAdmissionClosed, self.owner.stageCustomMessageAfterRun(simple)) catch {
+                self.clean = false;
+            };
+        }
+
+        fn registeredEvent(raw: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.registered_events != self.local_events or self.owner.reading_archive) self.clean = false;
+            self.registered_events += 1;
+            self.last_registered = event.kind;
+        }
+
+        fn localEvent(raw: ?*anyopaque, event: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.registered_events != self.local_events + 1 or self.last_registered != @as(?agent.EventKind, event.kind)) self.clean = false;
+            self.local_events += 1;
+            if (event.kind == .user) switch (self.mode) {
+                .success => {
+                    var label = "one".*;
+                    var editor = "literal".*;
+                    if (!self.stage(.{ .custom_type = &label, .content = &editor, .display = true })) return;
+                    @memset(&label, '!');
+                    @memset(&editor, '!');
+                    for (1..row_types.len) |index| {
+                        if (!self.stage(.{ .custom_type = row_types[index], .content = row_texts[index], .display = index % 2 == 0 })) return;
+                    }
+                },
+                .count_refused => {
+                    for (0..8) |_| if (!self.stage(simple)) return;
+                    self.refuse(simple, error.TooManyDeferredCustomMessages);
+                },
+                .bytes_refused => {
+                    if (!self.stage(.{ .custom_type = "exact", .content = "x" ** (64 * 1024), .display = true })) return;
+                    self.refuse(.{ .custom_type = "excess", .content = "x", .display = false }, error.DeferredCustomBatchTooLarge);
+                },
+                .invalid => {
+                    if (!self.stage(simple)) return;
+                    self.refuse(.{ .custom_type = "bad", .content = "x\x00", .display = false }, error.BinaryInputNotSupported);
+                },
+                .admission_oom => {
+                    if (!self.stage(simple)) return;
+                    const previous = self.failures.fail_index;
+                    self.failures.fail_index = self.failures.alloc_index;
+                    defer self.failures.fail_index = previous;
+                    self.refuse(simple, error.OutOfMemory);
+                },
+                .append_oom, .save_refused, .cancel, .limit => {
+                    if (!self.stage(simple) or !self.stage(.{ .custom_type = "second", .content = "secondary owned row", .display = true })) return;
+                    if (self.mode == .cancel) self.cancel_accepted = self.owner.abort();
+                },
+                .no_stage => {},
+            };
+            if (event.kind == .assistant and self.mode == .limit) {
+                self.owner.followUp("retained fictional draft") catch {
+                    self.clean = false;
+                    return;
+                };
+                self.restored = self.stage(.{ .custom_type = "third", .content = "after nested observer", .display = false });
+            }
+            if (event.kind == .done) {
+                self.ordinary_done += 1;
+                if (self.mode == .append_oom) self.failures.fail_index = self.failures.alloc_index;
+            }
+        }
+
+        fn pending(raw: ?*anyopaque, text: PendingQueueText) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (text.follow_up.len == 0) return;
+            self.nested_observations += 1;
+            if (self.owner.deferred_custom_delivery != null) self.clean = false;
+            t.expectError(error.DeferredCustomNotInLocalListener, self.owner.stageCustomMessageAfterRun(simple)) catch {
+                self.clean = false;
+            };
+        }
+
+        fn lifecycle(_: ?*anyopaque, _: NativeLifecycleEvent) void {}
+
+        fn outcome(raw: ?*anyopaque, value: NativePromptOutcome) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.outcomes += 1;
+            if (self.pairs != 0 or self.owner.deferred_custom_delivery != null) self.clean = false;
+            if (self.mode != .save_refused or value != .succeeded) return;
+            // An independent fictional owner reopens the ordinary prompt
+            // after its successful save, then makes its own inert commit.
+            var other = createAgentSession(a, t.io, .{
+                .client = self.mock.client(),
+                .id = "fifo-custom-fixture",
+                .cwd = self.directory,
+                .directory = self.directory,
+            }) catch {
+                self.clean = false;
+                return;
+            };
+            defer other.deinit();
+            other.sendCustomMessage(.{ .custom_type = "winner", .content = "independently saved fictional row", .display = true }) catch {
+                self.clean = false;
+                return;
+            };
+            self.winner = true;
+        }
+
+        fn savedExact(owner: *const AgentSession) !bool {
+            const raw = try Io.Dir.cwd().readFileAlloc(t.io, owner.store.path.?, a, .limited(256 * 1024));
+            defer a.free(raw);
+            const expected = try owner.store.session.toJsonl(a);
+            defer a.free(expected);
+            return std.mem.eql(u8, raw, expected);
+        }
+
+        fn committed(raw: ?*anyopaque, event: CustomCommitEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const owner = self.owner;
+            const index = self.pairs / 2;
+            if (self.mode != .success or index >= row_types.len or owner.store.session.entries.items.len != row_types.len + 2) {
+                self.clean = false;
+                return;
+            }
+            const kind: @FieldType(CustomCommitEvent, "kind") = if (self.pairs % 2 == 0) .message_start else .message_end;
+            const row = &owner.store.session.entries.items[index + 2];
+            if (event.kind != kind or event.entry_id.ptr != row.id.ptr or event.message.content.ptr != row.content.ptr or
+                !std.mem.eql(u8, event.message.custom_type, row_types[index]) or
+                !std.mem.eql(u8, event.message.content, row_texts[index]) or event.message.display != (index % 2 == 0) or
+                !std.mem.eql(u8, row.parent_id.?, owner.store.session.entries.items[index + 1].id) or
+                !owner.running or !owner.reading_archive or owner.store.session.dirty or owner.abort() or
+                self.outcomes != 1 or self.ordinary_done != 1)
+                self.clean = false;
+            const exact = savedExact(owner) catch false;
+            if (!exact) self.clean = false;
+            t.expectError(error.AgentBusy, owner.sendCustomMessage(simple)) catch {
+                self.clean = false;
+            };
+            t.expectError(error.TurnAlreadyFinished, owner.followUp("closed draft")) catch {
+                self.clean = false;
+            };
+            t.expectError(error.DeferredCustomNotInLocalListener, owner.stageCustomMessageAfterRun(simple)) catch {
+                self.clean = false;
+            };
+            self.pairs += 1;
+        }
+    };
+
+    for ([_]FifoCase{ .success, .count_refused, .bytes_refused, .invalid, .admission_oom, .append_oom, .save_refused, .cancel, .limit, .no_stage }) |mode| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+        const directory = path_buffer[0..try tmp.dir.realPath(t.io, &path_buffer)];
+        var mock = try ai.mock.MockModel.loadFromJson(a, "[{\"content\":\"fictional answer\",\"expect\":{\"tools\":[]}}]");
+        defer mock.deinit(a);
+        var failures = t.FailingAllocator.init(a, .{});
+        var witness: FifoWitness = .{ .mode = mode, .mock = &mock, .failures = &failures, .directory = directory };
+        var owner = try createAgentSession(failures.allocator(), t.io, .{
+            .client = mock.client(),
+            .id = "fifo-custom-fixture",
+            .cwd = directory,
+            .directory = if (mode == .success or mode == .save_refused) directory else null,
+            .max_turns = if (mode == .limit) 1 else 16,
+            .stream = false,
+            .native_extension = .{
+                .id = "fifo.fixture",
+                .manifest = "{\"id\":\"fifo.fixture\",\"version\":1,\"capability\":\"lifecycle-prompt-outcomes\"}",
+                .context = &witness,
+                .receive = FifoWitness.lifecycle,
+                .observe_prompt = FifoWitness.outcome,
+            },
+        });
+        defer owner.deinit();
+        witness.owner = &owner;
+        if (mode == .limit) try owner.subscribePendingQueue(.{ .context = &witness, .receive = FifoWitness.pending });
+        const token = try owner.subscribe(.{ .context = &witness, .receive = FifoWitness.registeredEvent });
+        const local: Listener = .{ .context = &witness, .receive = FifoWitness.localEvent };
+        const commits: CustomCommitListener = .{ .context = &witness, .receive = FifoWitness.committed };
+        var invalid_input = owner.promptInputWithDeferredCustomMessages(.{ .text = " " }, local, commits);
+        defer invalid_input.deinit(owner.gpa);
+        try t.expect(invalid_input.prompt == .not_started and invalid_input.prompt.not_started == error.EmptyPrompt);
+        try t.expect(invalid_input.custom == .not_staged and witness.pairs == 0 and mock.index == 0);
+        try t.expectError(error.DeferredCustomNotInLocalListener, owner.stageCustomMessageAfterRun(FifoWitness.simple));
+
+        const old_fail = failures.fail_index;
+        var result = owner.promptInputWithDeferredCustomMessages(.{ .text = "fictional FIFO request" }, local, commits);
+        defer result.deinit(owner.gpa);
+        failures.fail_index = old_fail;
+        try t.expect(witness.clean and witness.outcomes == 1 and witness.registered_events == witness.local_events);
+        try t.expect(owner.unsubscribe(token));
+        try t.expect(!owner.running and !owner.reading_archive and owner.deferred_custom_delivery == null);
+        try t.expectEqual(@as(usize, @intFromBool(mode != .cancel)), mock.index);
+        try t.expectEqual(mode == .admission_oom or mode == .append_oom, failures.has_induced_failure);
+        try t.expectError(error.DeferredCustomNotInLocalListener, owner.stageCustomMessageAfterRun(FifoWitness.simple));
+        if (mode == .cancel) {
+            try t.expect(result.prompt == .aborted and witness.cancel_accepted);
+            try t.expect(result.custom == .discarded and result.custom.discarded == .aborted);
+        } else if (mode == .limit) {
+            try t.expect(result.prompt == .turn_limit and result.prompt.turn_limit.hit_turn_limit);
+            try t.expect(result.custom == .discarded and result.custom.discarded == .turn_limit);
+            try t.expect(witness.nested_observations == 1 and witness.restored and owner.pending() == 1);
+            try owner.clearQueue();
+        } else {
+            try t.expect(result.prompt == .completed);
+            try t.expectEqualStrings("fictional answer", result.prompt.completed.final_text);
+        }
+        switch (mode) {
+            .success => {
+                try t.expect(result.custom == .committed and witness.pairs == 16);
+                try t.expectEqual(@as(usize, 10), try owner.getEntryCount());
+                try t.expectEqual(@as(u64, 11), owner.store.session.next_seq);
+                try t.expect(try FifoWitness.savedExact(&owner));
+            },
+            .count_refused, .bytes_refused, .invalid, .admission_oom => {
+                const expected: anyerror = switch (mode) {
+                    .count_refused => error.TooManyDeferredCustomMessages,
+                    .bytes_refused => error.DeferredCustomBatchTooLarge,
+                    .invalid => error.BinaryInputNotSupported,
+                    .admission_oom => error.OutOfMemory,
+                    else => unreachable,
+                };
+                try t.expect(result.custom == .stage_refused and result.custom.stage_refused == expected);
+            },
+            .append_oom => try t.expect(result.custom == .append_refused and result.custom.append_refused == error.OutOfMemory),
+            .save_refused => {
+                try t.expect(witness.winner and result.custom == .append_refused and result.custom.append_refused == error.SessionChanged);
+                var reopened = try createAgentSession(a, t.io, .{ .client = mock.client(), .cwd = directory, .directory = directory, .id = "fifo-custom-fixture" });
+                defer reopened.deinit();
+                try t.expectEqual(@as(usize, 3), try reopened.getEntryCount());
+                try t.expect(!owner.store.session.dirty and owner.store.session.next_seq == 3);
+                try t.expectEqual(@as(u64, 4), reopened.store.session.next_seq);
+                try t.expectEqualStrings("independently saved fictional row", reopened.store.session.entries.items[2].content);
+                try t.expect(try FifoWitness.savedExact(&reopened));
+            },
+            .no_stage => try t.expect(result.custom == .not_staged),
+            .cancel, .limit => {},
+        }
+        if (mode != .success) {
+            try t.expectEqual(@as(usize, 0), witness.pairs);
+            try t.expectEqual(@as(usize, if (mode == .cancel) 0 else 2), try owner.getEntryCount());
+            if (mode != .cancel) try t.expectEqual(@as(u64, 3), owner.store.session.next_seq);
+            for (owner.store.session.entries.items) |entry| try t.expect(!std.mem.eql(u8, entry.role, "custom"));
+        }
+        try t.expectEqual(@as(usize, @intFromBool(mode != .cancel and mode != .limit)), witness.ordinary_done);
+    }
+
+    const NoCommitWitness = struct {
+        count: usize = 0,
+        fn receive(raw: ?*anyopaque, _: CustomCommitEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.count += 1;
+        }
+    };
+    var guard_mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer guard_mock.deinit(a);
+    var first = try createAgentSession(a, t.io, .{ .client = guard_mock.client(), .id = "same-fifo-id" });
+    defer first.deinit();
+    var foreign = try createAgentSession(a, t.io, .{ .client = guard_mock.client(), .id = "same-fifo-id" });
+    defer foreign.deinit();
+    var guard_fifo: DeferredCustomFifo = .{};
+    defer guard_fifo.clear(a);
+    var guard_slot: DeferredCustomStage = .{ .gpa = a, .fifo = &guard_fifo };
+    defer guard_slot.clear();
+    _ = try guard_fifo.admit(&guard_slot, &first, FifoWitness.simple);
+    _ = try guard_fifo.admit(&guard_slot, &first, .{ .custom_type = "second", .content = "other owned row", .display = true });
+    var untouched: NoCommitWitness = .{};
+    const guard_commits: CustomCommitListener = .{ .context = &untouched, .receive = NoCommitWitness.receive };
+    const redirected = foreign.settleDeferredCustomFifo(&guard_slot, &guard_fifo, .completed, guard_commits);
+    try t.expect(redirected == .discarded and redirected.discarded == .owner_changed);
+    try first.newSession();
+    const replaced = first.settleDeferredCustomFifo(&guard_slot, &guard_fifo, .completed, guard_commits);
+    try t.expect(replaced == .discarded and replaced.discarded == .owner_changed);
+    try t.expect(untouched.count == 0 and guard_mock.index == 0);
+    try t.expectEqual(@as(usize, 0), try first.getEntryCount());
+    try t.expectEqual(@as(usize, 0), try foreign.getEntryCount());
 }
 
 test "SDK deferred custom settlement rejects a different or replaced owner without rerouting" {
