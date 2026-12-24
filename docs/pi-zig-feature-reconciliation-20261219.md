@@ -319,3 +319,16 @@ The existing pinned RPC commands round-trip test independently checks that a suc
 This evidence remains limited to typed local new_session and inert parent metadata; it does not grade broader navigation/switch/clone/export, provider behavior or access permissions.
 
 Reconciliation after this single append: **194 Verified / 332 Partial / 231 Missing / 14 Not applicable**, with the original 771 rows unchanged.
+
+
+### SDK-019: copied usage rates and bounded local estimates
+
+SDK-019 (original L729, observe usage and local estimates; copied tier rates rather than live billing) is demonstrated within that bounded contract by [#307](https://github.com/adybag14-cyber/pi-rust/pull/307), independently accepted as 6e189d83bd9b1fff8ef8b501d2b848d668ed87a8 (tree 608230d4da242ba27c41bc22bab2258e61c2fb04). The final historical local Windows add8d466 and separate source-identical WSL f4ab9a55 roots each have all 21 individually positive correction controls (all 40 and 39 roots respectively), including the new 4096/4097 empty-root regression at lines 15/14, exact 8192 versus 8193 ancestry, both-order finite aggregate recovery and true overflow/unknown withholding. Only the native fixture changed after the earlier WSL root, so the actual earlier WSL root remains separately attributed.
+
+Final historical local Windows original rate keeper line 2 and newly requested exact-current #307 WSL original rate line 2 (all 8 roots, SHA256 B6D42F374070EFA05F8D2F2C06747F2D6B75D555C4C3ECAA24B26B469F5DF1E8) both verify copied caller-mutated rates and the local 0.00022 estimate. Earlier exact-body historical Windows pricing trio (raw SHA256 3E9F7453ECB388156567696E7F21CCAD76A1E50EA0577C23639F9EEB392D6C72 lines 2–4) and individually logged [#117](https://github.com/adybag14-cyber/pi-rust/pull/117) and [#123](https://github.com/adybag14-cyber/pi-rust/pull/123) archive/live lineage support missing versus zero, no repricing and compacted/owned-branch provenance. The exact historical evidence entries remain intact.
+
+The current [protected CI](https://github.com/adybag14-cyber/pi-rust/actions/runs/51523249276) and [independent main](https://github.com/adybag14-cyber/pi-rust/actions/runs/51524585562) required Windows and Ubuntu passed, with stock root aggregates 946/948 and 947/948 respectively. These aggregate results are distinct from the individually named local root controls, not a per-name hosted SDK claim.
+
+Ambiguous malformed/absent historical diagnostic usage intentionally remains unknown. This evidence does not claim live billing, provider equivalence, recovered lost historical lineage, repricing, adjacent SDK criteria or fresh macOS coverage.
+
+Reconciliation after this second append: **195 Verified / 331 Partial / 231 Missing / 14 Not applicable**, with the original 771 rows unchanged.
