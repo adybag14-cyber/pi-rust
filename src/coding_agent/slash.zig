@@ -84,6 +84,9 @@ pub const SlashContext = struct {
     // Optional, explicitly injected synchronous host callback. The normal
     // launcher does not bind a live model or grant context disclosure here.
     branch_summary_provider: ?@import("branch_preview.zig").SummaryProvider = null,
+    // Explicit per-confirmation injection only. A factory is never opened
+    // merely by offering the menu, and failure cannot fall back to a client.
+    branch_summary_factory: ?@import("../agent/summary_attempt.zig").Factory = null,
     local_compaction_notice: bool = false,
     program_status: ?@import("../tui/capabilities.zig").ProgramStatus = null,
     keybindings_source: @import("../tui/keys.zig").Source = .none,
