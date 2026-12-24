@@ -421,6 +421,84 @@ fn parseMarkdownMembers(a: Allocator, value: std.json.Value, comptime skill: boo
     return copyNames(a, normalized[0..value.array.items.len]);
 }
 
+const InstalledProjectMemberKind = enum { skill, prompt, palette };
+
+fn sameInstalledProjectMember(comptime kind: InstalledProjectMemberKind, left: []const u8, right: []const u8) bool {
+    return if (kind == .palette) packages.samePaletteMember(left, right) else std.mem.eql(u8, left, right);
+}
+
+// Negative entries can only subtract from the same held registered row's
+// explicit literal positives. They cannot introduce a filesystem candidate.
+fn parseInstalledProjectMembers(a: Allocator, value: std.json.Value, comptime kind: InstalledProjectMemberKind, held_registered: bool) ![]const []const u8 {
+    const max = switch (kind) {
+        .skill => packages.max_skill_members,
+        .prompt => packages.max_prompt_members,
+        .palette => packages.max_palette_declarations,
+    };
+    const signed = if (held_registered and value == .array and value.array.items.len <= max) found: {
+        for (value.array.items) |item| {
+            if (item == .string and std.mem.startsWith(u8, item.string, "-")) break :found true;
+        }
+        break :found false;
+    } else false;
+    if (!signed) return switch (kind) {
+        .skill => parseMarkdownMembers(a, value, true),
+        .prompt => parseMarkdownMembers(a, value, false),
+        .palette => parsePaletteMembers(a, value),
+    };
+
+    const invalid = switch (kind) {
+        .skill => error.InvalidPackageSkillFilter,
+        .prompt => error.InvalidPackagePromptFilter,
+        .palette => error.InvalidPackagePaletteFilter,
+    };
+    const duplicate = switch (kind) {
+        .skill => error.DuplicatePackageSkillPath,
+        .prompt => error.DuplicatePackagePromptPath,
+        .palette => error.DuplicatePackagePalettePath,
+    };
+    var positives: [max][]const u8 = undefined;
+    var exclusions: [max][]const u8 = undefined;
+    var positive_count: usize = 0;
+    var exclusion_count: usize = 0;
+    for (value.array.items) |item| {
+        if (item != .string) return invalid;
+        const subtract = std.mem.startsWith(u8, item.string, "-");
+        const raw = if (subtract) item.string[1..] else item.string;
+        const member = switch (kind) {
+            .skill => try packages.literalSkillMember(raw),
+            .prompt => try packages.literalPromptMember(raw),
+            .palette => try packages.literalPaletteMember(raw),
+        };
+        const names = if (subtract) &exclusions else &positives;
+        const count = if (subtract) &exclusion_count else &positive_count;
+        for (names[0..count.*]) |prior| {
+            if (sameInstalledProjectMember(kind, prior, member)) return duplicate;
+        }
+        names[count.*] = member;
+        count.* += 1;
+    }
+    if (positive_count == 0) return invalid;
+
+    var removed = [_]bool{false} ** max;
+    for (exclusions[0..exclusion_count]) |member| {
+        // Preserve byte-exact normalized identity; no case or path aliases
+        // are introduced by subtraction, even for an admitted palette list.
+        const index = for (positives[0..positive_count], 0..) |name, i| {
+            if (std.mem.eql(u8, member, name)) break i;
+        } else return invalid;
+        removed[index] = true;
+    }
+    var kept: usize = 0;
+    for (positives[0..positive_count], 0..) |name, i| {
+        if (removed[i]) continue;
+        positives[kept] = name;
+        kept += 1;
+    }
+    // Even complete exhaustion is an explicit typed empty selection.
+    return copyNames(a, positives[0..kept]);
+}
+
 fn parseMarkdownDenials(a: Allocator, value: std.json.Value, comptime skill: bool) ![]const []const u8 {
     const max = if (skill) packages.max_skill_members else packages.max_prompt_members;
     const invalid = if (skill) error.InvalidPackageSkillFilter else error.InvalidPackagePromptFilter;
@@ -726,12 +804,13 @@ fn compileProjectPackagePolicyWithPlan(
             continue;
         }
 
+        const held_registered = settings_base != null and match != null;
         const filters: packages.MemberFilters = .{
-            .skills = if (skills) |list| try parseMarkdownMembers(a, list, true) else null,
-            .prompts = if (prompts) |list| try parseMarkdownMembers(a, list, false) else null,
+            .skills = if (skills) |list| try parseInstalledProjectMembers(a, list, .skill, held_registered) else null,
+            .prompts = if (prompts) |list| try parseInstalledProjectMembers(a, list, .prompt, held_registered) else null,
         };
         if (themes) |value| {
-            const validated = try parsePaletteMembers(a, value);
+            const validated = try parseInstalledProjectMembers(a, value, .palette, held_registered);
             defer freeNames(a, validated);
             // Keep the stored row's identity, not the setting spelling.
             // A valid typed empty list still declares a member policy.
@@ -862,7 +941,7 @@ fn projectPaletteFilterProjection(a: Allocator, settings: std.json.Value, cwd: [
         for (rows.items) |row| {
             if (std.mem.eql(u8, selected, row.path)) return error.DuplicateProjectPackageMemberSource;
         }
-        try rows.append(a, .{ .path = selected, .members = try parsePaletteMembers(a, themes) });
+        try rows.append(a, .{ .path = selected, .members = try parseInstalledProjectMembers(a, themes, .palette, settings_base != null) });
     }
     return .{ .rows = try rows.toOwnedSlice(a), .personal_rows = try personal_rows.toOwnedSlice(a) };
 }
@@ -1076,6 +1155,79 @@ test "plain project package sources assert exact held identities without member 
     // The non-held compatibility API must retain its old result.
     try t.expectError(error.UnsupportedProjectPackageMemberSource, projectMembersFromSettings(a, selected, cwd, &.{held}));
     try t.expectEqual(@as(usize, 0), (try projectPaletteFiltersFromSettings(a, selected, cwd, &.{held})).rows.len);
+}
+
+test "held registered project literal exclusions subtract only from positive members" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = fixture_base;
+    const base = cwd ++ std.fs.path.sep_str ++ ".pi";
+    const row: packages.Package = .{ .name = "installed-subtract", .path = base ++ std.fs.path.sep_str ++ "bundle" };
+    const inputs = [_][]const u8{
+        "{\"packages\":[{\"source\":\"./bundle\",\"skills\":[\"skills/first.md\",\"skills/drop.md\",\"-./skills/drop.md\",\"skills/last.md\"],\"prompts\":[\"./prompts/drop.md\",\"-prompts/drop.md\"],\"themes\":[\"palettes/first.json\",\"palettes/drop.json\",\"palettes/last.json\",\"-./palettes/drop.json\"]}]}",
+        "{\"packages\":[{\"source\":\"./bundle\",\"skills\":[\"-./skills/drop.md\",\"skills/first.md\",\"skills/drop.md\",\"skills/last.md\"],\"prompts\":[\"-prompts/drop.md\",\"./prompts/drop.md\"],\"themes\":[\"-./palettes/drop.json\",\"palettes/first.json\",\"palettes/drop.json\",\"palettes/last.json\"]}]}",
+    };
+    for (inputs) |raw| {
+        const settings = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        const policy = try compileProjectPackagePolicyProjection(a, settings, cwd, &.{row}, null, true, base);
+        const selected = projectMemberFilters(policy.installed, row.path) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(@as(usize, 2), selected.skills.?.len);
+        try t.expectEqualStrings("skills/first.md", selected.skills.?[0]);
+        try t.expectEqualStrings("skills/last.md", selected.skills.?[1]);
+        try t.expectEqual(@as(usize, 0), selected.prompts.?.len);
+        try t.expect(policy.hasPaletteMembers(row.path));
+        try t.expectEqual(@as(usize, 0), policy.personal.len);
+        const palettes = try compileProjectPaletteFilters(a, settings, cwd, base, &.{row});
+        const retained = palettes.forPath(row.path) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(@as(usize, 2), retained.len);
+        try t.expectEqualStrings("palettes/first.json", retained[0]);
+        try t.expectEqualStrings("palettes/last.json", retained[1]);
+        try t.expectEqual(@as(usize, 0), palettes.personal_rows.len);
+    }
+    const exhausted = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"packages\":[{\"source\":\"./bundle\",\"skills\":[\"skills/drop.md\",\"-skills/drop.md\"],\"prompts\":[\"-prompts/drop.md\",\"prompts/drop.md\"],\"themes\":[\"palettes/drop.json\",\"-palettes/drop.json\"]}]}", .{});
+    const empty = try compileProjectPackagePolicyProjection(a, exhausted, cwd, &.{row}, null, true, base);
+    const members = projectMemberFilters(empty.installed, row.path).?;
+    try t.expectEqual(@as(usize, 0), members.skills.?.len);
+    try t.expectEqual(@as(usize, 0), members.prompts.?.len);
+    try t.expect(empty.hasPaletteMembers(row.path));
+    try t.expectEqual(@as(usize, 0), (try compileProjectPaletteFilters(a, exhausted, cwd, base, &.{row})).forPath(row.path).?.len);
+
+    const refusals = [_]struct { field: []const u8, list: []const u8, failure: anyerror }{
+        .{ .field = "skills", .list = "[\"-skills/drop.md\"]", .failure = error.InvalidPackageSkillFilter },
+        .{ .field = "skills", .list = "[\"skills/keep.md\",\"-skills/other.md\"]", .failure = error.InvalidPackageSkillFilter },
+        .{ .field = "skills", .list = "[\"skills/keep.md\",\"-../skills/keep.md\"]", .failure = error.InvalidPackageSkillPath },
+        .{ .field = "skills", .list = "[\"skills/keep.md\",\"./skills/keep.md\",\"-skills/keep.md\"]", .failure = error.DuplicatePackageSkillPath },
+        .{ .field = "prompts", .list = "[\"-prompts/drop.md\"]", .failure = error.InvalidPackagePromptFilter },
+        .{ .field = "prompts", .list = "[\"prompts/keep.md\",\"-prompts/other.md\"]", .failure = error.InvalidPackagePromptFilter },
+        .{ .field = "prompts", .list = "[\"prompts/keep.md\",\"-prompts/*.md\"]", .failure = error.InvalidPackagePromptPath },
+        .{ .field = "prompts", .list = "[\"prompts/keep.md\",\"-./prompts/keep.md\",\"-prompts/keep.md\"]", .failure = error.DuplicatePackagePromptPath },
+        .{ .field = "themes", .list = "[\"-palettes/drop.json\"]", .failure = error.InvalidPackagePaletteFilter },
+        .{ .field = "themes", .list = "[\"palettes/keep.json\",\"-palettes/other.json\"]", .failure = error.InvalidPackagePaletteFilter },
+        .{ .field = "themes", .list = "[\"palettes/keep.json\",\"-../palettes/keep.json\"]", .failure = error.InvalidPackagePalettePath },
+        .{ .field = "themes", .list = "[\"palettes/keep.json\",\"-./palettes/keep.json\",\"-palettes/keep.json\"]", .failure = error.DuplicatePackagePalettePath },
+        .{ .field = "themes", .list = "[\"palettes/keep.json\",\"-palettes/keep.json\",\"+palettes/other.json\"]", .failure = error.InvalidPackagePalettePath },
+        .{ .field = "themes", .list = "[\"palettes/keep.json\",\"-palettes/KEEP.json\"]", .failure = error.InvalidPackagePaletteFilter },
+    };
+    for (refusals) |example| {
+        const raw = try std.fmt.allocPrint(a, "{{\"packages\":[{{\"source\":\"./bundle\",\"{s}\":{s}}}]}}", .{ example.field, example.list });
+        const settings = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        try t.expectError(example.failure, compileProjectPackagePolicyProjection(a, settings, cwd, &.{row}, null, true, base));
+        if (std.mem.eql(u8, example.field, "themes")) try t.expectError(example.failure, compileProjectPaletteFilters(a, settings, cwd, base, &.{row}));
+    }
+    var too_many = [_][]const u8{"prompts/keep.md"} ** (packages.max_prompt_members + 1);
+    too_many[too_many.len - 1] = "-prompts/keep.md";
+    const over_limit = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, too_many, .{}), .{});
+    try t.expectError(error.InvalidPackagePromptFilter, parseInstalledProjectMembers(a, over_limit, .prompt, true));
+    const non_string = try std.json.parseFromSliceLeaky(std.json.Value, a, "[\"prompts/keep.md\",false,\"-prompts/keep.md\"]", .{});
+    try t.expectError(error.InvalidPackagePromptFilter, parseInstalledProjectMembers(a, non_string, .prompt, true));
+    // Non-held compatibility and personal typed policies remain literal-only.
+    const signed = try std.json.parseFromSliceLeaky(std.json.Value, a, "[\"prompts/keep.md\",\"-prompts/keep.md\"]", .{});
+    try t.expectError(error.InvalidPackagePromptPath, parseInstalledProjectMembers(a, signed, .prompt, false));
+    try t.expectError(error.InvalidPackagePromptPath, parseMarkdownMembers(a, signed, false));
+    const signed_palette = try std.json.parseFromSliceLeaky(std.json.Value, a, "[\"palettes/keep.json\",\"-palettes/keep.json\"]", .{});
+    try t.expectError(error.InvalidPackagePalettePath, parsePaletteMembers(a, signed_palette));
 }
 
 test "typed project package filters share exact held and compatibility registry identities" {
