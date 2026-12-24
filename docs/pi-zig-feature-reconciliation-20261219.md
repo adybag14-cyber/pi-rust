@@ -295,3 +295,14 @@ Actual final local Windows root and separate native Linux WSL root on cec5ef2d3e
 This evidence covers the original typed listener and host-supplied model, not a TypeScript bridge, upstream JS event-shape or provider transport equivalence, additional provider authority, SDK-007, SDK-019, or macOS.
 
 Reconciliation after this single append: **192 Verified / 334 Partial / 231 Missing / 14 Not applicable**, with the original 771 rows unchanged.
+
+
+### RPC-012: typed local supported-level cycle
+
+The original local supported-level cycle is demonstrated by [#304](https://github.com/adybag14-cyber/pi-rust/pull/304), independently accepted as 22a1f50d612a8bb538d11f4dd1863e16bd125e82. Its held validated model map supplies the supported order, wraps, and chooses the first level when the current level is absent. Explicit nonreasoning returns null without change or notification. Empty and singleton cases, legacy unknown/unmapped/mock guidance and opt-in effective-change notifications remain distinct. The fixed native RPC fixture performs state-only operations without provider calls.
+
+The final Windows local root (28 named/36 total) and actual earlier WSL root on cec5ef2d3edc8c26859a114f658377905b6622e4 with identical src retain the named pure empty-map control at raw L32. Final native Windows and WSL each genuinely passed the new mapped case, separately from this earlier WSL root. [Protected CI](https://github.com/adybag14-cyber/pi-rust/actions/runs/51511134284) and [independent CI](https://github.com/adybag14-cyber/pi-rust/actions/runs/51512787874) both report all four exact named native controls and all 578 outcomes. The table records the exact named lines; hosted roots 938/940 Windows and 939/940 Ubuntu are aggregate only. Earlier compile-only failed attempts remain preserved and are not credited as native passes.
+
+This entry covers local supported-cycle guidance, not provider-side reasoning, broader catalogue or provider transport parity, separate SDK or TUI behavior, or new CMD-004 evidence.
+
+Reconciliation after this second append: **193 Verified / 333 Partial / 231 Missing / 14 Not applicable**, with the original 771 rows unchanged.
