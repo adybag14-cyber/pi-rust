@@ -535,3 +535,139 @@ test "offline summary confirmation binds owned selected identity purpose limits 
         try t.expectEqual(@as(usize, 1), witness.calls);
     }
 }
+
+test "one-shot summary abandonment invalidates every copied capability without disrupting an opened joined lease" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const models = @import("models.zig");
+    const agent = @import("../agent/loop.zig");
+    try t.expect(attempts.OneShot != attempts.Factory);
+    for ([_][]const u8{ "openai-completions", "openai-responses" }, [_]wire.Format{ .chat, .responses }) |api, format| {
+        const catalogue = [_]models.Model{
+            .{ .provider = "openai", .api = api, .id = "fictional-b", .name = "Fictional B", .contextWindow = 2048, .maxTokens = 9, .inputLimits = .{ .maxRequestBytes = 1024 } },
+        };
+        var displayed: ?[]const u8 = "fictional-display-alias";
+        var physical: []const u8 = "fictional-b";
+        var owned = false;
+        var system: ?[]u8 = null;
+        var context: ?[]u8 = null;
+        var effective_input: ai.transport.InputLimits = .{};
+        var effective_output: ?usize = null;
+        var config: agent.AgentConfig = .{ .provider = "openai", .api = api, .model = physical, .tool_filter = .{ .no_tools = true } };
+        var live: live_state.LiveState = .{
+            .gpa = a,
+            .io = io,
+            .cwd = ".",
+            .agent_dir = null,
+            .available = &catalogue,
+            .catalog = .{ .models = &catalogue },
+            .agent_cfg = &config,
+            .owned_system = &system,
+            .owned_context = &context,
+            .model_display = &displayed,
+            .active_model = &physical,
+            .model_display_owned = &owned,
+            .active_output_limit = &effective_output,
+            .requested_output_limit = 5,
+            .active_input_limits = &effective_input,
+            .requested_input_bytes = 1536,
+        };
+        live.applyMetadata(physical);
+        var witness: Witness = .{ .format = format };
+        var owner: Owner = .{ .live = &live, .receipt_sink = .{ .context = &witness, .observe = Witness.observe } };
+        const grant: selected_binding.OfflineGrant = .{
+            .route = format,
+            .raw = .{ .context = &witness, .response = Witness.response },
+            .limits = .{ .request_bytes = 1400, .output_tokens = 20, .timeout_ms = 5000 },
+        };
+        try owner.replaceGrant(grant);
+        {
+            const confirmation = try owner.prepare(a, .branch);
+            defer confirmation.deinit(a);
+            const one_shot = try confirmation.affirm();
+            try t.expect(@TypeOf(one_shot) == attempts.OneShot);
+            const copy1 = one_shot;
+            const copy2 = copy1;
+            copy1.abandon();
+            // Repeated abandon via any copy cannot revive admission or
+            // create a lease, a raw call, a receipt or a cancel request.
+            one_shot.abandon();
+            copy2.abandon();
+            var control: summary.AttemptControl = .{};
+            try t.expectError(error.SummaryConfirmationUsed, one_shot.open(a, io, &control));
+            try t.expectError(error.SummaryConfirmationUsed, copy1.open(a, io, &control));
+            try t.expectError(error.SummaryConfirmationUsed, copy2.open(a, io, &control));
+            try t.expectError(error.SummaryConfirmationUsed, confirmation.affirm());
+            try t.expect(!control.cancelled());
+            try t.expectEqual(@as(usize, 0), witness.calls);
+            try t.expectEqual(@as(usize, 0), witness.receipts);
+        }
+        {
+            const confirmation = try owner.prepare(a, .branch);
+            defer confirmation.deinit(a);
+            const one_shot = try confirmation.affirm();
+            const copy = one_shot;
+            try owner.revoke();
+            try owner.replaceGrant(grant);
+            var control: summary.AttemptControl = .{};
+            try t.expectError(error.StaleSummaryConfirmation, one_shot.open(a, io, &control));
+            copy.abandon(); // failure already consumed it
+            try t.expectError(error.SummaryConfirmationUsed, copy.open(a, io, &control));
+            try t.expectEqual(@as(usize, 0), witness.calls);
+            try t.expectEqual(@as(usize, 0), witness.receipts);
+        }
+        {
+            const confirmation = try owner.prepare(a, .branch);
+            defer confirmation.deinit(a);
+            const one_shot = try confirmation.affirm();
+            const copy = one_shot;
+            var control: summary.AttemptControl = .{};
+            {
+                const lease = try one_shot.open(a, io, &control);
+                defer lease.release(a);
+                // The submission owner may unconditionally abandon on
+                // return, even when opening succeeded. It is harmless to
+                // the independent, already authorized request lease.
+                one_shot.abandon();
+                copy.abandon();
+                try t.expect(!control.cancelled());
+                try t.expect(lease.receipt() == null);
+                var other_control: summary.AttemptControl = .{};
+                try t.expectError(error.SummaryConfirmationUsed, copy.open(a, io, &other_control));
+                var adapter: model.Adapter = .{
+                    .allocator = a,
+                    .client = lease.host.client,
+                    .attempt = &control,
+                    .observation_sink = lease.host.observation_sink,
+                    .manual_driver = .{ .io = io, .timeout_ms = lease.host.timeout_ms },
+                };
+                const provider = adapter.provider();
+                defer provider.finishAttempt();
+                var output: [128]u8 = undefined;
+                const request: summary.Request = .{ .purpose = .branch, .rows = &.{.{ .role = "user", .text = "fictional scoped submission" }}, .custom_instructions = "" };
+                try t.expectEqualStrings("fictional confirmed summary", try provider.generate(request, &output));
+                provider.finishAttempt();
+                const receipt = lease.receipt().?;
+                try t.expect(receipt.raw_invoked);
+                try t.expectEqual(@as(u64, 16), receipt.observation.numeric.reported.normalized.?.totalTokens);
+                copy.abandon();
+                one_shot.abandon();
+                try t.expect(!control.cancelled());
+                try t.expect(std.meta.eql(receipt.observation, lease.receipt().?.observation));
+                try t.expectEqual(@as(usize, 1), witness.calls);
+                try t.expectEqual(@as(usize, 0), witness.receipts);
+            }
+            try t.expectEqual(@as(usize, 1), witness.receipts);
+            try t.expectEqual(@as(usize, 1), witness.raw_receipts);
+            one_shot.abandon();
+            try t.expectError(error.SummaryConfirmationUsed, copy.open(a, io, &control));
+            try t.expectEqual(@as(usize, 1), witness.receipts);
+        }
+        // Only a wholly fresh explicit affirmative admission can proceed.
+        // The old copied capabilities did not alter ordinary settings.
+        try t.expectEqualStrings("fictional-b", physical);
+        try t.expectEqual(@as(?usize, 5), effective_output);
+        try t.expectEqual(@as(?usize, 1024), effective_input.maxRequestBytes);
+    }
+}
