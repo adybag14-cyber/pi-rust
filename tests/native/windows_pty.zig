@@ -735,6 +735,9 @@ pub fn run(ctx: *Case, options: Options) !Result {
 
 fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
     if (options.mapped_thinking_fixture != null and proof != null) return error.InvalidMappedThinkingFixture;
+    const fork_escape = options.windows_fork_escape;
+    if (fork_escape and (proof != null or !driving.isWindowsForkEscapeFixture(options)))
+        return error.InvalidWindowsForkEscapeFixture;
     const transcript_motion = proof == null and driving.isTranscriptMotionFixture(options);
     if (transcript_motion) try driving.checkTranscriptMotionReadinessControls(ctx.io, options);
     const mapped_thinking_runtime = options.mapped_thinking_fixture == .runtime;
@@ -795,6 +798,18 @@ fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
                 _ = try waitComposerObserver(ctx, console, output.read.?, &capture, observer_deadline, .transcript_empty, child.pid);
                 if (proc.expired(ctx.io, drive.deadline) or proc.expired(ctx.io, deadline)) return error.PtyStepTimeout;
                 std.debug.print("ConPTY transcript returned composer: cursor={d} captured={d}\n", .{ drive.cursor, capture.items.len });
+            }
+            if (fork_escape and drive.index == 6) {
+                if (!std.mem.eql(u8, keys, "/session\r") or drive.cursor > capture.items.len)
+                    return error.InvalidWindowsForkEscapeFixture;
+                // Nothing follows the lone Escape until the actual fresh
+                // empty raw composer is independently observed on its
+                // exclusive ConPTY, not just inferred from a text marker.
+                const observer_deadline = if (drive.deadline.raw.nanoseconds < deadline.raw.nanoseconds) drive.deadline else deadline;
+                if (proc.expired(ctx.io, observer_deadline)) return error.PtyStepTimeout;
+                _ = try waitComposerObserver(ctx, console, output.read.?, &capture, observer_deadline, .mapped_thinking_empty, child.pid);
+                if (proc.expired(ctx.io, drive.deadline) or proc.expired(ctx.io, deadline)) return error.PtyStepTimeout;
+                std.debug.print("ConPTY fork lone Escape returned empty composer before later keys: cursor={d} captured={d}\n", .{ drive.cursor, capture.items.len });
             }
             if (mapped_thinking_runtime and drive.index == 10) {
                 if (!driving.mappedThinkingMediumReady(drive, capture.items) or !std.mem.eql(u8, keys, "\x1b[18~"))

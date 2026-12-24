@@ -29,6 +29,7 @@ pub const Options = struct {
     force_stream: bool = false,
     fixture_url: ?[]const u8 = null,
     mapped_thinking_fixture: ?MappedThinkingFixture = null,
+    windows_fork_escape: bool = false,
     session: []const u8 = "windows.jsonl",
     no_session: bool = false,
     flags: []const []const u8 = &.{},
@@ -36,6 +37,36 @@ pub const Options = struct {
     stage_timeout_ms: i64 = 5000,
     report_timeout_state: bool = false,
 };
+
+pub const windows_fork_archive = "fork-windows-escape-owner.jsonl";
+pub const windows_fork_query = "FORK-WIN-ESC-8C3D";
+pub const windows_fork_filter = "[1/1] Filter: " ++ windows_fork_query;
+const windows_fork_escape_stages = [_]Stage{
+    .{ .keys = "/fork\r" },
+    .{ .wait_for = .{ .saw = "[2/2] Filter:" }, .keys = "\x1b[A" },
+    .{ .wait_for = .{ .saw = "[1/2] Filter:" }, .keys = "\x1b[B" },
+    .{ .wait_for = .{ .saw = "[2/2] Filter:" }, .keys = "\x1b[B" },
+    .{ .wait_for = .{ .saw = "[1/2] Filter:" }, .keys = windows_fork_query },
+    .{ .wait_for = .{ .saw = windows_fork_filter }, .keys = "\x1b" },
+    .{ .wait_for = .prompt, .keys = "/session\r" },
+    .{ .wait_for = .prompt, .keys = "/quit\r" },
+};
+
+pub fn windowsForkEscapeStages() []const Stage {
+    return &windows_fork_escape_stages;
+}
+
+// The additional Windows observer is restricted to this fictional tape.
+pub fn isWindowsForkEscapeFixture(options: Options) bool {
+    const tape = windowsForkEscapeStages();
+    return options.windows_fork_escape and options.stages.len == tape.len and options.stages.ptr == tape.ptr and
+        options.keys.len == 0 and !options.resume_mode and !options.force_stream and !options.no_session and
+        options.fixture_url != null and options.mapped_thinking_fixture == null and
+        std.mem.eql(u8, options.session, windows_fork_archive) and
+        options.flags.len == 2 and std.mem.eql(u8, options.flags[0], "--no-tools") and
+        std.mem.eql(u8, options.flags[1], "--no-mcp") and options.timeout_ms == 20000 and
+        options.stage_timeout_ms == 5000 and options.report_timeout_state;
+}
 
 const mapped_thinking_runtime = [_]Stage{
     .{ .keys = "/thinking\r" },
