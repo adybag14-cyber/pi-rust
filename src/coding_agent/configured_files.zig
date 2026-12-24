@@ -466,6 +466,14 @@ const Collector = struct {
     // basename and immediate-marker-parent keys as automatic discovery.
     fn allowsEnumeratedSkill(self: *const Collector, logical: []const u8, leaf: []const u8) bool {
         if (self.rules.len == 0) return true;
+        // This already enumerated child uses Pi's exact exclusion precedence.
+        // The directly declared FILE and all other callers keep their rules.
+        for (self.rules) |rule| switch (rule) {
+            .deny_exact => |path| {
+                if (matchesExactRule(path, logical, null)) return false;
+            },
+            else => {},
+        };
         const marker_suffix = "/SKILL.md";
         const parent = if (std.mem.endsWith(u8, logical, marker_suffix))
             logical[0 .. logical.len - marker_suffix.len]
@@ -854,6 +862,32 @@ test "declared directory skill candidates reuse bounded negative basename and ma
         // to use their literal relative-key matcher, not these extra keys.
         try t.expect(allowedByRules(collector.rules, "explicit/review/SKILL.md"));
         try t.expect(allowedByRules(collector.rules, "training/flat-denied.md"));
+    }
+}
+
+test "declared skill directory child exact exclusions win in both rule orders" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const policies = [_][]const u8{
+        "{\"skills\":[\"training\",\"!SKILL.md\",\"!flat-keep.md\",\"-training/review/SKILL.md\",\"+training/review/SKILL.md\",\"-training/flat-denied.md\",\"+training/flat-denied.md\",\"+training/review-extra/SKILL.md\",\"+training/flat-keep.md\"]}",
+        "{\"skills\":[\"training\",\"+training/flat-keep.md\",\"+training/review-extra/SKILL.md\",\"+training/flat-denied.md\",\"-training/flat-denied.md\",\"+training/review/SKILL.md\",\"-training/review/SKILL.md\",\"!flat-keep.md\",\"!SKILL.md\"]}",
+    };
+    for (policies, 0..) |raw, index| {
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        const plan = (try compileScopeFiles(.skill, parsed)) orelse return error.TestUnexpectedResult;
+        const collector: Collector = .{ .gpa = a, .io = t.io, .kind = .skill, .limit = max_configured, .rules = plan.rules[0..plan.rule_count] };
+        try t.expect(!collector.allowsEnumeratedSkill("training/review/SKILL.md", "SKILL.md"));
+        try t.expect(!collector.allowsEnumeratedSkill("training/flat-denied.md", "flat-denied.md"));
+        try t.expect(collector.allowsEnumeratedSkill("training/review-extra/SKILL.md", "SKILL.md"));
+        try t.expect(collector.allowsEnumeratedSkill("training/flat-keep.md", "flat-keep.md"));
+        try t.expect(collector.allowsEnumeratedSkill("training/ordinary.md", "ordinary.md"));
+        try t.expect(!collector.allowsEnumeratedSkill("training/other-marker/SKILL.md", "SKILL.md"));
+        // The old relative-only matcher used by directly declared FILEs
+        // deliberately retains its existing order-sensitive decision.
+        try t.expectEqual(index == 0, allowedByRules(collector.rules, "training/review/SKILL.md"));
+        try t.expectEqual(index == 0, allowedByRules(collector.rules, "training/flat-denied.md"));
     }
 }
 
