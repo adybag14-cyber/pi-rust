@@ -2545,7 +2545,7 @@ fn pickerCommitKeys(ctx: *Case) !void {
             .{ .wait_for = .{ .saw = "[2/2] all Filter:" }, .keys = "no matching row" },
             .{ .wait_for = .{ .saw = "[0/0] all Filter: no matching row" }, .keys = "\x1b[17~" },
             .{ .wait_for = .{ .saw = "[0/0] all Filter: no matching row" }, .keys = "\x1b[18~" },
-            .{ .wait_for = .{ .saw = "[1/2] all Filter:" }, .keys = "\x1b[18~/session\r/quit\r" },
+            .{ .wait_for = .{ .saw = "[2/2] all Filter:" }, .keys = "\x1b[18~/session\r/quit\r" },
         },
     }));
     try Case.contains(no_match, "session id=picker-commit-fixture");
