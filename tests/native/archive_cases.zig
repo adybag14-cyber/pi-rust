@@ -325,7 +325,7 @@ fn directNamedLeafFailureStatus(ctx: *Case) !void {
         const omitted = try std.fmt.allocPrint(ctx.a, "direct-leaf-omit-{d}.jsonl", .{index});
         const invalid = try std.fmt.allocPrint(ctx.a, "direct-leaf-invalid-{d}.jsonl", .{index});
         const invalid_reference = try std.fmt.allocPrint(ctx.a, "direct-leaf-invalid-reference-{d}.jsonl", .{index});
-        const resume = try std.fmt.allocPrint(ctx.a, "direct-leaf-resume-{d}.jsonl", .{index});
+        const resume_output = try std.fmt.allocPrint(ctx.a, "direct-leaf-resume-{d}.jsonl", .{index});
         try ctx.write(input.source, input.bytes);
 
         const direct = try ctx.pi(&.{ "--export", input.source, "--session-leaf", "limit", selected }, .{ .mock = false });
@@ -381,11 +381,11 @@ fn directNamedLeafFailureStatus(ctx: *Case) !void {
         try expect(!(try ctx.exists(invalid)));
         try expect(!(try ctx.exists(invalid_reference)));
 
-        const refused_resume = try ctx.pi(&.{ "--resume", "--export", input.source, "--session-leaf", "limit", resume }, .{ .mock = false, .success = false });
+        const refused_resume = try ctx.pi(&.{ "--resume", "--export", input.source, "--session-leaf", "limit", resume_output }, .{ .mock = false, .success = false });
         try expect(refused_resume.term == .exited and refused_resume.term.exited == 1);
         try eql("", refused_resume.stdout);
         try eql("pi: ConflictingSessions", std.mem.trimEnd(u8, refused_resume.stderr, "\r\n"));
-        try expect(!(try ctx.exists(resume)));
+        try expect(!(try ctx.exists(resume_output)));
         const refused_overwrite = try ctx.pi(&.{ "--export", input.source, "--session-leaf", "limit", selected }, .{ .mock = false, .success = false });
         try expect(refused_overwrite.term == .exited and refused_overwrite.term.exited == 1);
         try eql("", refused_overwrite.stdout);
