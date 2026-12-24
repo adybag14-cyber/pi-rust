@@ -1676,6 +1676,29 @@ pub fn summaryReopenInitial(layout: Layout, original: usize) usize {
     return 0;
 }
 
+test "summary modal reopen anchors visible originals nearest ancestor or last visible fallback" {
+    const t = std.testing;
+    var nodes = [_]Node{
+        .{ .parent = null, .end = 4, .user_turn = true },
+        .{ .parent = 0, .end = 3, .bookkeeping = true },
+        .{ .parent = 1, .end = 3 },
+        .{ .parent = 0, .end = 4, .user_turn = true },
+        .{ .parent = null, .end = 5, .user_turn = true, .labeled = true },
+        .{ .parent = null, .end = 6, .user_turn = true, .labeled = true },
+    };
+    const users: Layout = .{ .tree_with_filter = .{ .nodes = &nodes, .initial = .users } };
+    // Two hidden levels walk back to the visible root, not the later user.
+    try t.expectEqual(@as(usize, 0), summaryReopenInitial(users, 2));
+    try t.expectEqual(@as(usize, 3), summaryReopenInitial(users, 3));
+    const labeled: Layout = .{ .tree_with_filter = .{ .nodes = &nodes, .initial = .labeled } };
+    try t.expectEqual(@as(usize, 5), summaryReopenInitial(labeled, 2));
+    try t.expectEqual(@as(usize, 4), summaryReopenInitial(labeled, 4));
+    try t.expectEqual(@as(usize, 5), summaryReopenInitial(labeled, 5));
+    try t.expectEqual(@as(usize, 2), summaryReopenInitial(.{ .tree = &nodes }, 2));
+    const none: Layout = .{ .tree_with_filter = .{ .nodes = nodes[0..4], .initial = .labeled } };
+    try t.expectEqual(@as(usize, 0), summaryReopenInitial(none, 2));
+}
+
 pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout) !?usize {
     return selectMenuWithTreeKeys(a, io, reader, title, labels, initial, layout, .{});
 }

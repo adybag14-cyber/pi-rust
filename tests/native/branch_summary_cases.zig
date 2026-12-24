@@ -61,9 +61,49 @@ const FilterArm = enum {
     }
 };
 
+const HiddenArm = enum {
+    hidden_ancestor_cancel,
+    hidden_ancestor_abort,
+    hidden_ancestor_confirm,
+    hidden_ancestor_abort_confirm,
+    hidden_fallback_cancel,
+    hidden_fallback_abort,
+    hidden_fallback_confirm,
+    hidden_fallback_abort_confirm,
+
+    fn ancestor(self: HiddenArm) bool {
+        return switch (self) {
+            .hidden_ancestor_cancel, .hidden_ancestor_abort, .hidden_ancestor_confirm, .hidden_ancestor_abort_confirm => true,
+            else => false,
+        };
+    }
+
+    fn aborts(self: HiddenArm) bool {
+        return switch (self) {
+            .hidden_ancestor_abort, .hidden_ancestor_abort_confirm, .hidden_fallback_abort, .hidden_fallback_abort_confirm => true,
+            else => false,
+        };
+    }
+
+    fn confirms(self: HiddenArm) bool {
+        return switch (self) {
+            .hidden_ancestor_confirm, .hidden_ancestor_abort_confirm, .hidden_fallback_confirm, .hidden_fallback_abort_confirm => true,
+            else => false,
+        };
+    }
+
+    fn configuration(self: HiddenArm) FilterConfiguration {
+        return if (self.ancestor())
+            .{ .owner = .users, .expected = .users, .visible_count = 3, .abort = self.aborts() }
+        else
+            .{ .owner = .labeled, .expected = .labeled, .visible_count = 2, .abort = self.aborts() };
+    }
+};
+
 pub const cases = .{
     .{ "test_offline_injected_tree_summary_real_terminal_dispatch", realTerminalDispatch },
     .{ "test_offline_injected_tree_summary_restores_configured_filter", restoresConfiguredFilter },
+    .{ "test_offline_injected_tree_summary_hidden_selection_restores_ancestor_or_last", restoresHiddenSelection },
 };
 
 fn realTerminalDispatch(ctx: *Case) !void {
@@ -199,6 +239,61 @@ fn restoresConfiguredFilter(ctx: *Case) !void {
     }
 }
 
+fn restoresHiddenSelection(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    try ctx.write(marker_name, marker_content);
+    const binary = ctx.binary;
+    ctx.binary = ctx.runner;
+    defer ctx.binary = binary;
+    try ctx.env.put("TERM", "xterm-256color");
+
+    for (std.meta.tags(HiddenArm)) |arm| {
+        const config = arm.configuration();
+        const initial = try std.fmt.allocPrint(ctx.a, " {s} Filter:", .{@tagName(config.expected)});
+        const hidden_text: []const u8 = if (arm.ancestor()) "inactive-parent-fixture" else "shared-fixture-root";
+        const queried = try std.fmt.allocPrint(ctx.a, "[1/1] all Filter: {s}", .{hidden_text});
+        // Users: the hidden inactive assistant's parent is the first visible
+        // root, not its later visible child. Labeled: the hidden root has no
+        // visible ancestor; last visible target, not first labeled outgoing.
+        const restored: []const u8 = if (arm.ancestor()) "[1/3] users Filter:" else "[2/2] labeled Filter:";
+        const select_hidden = [_]Stage{
+            .{ .wait_for = .{ .saw = initial }, .keys = "\x01" },
+            .{ .wait_for = .{ .saw = " all Filter:" }, .keys = hidden_text },
+            .{ .wait_for = .{ .saw = queried }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = modal }, .keys = if (arm.aborts()) "\x1b[B\r" else "\x03" },
+        };
+        const leave = select_hidden ++ [_]Stage{
+            .{ .wait_for = .{ .saw = restored }, .keys = "\x03" },
+        };
+        const confirm = select_hidden ++ [_]Stage{
+            .{ .wait_for = .{ .saw = restored }, .keys = "\r" },
+            // The restored row's summary modal must be newly confirmed.
+            .{ .wait_for = .{ .saw = modal }, .keys = "\r" },
+        };
+        const stages: []const Stage = if (arm.confirms()) &confirm else &leave;
+        const result = try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{ marker_arg, @tagName(arm) },
+            .stages = stages,
+            .timeout_ms = 12_000,
+            .stage_timeout_ms = 5_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        try Case.contains(result.output, queried);
+        try Case.contains(result.output, restored);
+        try Case.contains(result.output, try std.fmt.allocPrint(ctx.a, "tree-summary-host verified {s}", .{@tagName(arm)}));
+        try Case.absent(result.output, "Branch summary saved.");
+        if (arm.aborts()) try Case.contains(result.output, "Branch summarization cancelled.");
+        if (arm.confirms()) {
+            try Case.contains(result.output, "Branch selected.");
+        } else {
+            try Case.absent(result.output, "Branch selected.");
+        }
+    }
+}
+
 const SlashContext = pi.coding_agent.slash.SlashContext;
 const Provider = @typeInfo(@FieldType(SlashContext, "branch_summary_provider")).optional.child;
 const Request = @typeInfo(@typeInfo(@FieldType(Provider, "summarize")).pointer.child).@"fn".params[1].type.?;
@@ -234,9 +329,18 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     const io = init.io;
     const a = init.arena.allocator();
     const gpa = init.gpa;
-    const configured: ?FilterConfiguration = if (std.meta.stringToEnum(FilterArm, raw[9])) |filter_arm| filter_arm.configuration() else null;
+    const hidden_arm = std.meta.stringToEnum(HiddenArm, raw[9]);
+    const configured: ?FilterConfiguration = if (hidden_arm) |hidden_case|
+        hidden_case.configuration()
+    else if (std.meta.stringToEnum(FilterArm, raw[9])) |filter_arm|
+        filter_arm.configuration()
+    else
+        null;
     const arm: Arm = std.meta.stringToEnum(Arm, raw[9]) orelse
-        if (configured) |filter| (if (filter.abort) .abort else .default_after_back) else return error.InvalidTreeSummaryFixture;
+        if (hidden_arm) |hidden_case| (if (hidden_case.aborts()) .abort else .plain) else if (configured) |filter|
+            (if (filter.abort) .abort else .default_after_back)
+        else
+            return error.InvalidTreeSummaryFixture;
     const cwd = try Io.Dir.cwd().realPathFileAlloc(io, ".", a);
     const case_leaf = std.fs.path.basename(cwd);
     const run_leaf = std.fs.path.basename(std.fs.path.dirname(cwd) orelse return error.InvalidTreeSummaryFixture);
@@ -286,9 +390,15 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     const hidden = try store.session.appendMessage(prior, "custom", "withheld-custom-fixture", null, null);
     const tip = try store.session.appendMessage(hidden, "assistant", "outgoing-visible-answer", null, null);
     if (configured) |filter| if (filter.expected == .labeled) {
-        try store.session.setLabel(root, "fixture root label", null);
+        // In the hidden-root scenario there is deliberately no visible
+        // ancestor. The two labels are on outgoing and alternate user rows.
+        if (hidden_arm != null)
+            try store.session.setLabel(outgoing, "fixture outgoing label", null)
+        else
+            try store.session.setLabel(root, "fixture root label", null);
         try store.session.setLabel(selected, "fixture chosen label", null);
     };
+    const root_copy = try a.dupe(u8, root);
     const parent_copy = try a.dupe(u8, selected_parent);
     const selected_copy = try a.dupe(u8, selected);
     const tip_copy = try a.dupe(u8, tip);
@@ -355,7 +465,29 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
         break :selected_result try pi.coding_agent.pickers.dispatch(ctx, reader, "/tree");
     };
     const t = std.testing;
-    if (arm == .abort) {
+    if (hidden_arm) |hidden_case| {
+        try t.expectEqual(@as(usize, if (hidden_case.aborts()) 1 else 0), fixture.calls);
+        try t.expectEqual(count, store.session.entries.items.len);
+        if (!hidden_case.confirms()) {
+            // Restoring focus to an alternate visible row must not select
+            // it or take a draft. The entire saved archive stays identical.
+            try t.expect(result == .handled);
+            try t.expectEqualStrings(tip_copy, store.session.lastEntryId().?);
+            const after = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+            try t.expectEqualStrings(before, after);
+        } else {
+            try t.expect(result == .switched);
+            if (hidden_case.ancestor()) {
+                try t.expect(result.switched == null);
+                try t.expectEqualStrings(root_copy, store.session.lastEntryId().?);
+            } else {
+                const draft = result.switched orelse return error.ExpectedFixtureDraft;
+                defer gpa.free(draft);
+                try t.expectEqualStrings(target_text, draft);
+                try t.expectEqualStrings(parent_copy, store.session.lastEntryId().?);
+            }
+        }
+    } else if (arm == .abort) {
         try t.expect(result == .handled);
         try t.expectEqual(@as(usize, 1), fixture.calls);
         try t.expectEqualStrings(tip_copy, store.session.lastEntryId().?);
