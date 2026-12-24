@@ -205,6 +205,7 @@ const Menu = struct {
     startup_save: ?StartupSaveGesture = null,
     owned_tree_all_toggle: bool = false,
     tree_editor_pages: ?TreeEditorPages = null,
+    tree_query_delete: ?TreeQueryDelete = null,
     owned_cancelled: ?*bool = null,
     fork_newest_matching: bool = false,
     fork_escape_timeout_ms: ?u16 = null,
@@ -500,6 +501,19 @@ const Menu = struct {
         self.rememberTreeQueryMove(previous);
         // A displaced or explicitly unbound chord must not fall through.
         return true;
+    }
+
+    fn treeQueryDeleteShortcut(self: *Menu, key: Key) bool {
+        const deletion = self.tree_query_delete orelse return false;
+        if (self.tree == null) return false;
+        if (deletion.matches(key)) {
+            if (self.len != 0)
+                self.changeQueryLength(@import("grapheme.zig").previous(self.query[0..self.len], self.len));
+            return true;
+        }
+        // An explicitly displaced or removed physical Backspace must not
+        // fall through to the legacy raw query-edit switch.
+        return key == .backspace or key == .@"shift+backspace";
     }
 
     fn rememberTreeQueryMove(self: *Menu, previous: usize) void {
@@ -1583,13 +1597,15 @@ const Menu = struct {
                 if (direct) |key| {
                     if (self.shortcutCopy(key)) |row| return row;
                     if (self.treeShortcut(key)) continue;
+                    if (self.treeQueryDeleteShortcut(key)) continue;
                     // Displaced tree filter chords do not fall through to
                     // EOF or query clearing in this scoped picker.
                     if (self.direct_tree_filter_toggles and (key == .@"ctrl+d" or key == .@"ctrl+u")) continue;
                 }
-                if (b == 0x02 or b == 0x06) if (Key.editorControl(b)) |key| {
+                if (Key.editorControl(b)) |key| {
+                    if (self.treeQueryDeleteShortcut(key)) continue;
                     if (self.treeEditorPageShortcut(key)) continue;
-                };
+                }
             }
             switch (b) {
                 3 => return self.reportCancellation(),
@@ -1657,6 +1673,7 @@ const Menu = struct {
                             else => {},
                         };
                         if (self.pickerMoveShortcut(key)) continue;
+                        if (self.treeQueryDeleteShortcut(key)) continue;
                         if (self.treeEditorPageShortcut(key)) continue;
                         if (self.wrappedExcerptMotion(key, wrapped_geometry)) continue;
                         // A removed modified chord does not fall back to the
@@ -1966,6 +1983,7 @@ pub const PickerKeys = struct {
     direct_tree_filter_toggles: bool = false,
     owned_tree_all_toggle: bool = false,
     tree_editor_pages: ?TreeEditorPages = null,
+    tree_query_delete: ?TreeQueryDelete = null,
     tree_escape_timeout_ms: ?u16 = null,
     moves: keymap.PickerMoveBindings = .{},
     transcript: ?keymap.TranscriptBindings = null,
@@ -2017,6 +2035,32 @@ pub const TreeEditorPages = struct {
             .@"ctrl+f" => self.forward,
             else => null,
         };
+    }
+};
+
+/// Only the effective backward-delete action is admitted into an ordinary
+/// owned tree's literal search field. Never install an editor command, a
+/// macro, or a general editor gesture in a picker.
+pub const TreeQueryDelete = struct {
+    keys: std.enums.EnumSet(Key) = .initEmpty(),
+
+    pub fn fromBindings(bindings: ?*const keymap.Bindings) TreeQueryDelete {
+        var result: TreeQueryDelete = .{};
+        for (std.meta.tags(Key)) |key| {
+            const normal = key.nativeEdit();
+            const effective: ?keymap.Edit = if (bindings) |map| mapped: {
+                if (map.gesture(key)) |action| break :mapped action;
+                if (map.lookup(key) != null) break :mapped null;
+                if (normal) |action| if (map.replaces(action)) break :mapped null;
+                break :mapped normal;
+            } else normal;
+            if (effective == .@"tui.editor.deleteCharBackward") result.keys.insert(key);
+        }
+        return result;
+    }
+
+    fn matches(self: TreeQueryDelete, key: Key) bool {
+        return self.keys.contains(key);
     }
 };
 
@@ -2232,6 +2276,7 @@ fn selectMenuImpl(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
         .direct_tree_filter_toggles = bindings.direct_tree_filter_toggles,
         .owned_tree_all_toggle = bindings.owned_tree_all_toggle and bindings.direct_tree_filter_toggles and cancelled == null,
         .tree_editor_pages = if (bindings.owned_tree_all_toggle and bindings.direct_tree_filter_toggles and cancelled == null) bindings.tree_editor_pages else null,
+        .tree_query_delete = if (bindings.owned_tree_all_toggle and bindings.direct_tree_filter_toggles and cancelled == null) bindings.tree_query_delete else null,
         .editable_tree = bindings.editable_tree,
         .picker_moves = bindings.moves,
         .transcript_moves = bindings.transcript,

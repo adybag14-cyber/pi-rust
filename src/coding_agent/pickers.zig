@@ -1638,6 +1638,7 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
                 .direct_tree_filter_toggles = true,
                 .owned_tree_all_toggle = owned_tree,
                 .tree_editor_pages = if (owned_tree) picker.TreeEditorPages.fromBindings(ctx.bindings) else null,
+                .tree_query_delete = if (owned_tree) picker.TreeQueryDelete.fromBindings(ctx.bindings) else null,
                 .tree_escape_timeout_ms = if (owned_tree) ctx.owned_tree_escape_timeout_ms else null,
                 .moves = profileMoves(ctx),
                 .tree_copy = copy,
