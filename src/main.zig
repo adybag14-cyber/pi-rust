@@ -1646,6 +1646,16 @@ fn start(init: std.process.Init) !void {
             if (try coding.slash.handleReadOnly(slash_ctx, trimmed)) continue;
             const resume_picker = std.mem.eql(u8, trimmed, "/resume");
             const resume_direct = std.mem.startsWith(u8, trimmed, "/resume ");
+            const fork_picker = std.mem.eql(u8, trimmed, "/fork");
+            const clone_direct = std.mem.eql(u8, trimmed, "/clone") or std.mem.startsWith(u8, trimmed, "/clone ");
+            var status_derived_id_buffer: [128]u8 = undefined;
+            const status_derived_previous: ?[]const u8 = identity: {
+                if ((!fork_picker and !clone_direct) or !local_fullscreen_terminal or !screen_open or !paste_enabled or !program_status.enabled or sess.foreign_source or store.path == null)
+                    break :identity null;
+                agent.session.validateSessionId(sess.id) catch break :identity null;
+                @memcpy(status_derived_id_buffer[0..sess.id.len], sess.id);
+                break :identity status_derived_id_buffer[0..sess.id.len];
+            };
             var native_resume_origin = false;
             var status_resume_id_buffer: [128]u8 = undefined;
             const status_resume_previous: ?[]const u8 = identity: {
@@ -1686,6 +1696,8 @@ fn start(init: std.process.Init) !void {
                         history.clear(gpa);
                         try store.save(io);
                         if (native_resume_origin) ResumeStatus.report(program_status, status_resume_previous, sess);
+                        if (fork_picker and prefill != null and store.exists and store.path != null and !sess.dirty)
+                            ResumeStatus.report(program_status, status_derived_previous, sess);
                         continue;
                     },
                 }
@@ -1718,6 +1730,8 @@ fn start(init: std.process.Init) !void {
                 .handled, .navigated => {
                     try store.save(io);
                     if (sr == .navigated and native_resume_origin) ResumeStatus.report(program_status, status_resume_previous, sess);
+                    if (sr == .navigated and clone_direct and store.exists and store.path != null and !sess.dirty)
+                        ResumeStatus.report(program_status, status_derived_previous, sess);
                     if (sr == .navigated) {
                         if (status_new_previous) |prior_id| {
                             if (!sess.foreign_source) {

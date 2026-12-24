@@ -1103,6 +1103,8 @@ test "dirty stale source save refuses native resume and new without a navigation
     try t.expectEqualStrings("failed-save-origin", store.session.id);
 
     try t.expectError(error.SessionChanged, handle(ctx, "/new"));
+    try t.expectError(error.SessionChanged, handle(ctx, "/clone"));
+    try t.expectError(error.SessionChanged, store.forkBefore(io, gpa, source_tip));
     try t.expectEqualStrings("failed-save-origin", store.session.id);
     try t.expectEqualStrings(source_path, store.path.?);
     try t.expectEqualStrings(source_tip, store.session.lastEntryId().?);
