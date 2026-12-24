@@ -81,6 +81,9 @@ pub const SlashContext = struct {
     local_fullscreen: bool = false,
     // The same direct launcher also owns the current alternate buffer.
     local_transcript_viewport: bool = false,
+    // Optional, explicitly injected synchronous host callback. The normal
+    // launcher does not bind a live model or grant context disclosure here.
+    branch_summary_provider: ?@import("branch_preview.zig").SummaryProvider = null,
     local_compaction_notice: bool = false,
     program_status: ?@import("../tui/capabilities.zig").ProgramStatus = null,
     keybindings_source: @import("../tui/keys.zig").Source = .none,
