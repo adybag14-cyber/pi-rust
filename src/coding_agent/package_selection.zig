@@ -455,7 +455,7 @@ fn parseInstalledProjectMembers(a: Allocator, value: std.json.Value, comptime ki
     };
     const signed = if (held_registered and value == .array and value.array.items.len <= max) found: {
         for (value.array.items) |item| {
-            if (item == .string and (std.mem.startsWith(u8, item.string, "-") or std.mem.startsWith(u8, item.string, "!"))) break :found true;
+            if (item == .string and (std.mem.startsWith(u8, item.string, "-") or std.mem.startsWith(u8, item.string, "!") or std.mem.startsWith(u8, item.string, "+"))) break :found true;
         }
         break :found false;
     } else false;
@@ -482,14 +482,17 @@ fn parseInstalledProjectMembers(a: Allocator, value: std.json.Value, comptime ki
     };
     var positives: [max][]const u8 = undefined;
     var exclusions: [max][]const u8 = undefined;
-    var marker_parent_fallback: [max]bool = undefined;
+    var restorations: [max][]const u8 = undefined;
+    var forced_exclusion: [max]bool = undefined;
     var positive_count: usize = 0;
     var exclusion_count: usize = 0;
+    var restoration_count: usize = 0;
     for (value.array.items) |item| {
         if (item != .string) return invalid;
         const literal_only = std.mem.startsWith(u8, item.string, "!");
         const subtract = literal_only or std.mem.startsWith(u8, item.string, "-");
-        const raw = if (subtract) item.string[1..] else item.string;
+        const restore = std.mem.startsWith(u8, item.string, "+");
+        const raw = if (subtract or restore) item.string[1..] else item.string;
         const member = switch (kind) {
             .skill => if (subtract and !literal_only) try literalInstalledSkillExclusion(raw) else try packages.literalSkillMember(raw),
             .prompt => try packages.literalPromptMember(raw),
@@ -498,19 +501,22 @@ fn parseInstalledProjectMembers(a: Allocator, value: std.json.Value, comptime ki
         // This bounded negative literal may only name an existing fully
         // relative file. No basename, parent, wildcard or alias is introduced.
         if (literal_only and (!std.mem.eql(u8, raw, member) or std.mem.indexOfScalar(u8, member, '/') == null)) return invalid_path;
-        const names = if (subtract) &exclusions else &positives;
-        const count = if (subtract) &exclusion_count else &positive_count;
+        const names = if (subtract) &exclusions else if (restore) &restorations else &positives;
+        const count = if (subtract) &exclusion_count else if (restore) &restoration_count else &positive_count;
         for (names[0..count.*]) |prior| {
             if (sameInstalledProjectMember(kind, prior, member)) return duplicate;
         }
         names[count.*] = member;
-        if (subtract) marker_parent_fallback[count.*] = !literal_only;
+        if (subtract) forced_exclusion[count.*] = !literal_only;
         count.* += 1;
     }
-    if (positive_count == 0) return invalid;
+    // No signed-only list may imply all manifest resources. Preserve the
+    // prior path refusal for a '+' that has no explicit positive member.
+    if (positive_count == 0) return if (restoration_count != 0) invalid_path else invalid;
 
-    var removed = [_]bool{false} ** max;
-    for (exclusions[0..exclusion_count], marker_parent_fallback[0..exclusion_count]) |member, allow_parent| {
+    var soft_removed = [_]bool{false} ** max;
+    var forced_removed = [_]bool{false} ** max;
+    for (exclusions[0..exclusion_count], forced_exclusion[0..exclusion_count]) |member, forced| {
         // Preserve byte-exact normalized identity; no case or path aliases
         // are introduced by subtraction, even for an admitted palette list.
         const exact: ?usize = for (positives[0..positive_count], 0..) |name, i| {
@@ -519,21 +525,44 @@ fn parseInstalledProjectMembers(a: Allocator, value: std.json.Value, comptime ki
         // Preserve the existing exact-file decision first. Only an unmatched
         // signed '-' skill exclusion can name one immediate listed marker
         // parent; a literal '!' is exact-file-only.
-        const index = exact orelse if (kind == .skill and allow_parent)
+        const index = exact orelse if (kind == .skill and forced)
             (try installedSkillMarkerParent(positives[0..positive_count], member)) orelse return invalid
         else
             return invalid;
-        if (removed[index]) return duplicate;
-        removed[index] = true;
+        // The incumbent mixed-negative collision refusal is unchanged,
+        // including when '-' reaches the same listed marker by its parent.
+        if (soft_removed[index] or forced_removed[index]) return duplicate;
+        if (forced) forced_removed[index] = true else soft_removed[index] = true;
     }
+
+    var restored = [_]bool{false} ** max;
+    for (restorations[0..restoration_count]) |member| {
+        // '+' may only restore one of the explicitly positive file
+        // literals in this category. It cannot discover or add a member.
+        const index: usize = for (positives[0..positive_count], 0..) |name, i| {
+            if (std.mem.eql(u8, member, name)) break i;
+        } else return invalid_path;
+        if (restored[index]) return duplicate;
+        restored[index] = true;
+    }
+
+    // Positive selection, then !, then +, then -. Unaffected members keep
+    // their order; restored members append in original positive order.
+    // A final forced exclusion always wins over a restoration.
+    var remaining: [max][]const u8 = undefined;
     var kept: usize = 0;
     for (positives[0..positive_count], 0..) |name, i| {
-        if (removed[i]) continue;
-        positives[kept] = name;
+        if (soft_removed[i] or forced_removed[i]) continue;
+        remaining[kept] = name;
+        kept += 1;
+    }
+    for (positives[0..positive_count], 0..) |name, i| {
+        if (!soft_removed[i] or !restored[i] or forced_removed[i]) continue;
+        remaining[kept] = name;
         kept += 1;
     }
     // Even complete exhaustion is an explicit typed empty selection.
-    return copyNames(a, positives[0..kept]);
+    return copyNames(a, remaining[0..kept]);
 }
 
 fn parseMarkdownDenials(a: Allocator, value: std.json.Value, comptime skill: bool) ![]const []const u8 {
@@ -1501,6 +1530,95 @@ test "held registered project literal bang file exclusions only subtract exact p
     try t.expectError(error.InvalidPackageSkillPath, parseInstalledProjectMembers(a, no_parent, .skill, true));
 }
 
+test "held project exact force restores only listed positives with stable exclusion precedence" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Fixture = struct {
+        fn parseList(alloc: Allocator, items: []const []const u8) !std.json.Value {
+            return std.json.parseFromSliceLeaky(std.json.Value, alloc, try std.json.Stringify.valueAlloc(alloc, items, .{}), .{});
+        }
+    };
+    inline for ([_]InstalledProjectMemberKind{ .skill, .prompt, .palette }) |kind| {
+        const directory = switch (kind) {
+            .skill => "skills/",
+            .prompt => "prompts/",
+            .palette => "palettes/",
+        };
+        const extension = if (kind == .palette) ".json" else ".md";
+        const first = directory ++ "restore-first" ++ extension;
+        const keep_first = directory ++ "keep-first" ++ extension;
+        const forced = directory ++ "force-drop" ++ extension;
+        const second = directory ++ "restore-second" ++ extension;
+        const keep_second = directory ++ "keep-second" ++ extension;
+        const soft_drop = directory ++ "soft-drop" ++ extension;
+        const bang_first = "!" ++ first;
+        const bang_second = "!" ++ second;
+        const bang_drop = "!" ++ soft_drop;
+        const plus_first = "+" ++ first;
+        const plus_second = "+" ++ second;
+        const plus_forced = "+" ++ forced;
+        const minus_forced = "-" ++ forced;
+        const invalid_path = switch (kind) {
+            .skill => error.InvalidPackageSkillPath,
+            .prompt => error.InvalidPackagePromptPath,
+            .palette => error.InvalidPackagePalettePath,
+        };
+        const invalid = switch (kind) {
+            .skill => error.InvalidPackageSkillFilter,
+            .prompt => error.InvalidPackagePromptFilter,
+            .palette => error.InvalidPackagePaletteFilter,
+        };
+        const duplicate = switch (kind) {
+            .skill => error.DuplicatePackageSkillPath,
+            .prompt => error.DuplicatePackagePromptPath,
+            .palette => error.DuplicatePackagePalettePath,
+        };
+        for ([_][]const []const u8{
+            &.{ first, keep_first, forced, second, keep_second, soft_drop, bang_first, bang_second, bang_drop, plus_second, plus_first, plus_forced, minus_forced },
+            &.{ minus_forced, plus_first, bang_drop, plus_forced, first, bang_second, keep_first, forced, plus_second, second, bang_first, keep_second, soft_drop },
+        }) |items| {
+            const value = try Fixture.parseList(a, items);
+            const selected = try parseInstalledProjectMembers(a, value, kind, true);
+            try t.expectEqual(@as(usize, 4), selected.len);
+            try t.expectEqualStrings(keep_first, selected[0]);
+            try t.expectEqualStrings(keep_second, selected[1]);
+            try t.expectEqualStrings(first, selected[2]);
+            try t.expectEqualStrings(second, selected[3]);
+            try t.expectError(invalid_path, parseInstalledProjectMembers(a, value, kind, false));
+        }
+        const retained = try parseInstalledProjectMembers(a, try Fixture.parseList(a, &.{ first, plus_first, keep_first }), kind, true);
+        try t.expectEqual(@as(usize, 2), retained.len);
+        try t.expectEqualStrings(first, retained[0]);
+        try t.expectEqualStrings(keep_first, retained[1]);
+        const exhausted = try parseInstalledProjectMembers(a, try Fixture.parseList(a, &.{ plus_forced, minus_forced, forced }), kind, true);
+        try t.expectEqual(@as(usize, 0), exhausted.len);
+
+        const refuses = [_]struct { list: []const []const u8, failure: anyerror }{
+            .{ .list = &.{plus_first}, .failure = invalid_path },
+            .{ .list = &.{ first, plus_second }, .failure = invalid_path },
+            .{ .list = &.{ first, "+" ++ directory ++ "*" ++ extension }, .failure = invalid_path },
+            .{ .list = &.{ first, "+../" ++ first }, .failure = invalid_path },
+            .{ .list = &.{ first, "+" ++ directory ++ "RESTORE-first" ++ extension }, .failure = invalid_path },
+            .{ .list = &.{ first, plus_first, plus_first }, .failure = duplicate },
+            .{ .list = &.{ first, plus_first, "+./" ++ first }, .failure = duplicate },
+            .{ .list = &.{ first, plus_first, bang_first, "-" ++ first }, .failure = duplicate },
+            .{ .list = &.{ first, plus_first, bang_second }, .failure = invalid },
+            .{ .list = &.{ first, plus_first, first }, .failure = duplicate },
+        };
+        for (refuses) |row| {
+            try t.expectError(row.failure, parseInstalledProjectMembers(a, try Fixture.parseList(a, row.list), kind, true));
+        }
+        if (kind == .skill) {
+            const marker = "skills/example/SKILL.md";
+            const empty = try parseInstalledProjectMembers(a, try Fixture.parseList(a, &.{ marker, "+" ++ marker, "-skills/example" }), kind, true);
+            try t.expectEqual(@as(usize, 0), empty.len);
+            try t.expectError(duplicate, parseInstalledProjectMembers(a, try Fixture.parseList(a, &.{ marker, "+" ++ marker, "-" ++ "skills/example", "!" ++ marker }), kind, true));
+            try t.expectError(invalid_path, parseInstalledProjectMembers(a, try Fixture.parseList(a, &.{ marker, "+skills/example" }), kind, true));
+        }
+    }
+}
 test "held project skill exclusions match only one immediate listed marker parent" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
