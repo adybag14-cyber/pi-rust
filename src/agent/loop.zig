@@ -575,6 +575,98 @@ pub fn runStored(
     return runStoredWithAdapterObservation(gpa, io, cwd, client, store, user_message, config, on_event, event_ctx, null);
 }
 
+/// Internal SDK-only starting block. Message contents are already owned
+/// by the explicit caller for the duration of the ordinary run.
+pub const StartingCustom = struct {
+    custom_type: []const u8,
+    content: []const u8,
+    display: bool,
+};
+
+pub const StartingCustomBlock = struct {
+    messages: []const StartingCustom = &.{},
+    ids: [9][32]u8 = undefined,
+    lengths: [9]usize = undefined,
+    count: usize = 0,
+    rejected: bool = false,
+    committed: bool = false,
+
+    fn validate(block: *const StartingCustomBlock) !void {
+        if (block.count != 0 or block.rejected or block.committed) return error.InvalidStartingCustomBlock;
+        if (block.messages.len > 8) return error.TooManyNextTurnCustomMessages;
+        var bytes: usize = 0;
+        for (block.messages) |message| {
+            if (!session_mod.validLabel(message.custom_type)) return error.InvalidCustomType;
+            if (message.content.len > 64 * 1024 - bytes) return error.NextTurnCustomBatchTooLarge;
+            if (std.mem.indexOfScalar(u8, message.content, 0) != null or !std.unicode.utf8ValidateSlice(message.content))
+                return error.BinaryInputNotSupported;
+            bytes += message.content.len;
+        }
+    }
+
+    fn record(block: *StartingCustomBlock, id: []const u8) void {
+        // Session.append generates mN IDs bounded by signed 64-bit sequence.
+        std.debug.assert(block.count < block.ids.len and id.len <= block.ids[0].len);
+        @memcpy(block.ids[block.count][0..id.len], id);
+        block.lengths[block.count] = id.len;
+        block.count += 1;
+    }
+
+    fn idAt(block: *const StartingCustomBlock, index: usize) []const u8 {
+        return block.ids[index][0..block.lengths[index]];
+    }
+
+    pub fn customIdAt(block: *const StartingCustomBlock, index: usize) []const u8 {
+        std.debug.assert(block.committed and index < block.messages.len);
+        return block.idAt(index + 1);
+    }
+
+    fn reject(block: *StartingCustomBlock, sess: *session_mod.Session, mark: session_mod.Session.PendingStartingInput) void {
+        var rows: [9][]const u8 = undefined;
+        for (rows[0..block.count], 0..) |*row, i| row.* = block.idAt(i);
+        block.rejected = sess.discardRejectedStartingInput(mark, rows[0..block.count]);
+    }
+
+    fn recordCommit(block: *StartingCustomBlock) void {
+        if (!block.rejected and block.count == block.messages.len + 1) block.committed = true;
+    }
+};
+
+/// Run the already admitted ordinary SDK prompt with its explicit typed
+/// starting context. The legacy entrypoints always pass no starting block.
+pub fn runStoredWithStartingCustom(
+    gpa: std.mem.Allocator,
+    io: Io,
+    cwd: []const u8,
+    client: ai.ModelClient,
+    store: *session_mod.Store,
+    user_message: []const u8,
+    config: AgentConfig,
+    on_event: ?EventHandler,
+    event_ctx: ?*anyopaque,
+    block: *StartingCustomBlock,
+) !RunResult {
+    try block.validate();
+    if (block.messages.len == 0) return runStored(gpa, io, cwd, client, store, user_message, config, on_event, event_ctx);
+    const before = store.session.next_seq;
+    var cfg = config;
+    cfg.checkpoint = store;
+    var result = runObserved(gpa, io, cwd, client, &store.session, user_message, cfg, on_event, event_ctx, null, block) catch |err| {
+        // An entirely rejected initial block consumed more than one ID,
+        // but it did not commit history. Preserve the old error-save rule
+        // for every completed assistant/tool boundary or unproven rollback.
+        if (!block.rejected and store.session.next_seq > before +| 1) {
+            try store.save(io);
+            block.recordCommit();
+        }
+        return err;
+    };
+    errdefer result.deinit(gpa);
+    try store.save(io);
+    block.recordCommit();
+    return result;
+}
+
 pub fn runStoredWithAdapterObservation(
     gpa: std.mem.Allocator,
     io: Io,
@@ -590,7 +682,7 @@ pub fn runStoredWithAdapterObservation(
     const before = store.session.next_seq;
     var cfg = config;
     cfg.checkpoint = store;
-    var result = runObserved(gpa, io, cwd, client, &store.session, user_message, cfg, on_event, event_ctx, observer) catch |err| {
+    var result = runObserved(gpa, io, cwd, client, &store.session, user_message, cfg, on_event, event_ctx, observer, null) catch |err| {
         if (store.session.next_seq > before +| 1) try store.save(io);
         return err;
     };
@@ -610,7 +702,7 @@ pub fn run(
     on_event: ?EventHandler,
     event_ctx: ?*anyopaque,
 ) !RunResult {
-    return runObserved(gpa, io, cwd, client, sess, user_message, config, on_event, event_ctx, null);
+    return runObserved(gpa, io, cwd, client, sess, user_message, config, on_event, event_ctx, null, null);
 }
 
 fn runObserved(
@@ -624,6 +716,7 @@ fn runObserved(
     on_event: ?EventHandler,
     event_ctx: ?*anyopaque,
     observer: ?AdapterObserver,
+    starting: ?*StartingCustomBlock,
 ) !RunResult {
     if (config.checkpoint) |store| {
         if (&store.session != sess) return error.InvalidSessionCheckpoint;
@@ -635,7 +728,11 @@ fn runObserved(
         const active = try sess.branchEntries(gpa);
         defer gpa.free(active);
         const usage = config.usage(active, schemas);
-        if (context_budget.plan(active, usage, context_budget.pendingTokens(user_message, config.input_images.len))) |plan| {
+        var pending_tokens = context_budget.pendingTokens(user_message, config.input_images.len);
+        if (starting) |block| for (block.messages) |message| {
+            pending_tokens +|= context_budget.pendingTokens(message.content, 0);
+        };
+        if (context_budget.plan(active, usage, pending_tokens)) |plan| {
             try automaticProjection(io, sess, config, plan, usage, false, on_event, event_ctx);
             if (config.inbox) |q| if (q.aborted()) return error.Aborted;
         }
@@ -644,14 +741,35 @@ fn runObserved(
     defer scratch.deinit();
     var media = Attachments{ .arena = scratch.allocator(), .blocked = config.block_images or config.model_blocks_images };
     var pending = sess.beforeInput();
-    errdefer sess.discardRejectedInput(pending);
+    var mixed: ?session_mod.Session.PendingStartingInput = if (starting != null) try sess.beforeStartingInput() else null;
+    errdefer {
+        if (mixed) |mark| {
+            starting.?.reject(sess, mark);
+        } else sess.discardRejectedInput(pending);
+    }
     try appendUser(io, sess, user_message, config.input_images, &media, on_event, event_ctx);
-    // The current tip's ID is borrowed until the next mutation. Keep an
-    // owned fence so a projection can preserve this entire in-flight run.
+    if (starting) |block| block.record(sess.lastEntryId().?);
+    // Keep the original user-entry fence, before the next-turn customs.
+    // An in-flight projection must preserve the entire starting block.
     const first_input: ?[]const u8 = if (config.auto_compact and config.compaction.window() != null)
         try scratch.allocator().dupe(u8, sess.lastEntryId().?)
     else
         null;
+    if (starting) |block| {
+        if (config.inbox) |q| if (q.aborted()) return error.Aborted;
+        for (block.messages) |message| {
+            const id = try sess.append(.{
+                .id = "",
+                .parent_id = sess.lastEntryId(),
+                .role = "custom",
+                .custom_type = message.custom_type,
+                .content = message.content,
+                .display = message.display,
+                .timestamp_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()),
+            });
+            block.record(id);
+        }
+    }
     var projected_midrun = false;
 
     var turns: usize = 0;
@@ -698,6 +816,9 @@ fn runObserved(
             .source_stamp = session_mod.isoTimestamp(try session_mod.iso(request.allocator(), Io.Timestamp.now(io, .real).toMilliseconds())),
         });
 
+        // From the first completed assistant onward the old rollback and
+        // tool/checkpoint boundaries apply without a mixed-input exception.
+        mixed = null;
         const current_text = try gpa.dupe(u8, response.content);
         gpa.free(last_text);
         last_text = current_text;
@@ -764,7 +885,10 @@ fn runObserved(
         }
         // A complete tool batch is a provider-replayable boundary. Do not
         // issue another request until its effects have a durable transcript.
-        if (config.checkpoint) |store| try store.save(io);
+        if (config.checkpoint) |store| {
+            try store.save(io);
+            if (starting) |block| block.recordCommit();
+        }
         pending = sess.beforeInput();
         if (config.inbox) |q| if (q.aborted()) return error.Aborted;
         if (first_input) |fence| {
