@@ -45,6 +45,7 @@ pub const cases = .{
     .{ "test_rpc_closeout_session_title_line_break_normalization", normalizedTitles },
     .{ "test_rpc_same_effective_title_keeps_clean_native_archive_bytes", sameEffectiveRpcTitle },
     .{ "test_rpc_opt_in_session_info_reports_effective_titles_without_extra_frames", sessionStateEvents },
+    .{ "test_rpc_ordinary_bare_switch_checks_resolved_identity_before_replacing_owner", rpcBareSwitchIdentity },
     .{ "test_rpc_no_save_switch_validates_exact_target_and_retains_stale_source", guardedExactSwitch },
     .{ "test_rpc_generated_setup_defers_title_and_parent_until_conversation", generatedRpcMetadata },
     .{ "test_rpc_new_session_empty_parent_matches_omission_without_bypassing_dirty_source_safeguards", emptyRpcGeneratedParent },
@@ -1911,6 +1912,136 @@ fn sessionStateEvents(ctx: *Case) !void {
     const data = try Case.data(recovered[0]);
     try eql("第二", try text(data, "sessionName"));
     try std.testing.expectEqual(@as(i64, 0), try num(data, "messageCount"));
+}
+
+fn rpcBareSwitchIdentity(ctx: *Case) !void {
+    const store_dir = "rpc-identity-store";
+    const source = "rpc-identity-source.jsonl";
+    const source_bytes =
+        \\{"type":"header","id":"identity-source","cwd":".","name":"Owned current source","tipId":"s"}
+        \\{"type":"message","id":"s","role":"user","content":"fictional active source"}
+        \\
+    ;
+    const wrong_native =
+        \\{"type":"header","id":"unrelated-native","cwd":".","name":"Owned literal target","tipId":"w"}
+        \\{"type":"message","id":"w","role":"user","content":"fictional literal target"}
+        \\
+    ;
+    const exact_neighbor =
+        \\{"type":"header","id":"claimed","cwd":".","name":"Owned exact neighbor","tipId":"n"}
+        \\{"type":"message","id":"n","role":"user","content":"fictional neighbor must not win after mismatch"}
+        \\
+    ;
+    const wrong_foreign =
+        \\{"type":"session","version":3,"id":"foreign-unrelated","cwd":"."}
+        \\{"type":"message","id":"f","parentId":null,"message":{"role":"user","content":"fictional foreign mismatch"}}
+        \\
+    ;
+    const good_basename =
+        \\{"type":"header","id":"prefix-full","cwd":".","name":"Owned basename prefix","tipId":"p"}
+        \\{"type":"message","id":"p","role":"user","content":"fictional prefix"}
+        \\
+    ;
+    const catalogue_exact =
+        \\{"type":"header","id":"catalogue-exact","cwd":".","name":"Owned catalogue exact","tipId":"e"}
+        \\{"type":"message","id":"e","role":"user","content":"fictional catalogue exact"}
+        \\
+    ;
+    const catalogue_long =
+        \\{"type":"header","id":"catalogue-exact-longer","cwd":".","name":"Owned longer neighbor","tipId":"l"}
+        \\{"type":"message","id":"l","role":"user","content":"fictional longer neighbor"}
+        \\
+    ;
+    const catalogue_unique =
+        \\{"type":"header","id":"catalogue-unique-full","cwd":".","name":"Owned catalogue prefix","tipId":"u"}
+        \\{"type":"message","id":"u","role":"user","content":"fictional catalogue prefix"}
+        \\
+    ;
+    const ambiguous_one =
+        \\{"type":"header","id":"ambig-one","cwd":".","tipId":"a"}
+        \\{"type":"message","id":"a","role":"user","content":"fictional ambiguity one"}
+        \\
+    ;
+    const ambiguous_two =
+        \\{"type":"header","id":"ambig-two","cwd":".","tipId":"b"}
+        \\{"type":"message","id":"b","role":"user","content":"fictional ambiguity two"}
+        \\
+    ;
+    const stored = [_]struct { path: []const u8, bytes: []const u8 }{
+        .{ .path = store_dir ++ "/claimed.jsonl", .bytes = wrong_native },
+        .{ .path = store_dir ++ "/real-neighbor.jsonl", .bytes = exact_neighbor },
+        .{ .path = store_dir ++ "/foreign-claim.jsonl", .bytes = wrong_foreign },
+        .{ .path = store_dir ++ "/prefix.jsonl", .bytes = good_basename },
+        .{ .path = store_dir ++ "/different-name.jsonl", .bytes = catalogue_exact },
+        .{ .path = store_dir ++ "/longer-name.jsonl", .bytes = catalogue_long },
+        .{ .path = store_dir ++ "/unique-name.jsonl", .bytes = catalogue_unique },
+        .{ .path = store_dir ++ "/ambiguous-one.jsonl", .bytes = ambiguous_one },
+        .{ .path = store_dir ++ "/ambiguous-two.jsonl", .bytes = ambiguous_two },
+    };
+    try ctx.write(source, source_bytes);
+    for (stored) |archive| try ctx.write(archive.path, archive.bytes);
+    try ctx.answers(&.{});
+    const events = try ctx.rpc(
+        \\{"type":"get_state","id":"before"}
+        \\{"type":"switch_session","id":"wrong-native","sessionPath":"claimed"}
+        \\{"type":"switch_session","id":"wrong-foreign","sessionPath":"foreign-claim"}
+        \\{"type":"switch_session","id":"ambiguous","sessionPath":"ambig"}
+        \\{"type":"switch_session","id":"bad-leaf","sessionPath":"prefix","entryId":"missing"}
+        \\{"type":"switch_session","id":"guarded-bare","sessionPath":"claimed","switchPolicy":"no-save"}
+        \\{"type":"switch_session","id":"bad-string","sessionPath":" "}
+        \\{"type":"get_state","id":"after-refusals"}
+        \\{"type":"switch_session","id":"basename-prefix","sessionPath":"prefix"}
+        \\{"type":"get_state","id":"after-basename"}
+        \\{"type":"switch_session","id":"catalogue-exact","sessionPath":"catalogue-exact"}
+        \\{"type":"get_state","id":"after-exact"}
+        \\{"type":"switch_session","id":"catalogue-prefix","sessionPath":"catalogue-unique"}
+        \\{"type":"get_state","id":"after-prefix"}
+        \\{"type":"switch_session","id":"literal","sessionPath":"rpc-identity-store/claimed.jsonl"}
+        \\{"type":"get_state","id":"after-literal"}
+        \\
+    , &.{ "--session", source, "--session-dir", store_dir, "--no-tools", "--no-mcp", "--rpc-state-events" });
+    const replies = try ctx.pick(events, "type", "response");
+    try expect(replies.len == 16 and events.len == 20);
+    const initial = try Case.data(replies[0]);
+    try eql("identity-source", try text(initial, "sessionId"));
+    try expect(Case.jsonEqual(initial, try Case.data(replies[7])));
+    for (replies[1..7], [_][]const u8{ "wrong-native", "wrong-foreign", "ambiguous", "bad-leaf", "guarded-bare", "bad-string" }, [_][]const u8{ "SessionChanged", "SessionChanged", "AmbiguousSession", "UnknownEntry", "GuardedSwitchRequiresExactPath", "ExpectedNonEmptyString" }) |failure, request_id, reason| {
+        try eql(request_id, try text(failure, "id"));
+        try eql("switch_session", try text(failure, "command"));
+        try expect(!try truth(failure, "success"));
+        try eql(reason, try text(failure, "error"));
+        try expect(!failure.object.contains("data"));
+    }
+    // All failed commands and both state receipts precede any notification.
+    for (events[0..8], replies[0..8]) |event, reply| try expect(Case.jsonEqual(event, reply));
+    const selections = [_]struct { request_id: []const u8, session_id: []const u8, title: []const u8 }{
+        .{ .request_id = "basename-prefix", .session_id = "prefix-full", .title = "Owned basename prefix" },
+        .{ .request_id = "catalogue-exact", .session_id = "catalogue-exact", .title = "Owned catalogue exact" },
+        .{ .request_id = "catalogue-prefix", .session_id = "catalogue-unique-full", .title = "Owned catalogue prefix" },
+        .{ .request_id = "literal", .session_id = "unrelated-native", .title = "Owned literal target" },
+    };
+    for (selections, 0..) |selection, index| {
+        const event_base = 8 + 3 * index;
+        try ctx.expectJson(try std.json.Stringify.valueAlloc(ctx.a, .{ .type = "session_info_changed", .name = selection.title }, .{}), events[event_base]);
+        try ctx.expectJson(try std.json.Stringify.valueAlloc(ctx.a, .{ .id = selection.request_id, .type = "response", .command = "switch_session", .success = true, .data = .{ .cancelled = false } }, .{}), events[event_base + 1]);
+        const selected_state = try Case.data(events[event_base + 2]);
+        try eql(selection.session_id, try text(selected_state, "sessionId"));
+        try eql(selection.title, try text(selected_state, "sessionName"));
+    }
+
+    // Neither the failed foreign selection nor any ordinary accepted switch
+    // may rewrite these clean fictional sources or create a derived archive.
+    try eql(source_bytes, try ctx.read(source));
+    for (stored) |archive| try eql(archive.bytes, try ctx.read(archive.path));
+    const owned_dir = try ctx.dir.openDir(ctx.io, store_dir, .{ .iterate = true });
+    defer owned_dir.close(ctx.io);
+    var entries_iter = owned_dir.iterate();
+    var file_count: usize = 0;
+    while (try entries_iter.next(ctx.io)) |entry| {
+        try expect(entry.kind == .file);
+        file_count += 1;
+    }
+    try expect(file_count == stored.len);
 }
 
 fn guardedExactSwitch(ctx: *Case) !void {
