@@ -695,9 +695,18 @@ const Inventory = struct {
     }
 
     fn explicit(self: *Inventory, cwd: []const u8, comptime skill: bool) !void {
-        for (if (skill) self.opts.skill_args else self.opts.template_args) |arg| {
+        const args = if (skill) self.opts.skill_args else self.opts.template_args;
+        var admitted: std.StringHashMapUnmanaged(void) = .empty;
+        defer admitted.deinit(self.a);
+        for (args) |arg| {
             const marked = pathArg(arg);
+            // Exact CLI spelling, never an alias. Remember only the marked
+            // prompt inputs that were already admitted into this snapshot.
+            const track = !skill and marked and args.len > 1;
+            if (track and admitted.contains(arg)) continue;
+
             if (try self.explicitOwned(cwd, arg, marked, skill)) {
+                if (track) try admitted.put(self.a, arg, {});
                 if (!skill and !marked) try self.bare_template_paths.append(self.a, arg);
                 continue;
             }
@@ -718,6 +727,7 @@ const Inventory = struct {
             } else {
                 if (!try self.scanExplicitPresence(path, .temporary, skill)) return error.NoResourcesAtPath;
             }
+            if (track) try admitted.put(self.a, arg, {});
         }
     }
 };
@@ -3548,6 +3558,138 @@ test "conventional prompt rules use held settings and preserve the last staged e
     defer empty.deinit();
     try PromptProbe.expansion(&empty, "/after-empty", "Fictional declared fallback");
     try t.expectEqual(@as(usize, 1), PromptProbe.project_reads);
+}
+
+test "repeated exact marked prompt files and directories are admitted once per reload" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    const live_state = @import("live_state.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    try tmp.dir.createDirPath(plain, "work/m04-dedup-directory");
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+
+    const Fixture = struct {
+        fn bodies(dir: Io.Dir, selected: []const u8, child: []const u8) !void {
+            try dir.writeFile(t.io, .{ .sub_path = "work/m04-dedup-marked.md", .data = selected });
+            try dir.writeFile(t.io, .{ .sub_path = "work/m04-dedup-directory/m04-dedup-child.md", .data = child });
+            try dir.writeFile(t.io, .{ .sub_path = "work/m04-dedup-other.md", .data = "distinct owned body" });
+        }
+
+        fn expectBodies(alloc: Allocator, snapshot: *const Snapshot, selected: []const u8, child: []const u8) !void {
+            try t.expectEqual(@as(usize, 3), snapshot.commands.len);
+            for (snapshot.commands, [_][]const u8{ "m04-dedup-marked", "m04-dedup-child", "m04-dedup-other" }) |command, name| {
+                try t.expectEqualStrings(name, command.name);
+                try t.expectEqualStrings("cli", command.sourceInfo.source);
+                try t.expectEqualStrings("temporary", command.sourceInfo.scope);
+            }
+            try t.expectEqualStrings(selected, (try snapshot.expand(alloc, "/m04-dedup-marked", "offline", "fixture")) orelse return error.TestUnexpectedResult);
+            try t.expectEqualStrings(child, (try snapshot.expand(alloc, "/m04-dedup-child", "offline", "fixture")) orelse return error.TestUnexpectedResult);
+            try t.expectEqualStrings("distinct owned body", (try snapshot.expand(alloc, "/m04-dedup-other", "offline", "fixture")) orelse return error.TestUnexpectedResult);
+            try t.expectEqualStrings(selected, (try snapshot.initialTemplate(alloc, "m04-dedup-marked", "offline", "fixture")) orelse return error.TestUnexpectedResult);
+            try t.expect((try snapshot.initialTemplate(alloc, "./m04-dedup-marked.md", "offline", "fixture")) == null);
+        }
+    };
+
+    const Probe = struct {
+        threadlocal var opens: [4]usize = .{ 0, 0, 0, 0 };
+        threadlocal var refuse_first = false;
+
+        fn reset(deny_first: bool) void {
+            opens = .{ 0, 0, 0, 0 };
+            refuse_first = deny_first;
+        }
+
+        fn openFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            const leaf = std.fs.path.basename(path);
+            for ([_][]const u8{ "m04-dedup-marked.md", "m04-dedup-child.md", "m04-dedup-other.md" }, 0..) |expected, i| {
+                if (!eq(leaf, expected)) continue;
+                opens[i] += 1;
+                if (i == 0 and refuse_first) return error.AccessDenied;
+                break;
+            }
+            return t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (eq(std.fs.path.basename(path), "m04-dedup-directory")) opens[3] += 1;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, opts);
+        }
+    };
+
+    const selectors = [_][]const u8{
+        "./m04-dedup-marked.md",
+        "./m04-dedup-directory",
+        "./m04-dedup-other.md",
+        "./m04-dedup-marked.md",
+        "./m04-dedup-directory",
+        "././m04-dedup-marked.md",
+        "./m04-dedup-marked.md",
+    };
+    const opts: Options = .{
+        .no_context_files = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .template_args = &selectors,
+        .system_prompt = "Owned system fiction.",
+        .no_default_append_system_prompt = true,
+    };
+    var table = plain.vtable.*;
+    table.dirOpenFile = Probe.openFile;
+    table.dirOpenDir = Probe.openDir;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    defer Probe.reset(false);
+
+    try Fixture.bodies(tmp.dir, "first marked body", "first directory body");
+    Probe.reset(true);
+    try t.expectError(error.AccessDenied, Snapshot.load(gpa, io, cwd, null, opts));
+    try t.expectEqualSlices(usize, &.{ 1, 0, 0, 0 }, &Probe.opens);
+
+    Probe.reset(false);
+    var current = try Snapshot.load(gpa, io, cwd, null, opts);
+    defer current.deinit();
+    // The two different raw spellings still open separately. Identical
+    // nonadjacent file and directory arguments do not.
+    try t.expectEqualSlices(usize, &.{ 2, 1, 1, 1 }, &Probe.opens);
+    try Fixture.expectBodies(a, &current, "first marked body", "first directory body");
+
+    var owned_system: ?[]u8 = try current.systemPrompt(gpa, null);
+    defer if (owned_system) |bytes| gpa.free(bytes);
+    var owned_context: ?[]u8 = null;
+    defer if (owned_context) |bytes| gpa.free(bytes);
+    var cfg = @import("../agent/loop.zig").AgentConfig{ .system_prompt = owned_system.?, .context_prompt = current.context_prompt };
+    var model: ?[]const u8 = null;
+    var model_owned = false;
+    var live: live_state.LiveState = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = null,
+        .snapshot = &current,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &model,
+        .model_display_owned = &model_owned,
+    };
+
+    try Fixture.bodies(tmp.dir, "\xff", "withheld directory body");
+    Probe.reset(false);
+    try t.expectError(error.InvalidMarkdown, live_state.applyReload(&live));
+    try t.expectEqualSlices(usize, &.{ 1, 0, 0, 0 }, &Probe.opens);
+    try Fixture.expectBodies(a, &current, "first marked body", "first directory body");
+
+    try Fixture.bodies(tmp.dir, "fresh marked body", "fresh directory body");
+    Probe.reset(false);
+    const summary = try live_state.applyReload(&live);
+    defer gpa.free(summary);
+    try t.expectEqualStrings("Reloaded: 0 context file(s), 0 skill(s), 3 template(s)", summary);
+    try t.expectEqualSlices(usize, &.{ 2, 1, 1, 1 }, &Probe.opens);
+    try Fixture.expectBodies(a, &current, "fresh marked body", "fresh directory body");
 }
 
 test "snapshot resolves explicit path while automatic discovery is disabled" {
