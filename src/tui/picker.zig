@@ -2064,6 +2064,75 @@ pub const TreeQueryDelete = struct {
     }
 };
 
+test "owned tree effective query delete removes only whole graphemes and preserves scoped bindings" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const schema = "\"$schema\":\"https://pi.dev/schemas/keybindings.schema.json\",";
+    const replacement = try keymap.Bindings.parse(a, "{" ++ schema ++ "\"tui.editor.deleteCharBackward\":[\"f6\",\"ctrl+r\",\"ctrl+b\"]}");
+    const unbound = try keymap.Bindings.parse(a, "{" ++ schema ++ "\"tui.editor.deleteCharBackward\":[]}");
+    const displaced = try keymap.Bindings.parse(a, "{" ++ schema ++ "\"tui.editor.cursorLeft\":\"backspace\"}");
+    const additive = try keymap.Bindings.parse(a, "{\"tui.editor.deleteCharBackward\":\"f6\"}");
+    const tree_priority = try keymap.Bindings.parse(a, "{" ++ schema ++ "\"tui.editor.deleteCharBackward\":\"ctrl+u\"}");
+    const select_priority = try keymap.Bindings.parse(a, "{" ++ schema ++ "\"tui.editor.deleteCharBackward\":\"f7\",\"tui.select.cancel\":\"f7\"}");
+    const cluster = "e\u{301}";
+    const with_cluster = "base" ++ cluster;
+    const shifted = "\x1b[127;2u";
+    const f6 = "\x1b[17~";
+    const labels = [_][]const u8{ "base", with_cluster };
+    for ([_]struct {
+        bindings: ?*const keymap.Bindings = null,
+        owned: bool = true,
+        keys: []const u8,
+        expected: []const u8,
+        mode: Filter = .default,
+    }{
+        .{ .keys = with_cluster ++ "\x7f", .expected = "base" },
+        .{ .keys = with_cluster ++ "\x08", .expected = "base" },
+        .{ .keys = with_cluster ++ shifted, .expected = "base" },
+        .{ .keys = with_cluster ++ "\x1b[127;2:1u", .expected = "base" },
+        .{ .keys = with_cluster ++ "\x1b[127;2:2u", .expected = "base" },
+        .{ .keys = with_cluster ++ "\x1b[127;2:3u", .expected = with_cluster },
+        .{ .keys = with_cluster ++ "\x1b[200~ignored\n/quit\x1b[201~" ++ shifted, .expected = "base" },
+        .{ .bindings = &replacement, .keys = with_cluster ++ "\x7f\x08" ++ shifted ++ f6 ++ "x\x12y\x02", .expected = "base" },
+        .{ .bindings = &unbound, .keys = with_cluster ++ "\x7f\x08" ++ shifted ++ f6 ++ "\x12", .expected = with_cluster },
+        .{ .bindings = &displaced, .keys = with_cluster ++ "\x7f" ++ shifted, .expected = "base" },
+        .{ .bindings = &additive, .keys = with_cluster ++ "\x7fx" ++ f6, .expected = "base" },
+        .{ .bindings = &tree_priority, .keys = with_cluster ++ "\x15", .expected = with_cluster, .mode = .users },
+        // The scoped selector cancel clears the whole query, not one grapheme.
+        .{ .bindings = &select_priority, .keys = with_cluster ++ "\x1b[18~", .expected = "" },
+        .{ .keys = "\x7f\x08" ++ shifted, .expected = "" },
+        // Nonowned and parked pickers retain the old raw deletion path and
+        // have no newly-encoded or editor-remapped delete gesture.
+        .{ .owned = false, .bindings = &replacement, .keys = with_cluster ++ f6 ++ shifted, .expected = with_cluster },
+        .{ .owned = false, .bindings = &unbound, .keys = with_cluster ++ "\x7f", .expected = "base" },
+    }) |scenario| {
+        var nodes = [_]Node{ .{ .parent = null, .end = 2, .user_turn = true }, .{ .parent = 0, .end = 2 } };
+        var matches: [labels.len]usize = undefined;
+        var input = Io.Reader.fixed(try std.mem.concat(a, u8, &.{ scenario.keys, "\x03Z" }));
+        const stock: keymap.Bindings = .{};
+        const bindings = scenario.bindings orelse &stock;
+        var menu: Menu = .{
+            .labels = &labels,
+            .matches = &matches,
+            .tree = &nodes,
+            .initial_mode = .default,
+            .configured_tree = true,
+            .direct_tree_filter_toggles = true,
+            .owned_tree_all_toggle = scenario.owned,
+            .tree_editor_pages = if (scenario.owned) TreeEditorPages.fromBindings(bindings) else null,
+            .tree_query_delete = if (scenario.owned) TreeQueryDelete.fromBindings(bindings) else null,
+            .tree_keys = bindings.tree_keys,
+            .picker_moves = bindings.picker_moves,
+        };
+        try t.expect((try menu.choose(a, &input, null, 80, 0)) == null);
+        try t.expectEqualStrings(scenario.expected, menu.query[0..menu.len]);
+        try t.expectEqual(scenario.mode, menu.mode);
+        try t.expectEqual(@as(u8, 'Z'), try input.takeByte());
+    }
+}
+
 test "owned tree Ctrl+B and Ctrl+F page using effective editor actions and retain query anchors" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
