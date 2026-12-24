@@ -1771,6 +1771,49 @@ pub fn summaryReopenInitial(layout: Layout, original: usize) usize {
     return 0;
 }
 
+test "ordinary owned tree initial focus selects visible ancestor or last and retains empty original" {
+    const t = std.testing;
+    const labels = [_][]const u8{ "root", "parent", "tip", "other", "last" };
+    for ([_]struct {
+        owned: bool,
+        initial: Filter,
+        labeled: bool = true,
+        keys: []const u8 = "\rZ",
+        expected: usize,
+    }{
+        .{ .owned = true, .initial = .users, .expected = 1 },
+        .{ .owned = true, .initial = .labeled, .expected = 4 },
+        .{ .owned = true, .initial = .labeled, .labeled = false, .keys = "\x0c\rZ", .expected = 2 },
+        .{ .owned = true, .initial = .labeled, .labeled = false, .keys = "\x15\rZ", .expected = 1 },
+        .{ .owned = true, .initial = .all, .expected = 2 },
+        // Legacy/parked geometry retains its previously admitted adjacent
+        // original rather than silently adopting the new owned behavior.
+        .{ .owned = false, .initial = .users, .expected = 3 },
+        .{ .owned = false, .initial = .labeled, .expected = 3 },
+    }) |scenario| {
+        var nodes = [_]Node{
+            .{ .parent = null, .end = 3, .user_turn = true },
+            .{ .parent = 0, .end = 3, .user_turn = true },
+            .{ .parent = 1, .end = 3 },
+            .{ .parent = null, .end = 5, .user_turn = true, .labeled = scenario.labeled },
+            .{ .parent = 3, .end = 5, .labeled = scenario.labeled },
+        };
+        var matches: [labels.len]usize = undefined;
+        var reader = Io.Reader.fixed(scenario.keys);
+        var menu: Menu = .{
+            .labels = &labels,
+            .matches = &matches,
+            .tree = &nodes,
+            .initial_mode = scenario.initial,
+            .configured_tree = true,
+            .direct_tree_filter_toggles = true,
+            .owned_tree_all_toggle = scenario.owned,
+        };
+        try t.expectEqual(@as(?usize, scenario.expected), try menu.choose(t.allocator, &reader, null, 80, 2));
+        try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
+    }
+}
+
 test "owned tree filter and query transitions retain original through empty and unfold" {
     const t = std.testing;
     const labels = [_][]const u8{ "common root", "common parent", "common @ child", "common ~ tip", "common peer", "common @ last" };

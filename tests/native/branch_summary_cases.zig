@@ -151,6 +151,7 @@ pub const cases = .{
     .{ "test_offline_injected_tree_summary_factory_fresh_retries", factoryTerminal },
     .{ "test_owned_tree_standalone_escape_clears_query_then_closes", ownedTreeEscape },
     .{ "test_owned_tree_live_filter_focus_and_fold_reset", ownedTreeLiveFocus },
+    .{ "test_owned_tree_initial_focus_nearest_or_last", ownedTreeInitialFocus },
 };
 
 fn realTerminalDispatch(ctx: *Case) !void {
@@ -708,6 +709,89 @@ fn ownedTreeLiveFocus(ctx: *Case) !void {
     try Case.absent(result.output, "Turn failed:");
     try std.testing.expectEqualStrings(source, try ctx.read(archive));
     try std.testing.expectEqual(before_files, (try ctx.sessionFiles()).len);
+}
+
+fn ownedTreeInitialFocus(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    const archive = "owned-tree-initial-focus.jsonl";
+    const common =
+        \\{"type":"header","id":"fictional-tree-initial-focus","cwd":".","tipId":"m3","next_seq":6}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"original root"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"user","content":"nearest visible parent"}
+        \\{"type":"message","id":"m3","parentId":"m2","role":"assistant","content":"original hidden active tip"}
+        \\
+    ;
+    const labeled = common ++
+        "{\"type\":\"message\",\"id\":\"m4\",\"parentId\":null,\"role\":\"user\",\"content\":\"inactive first visible candidate\",\"piZigLabel\":\"first\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m5\",\"parentId\":\"m4\",\"role\":\"assistant\",\"content\":\"inactive last visible candidate\",\"piZigLabel\":\"last\"}\n";
+    const empty = common ++
+        "{\"type\":\"message\",\"id\":\"m4\",\"parentId\":null,\"role\":\"user\",\"content\":\"inactive first visible candidate\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m5\",\"parentId\":\"m4\",\"role\":\"assistant\",\"content\":\"inactive last visible candidate\"}\n";
+    const finish = [_]Stage{
+        .{ .wait_for = .prompt, .keys = "/session\r" },
+        .{ .wait_for = .prompt, .keys = "/quit\r" },
+    };
+    const users = "{\"treeFilterMode\":\"user-only\"}";
+    const labels = "{\"treeFilterMode\":\"labeled-only\"}";
+    try ctx.answers(&.{});
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const before_files = (try ctx.sessionFiles()).len;
+    for ([_]struct { source: []const u8, profile: []const u8, steps: []const Stage }{
+        .{
+            .source = labeled,
+            .profile = users,
+            .steps = &.{
+                .{ .keys = "/tree\r" },
+                // m3 is hidden; adjacent preorder candidate m4 is not its ancestor.
+                .{ .wait_for = .{ .saw = "[2/3] users Filter:" }, .keys = "\x03" },
+            },
+        },
+        .{
+            .source = labeled,
+            .profile = labels,
+            .steps = &.{
+                .{ .keys = "/tree\r" },
+                // Neither m4 nor m5 is an ancestor. Pick the last, m5.
+                .{ .wait_for = .{ .saw = "[2/2] labeled Filter:" }, .keys = "\x03" },
+            },
+        },
+        .{
+            .source = empty,
+            .profile = labels,
+            .steps = &.{
+                .{ .keys = "/tree\r" },
+                .{ .wait_for = .{ .saw = "[0/0] labeled Filter:" }, .keys = "\x0c" },
+                // Restored default must recover the actual original m3.
+                .{ .wait_for = .{ .saw = "[3/5] default Filter:" }, .keys = "\x03" },
+            },
+        },
+        .{ .source = empty, .profile = labels, .steps = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[0/0] labeled Filter:" }, .keys = "\x15" },
+            .{ .wait_for = .{ .saw = "[2/3] users Filter:" }, .keys = "\x03" },
+        } },
+    }) |arm| {
+        try ctx.write(archive, arm.source);
+        try ctx.write("agent/settings.json", arm.profile);
+        const stages = try std.mem.concat(ctx.a, Stage, &.{ arm.steps, &finish });
+        const result = try terminal.run(ctx, .{
+            .session = archive,
+            .flags = &.{ "--no-tools", "--no-mcp" },
+            .stages = stages,
+            .timeout_ms = 12_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        try Case.contains(result.output, "session id=fictional-tree-initial-focus");
+        try Case.contains(result.output, "tip=m3");
+        try Case.absent(result.output, "Branch selected");
+        try Case.absent(result.output, "Edit the literal draft");
+        try std.testing.expectEqualStrings(arm.source, try ctx.read(archive));
+        try std.testing.expectEqualStrings(arm.profile, try ctx.read("agent/settings.json"));
+        try std.testing.expectEqual(before_files, (try ctx.sessionFiles()).len);
+    }
 }
 
 const SlashContext = pi.coding_agent.slash.SlashContext;
