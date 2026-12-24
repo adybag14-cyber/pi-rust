@@ -61,6 +61,18 @@ fn markedPromptComparisonKey(arg: []const u8) []const u8 {
     if (std.mem.startsWith(u8, arg, "././") and configured_files.isPortableRelativePath(arg[4..])) return arg[2..];
     return arg;
 }
+// This key is eligible only for a marked, single-component portable file
+// spelling. It is remembered separately, after the held loader proves a file.
+fn markedPromptRegularFileKey(arg: []const u8) ?[]const u8 {
+    const leaf = if (std.mem.startsWith(u8, arg, "././"))
+        arg[4..]
+    else if (std.mem.startsWith(u8, arg, "./"))
+        arg[2..]
+    else
+        arg;
+    if (!std.mem.endsWith(u8, leaf, ".md") or std.mem.indexOfScalar(u8, leaf, '/') != null or !configured_files.isPortableRelativePath(leaf)) return null;
+    return leaf;
+}
 const ExplicitParts = struct {
     parts: [32][]const u8 = undefined,
     len: usize = 0,
@@ -576,21 +588,23 @@ const Inventory = struct {
         }
     }
 
-    fn explicitOwned(self: *Inventory, cwd: []const u8, arg: []const u8, marked: bool, comptime skill: bool) !bool {
+    const ExplicitAdmission = enum { outside, file, directory };
+
+    fn explicitOwned(self: *Inventory, cwd: []const u8, arg: []const u8, marked: bool, comptime skill: bool) !ExplicitAdmission {
         // Existing native logical shorthands remain names when there is no
         // admitted directory. Never probe a nonportable bare spelling.
-        if (!marked and !configured_files.isPortableRelativePath(arg)) return false;
-        const owned = ownedExplicitParts(cwd, arg) orelse return false;
+        if (!marked and !configured_files.isPortableRelativePath(arg)) return .outside;
+        const owned = ownedExplicitParts(cwd, arg) orelse return .outside;
         var directory = try Io.Dir.cwd().openDir(self.io, cwd, .{ .follow_symlinks = false, .iterate = owned.len == 0 });
         defer directory.close(self.io);
         var display = cwd;
         for (owned.parts[0..owned.len], 0..) |part, i| {
             const final = i + 1 == owned.len;
             const info = directory.statFile(self.io, part, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound => if (!marked) return false else if (std.mem.endsWith(u8, arg, ".md")) return err else return error.NoResourcesAtPath,
+                error.FileNotFound => if (!marked) return .outside else if (std.mem.endsWith(u8, arg, ".md")) return err else return error.NoResourcesAtPath,
                 else => return err,
             };
-            if (!marked and info.kind != .directory) return false;
+            if (!marked and info.kind != .directory) return .outside;
             const entry_path = try std.fs.path.join(self.a, &.{ display, part });
             switch (info.kind) {
                 .directory => {
@@ -616,13 +630,13 @@ const Inventory = struct {
                         try configured_files.PromptLeaf.fromExplicitChild(prompts.PromptTemplate, self.a, self.io, directory, entry_path);
                     if (!skill and eq(part, ".md")) return error.NoResourcesAtPath;
                     try self.add(item, .temporary);
-                    return true;
+                    return .file;
                 },
                 else => return error.ExpectedOrdinaryResourceLeaf,
             }
         }
         try self.scanExplicitOpened(directory, display, skill);
-        return true;
+        return .directory;
     }
 
     fn loadAmbient(self: *Inventory, cwd: []const u8, agent_dir: ?[]const u8) !void {
@@ -704,6 +718,8 @@ const Inventory = struct {
         const args = if (skill) self.opts.skill_args else self.opts.template_args;
         var admitted: std.StringHashMapUnmanaged(void) = .empty;
         defer admitted.deinit(self.a);
+        var admitted_regular: std.StringHashMapUnmanaged(void) = .empty;
+        defer admitted_regular.deinit(self.a);
         for (args) |arg| {
             const marked = pathArg(arg);
             // Remember only marked prompts already admitted into this
@@ -711,9 +727,19 @@ const Inventory = struct {
             const track = !skill and marked and args.len > 1;
             const key = if (track) markedPromptComparisonKey(arg) else arg;
             if (track and admitted.contains(key)) continue;
+            const regular_key = if (track) markedPromptRegularFileKey(arg) else null;
+            if (regular_key) |leaf| {
+                if (admitted_regular.contains(leaf)) continue;
+            }
 
-            if (try self.explicitOwned(cwd, arg, marked, skill)) {
+            const owned = try self.explicitOwned(cwd, arg, marked, skill);
+            if (owned != .outside) {
                 if (track) try admitted.put(self.a, key, {});
+                // Only successful ordinary FILE classification shares the
+                // bare-spelling key. A directory ending .md stays distinct.
+                if (owned == .file) {
+                    if (regular_key) |leaf| try admitted_regular.put(self.a, leaf, {});
+                }
                 if (!skill and !marked) try self.bare_template_paths.append(self.a, arg);
                 continue;
             }
@@ -4234,6 +4260,20 @@ test "marked prompt comparison folds only the validated single and double leadin
         "././a/./b", "././con.md", "././a\\b", ".\\.\\name.md", "/name.md",       "C:/name.md",  "../name.md",
     }) |raw| try t.expectEqualStrings(raw, markedPromptComparisonKey(raw));
     try t.expect(!eq(markedPromptComparisonKey("./one.md"), markedPromptComparisonKey("././two.md")));
+}
+
+test "marked prompt regular file key admits only the three portable single component spellings" {
+    const t = std.testing;
+    for ([_][]const u8{ "name.md", "./name.md", "././name.md" }) |raw| {
+        try t.expect(pathArg(raw));
+        try t.expectEqualStrings("name.md", markedPromptRegularFileKey(raw) orelse return error.TestUnexpectedResult);
+    }
+    for ([_][]const u8{
+        "name",              "./name",     "././name", "./././name.md", "sub/name.md",  "./sub/name.md", "././sub/name.md",
+        "./.hidden.md",      ".md",        "././.md",  "con.md",        "././name.md/", "../name.md",    "name.MD",
+        "././name\\file.md", ".\\name.md", "/name.md", "C:/name.md",
+    }) |raw| try t.expect(markedPromptRegularFileKey(raw) == null);
+    try t.expect(!eq(markedPromptRegularFileKey("name.md").?, markedPromptRegularFileKey("./other.md").?));
 }
 
 test "repeated exact marked prompt files and directories are admitted once per reload" {
