@@ -17,8 +17,94 @@ const modal = "Summarize branch? (configured callback)";
 const custom_title = "Custom summarization instructions (256 bytes max; Ctrl+C cancels)";
 const Arm = enum { plain, skip_prompt, custom_after_cancel, default_after_back, abort };
 
+const Filter = pi.tui.picker.Filter;
+const FilterConfiguration = struct {
+    owner: ?Filter = null,
+    project: ?Filter = null,
+    expected: Filter = .default,
+    visible_count: usize = 6,
+    abort: bool = false,
+};
+
+// Separate follow-on case; the original five-arm fixture above/below keeps
+// its exact unconfigured host behavior and historical terminal tapes.
+const FilterArm = enum {
+    filter_omitted_cancel,
+    filter_omitted_abort,
+    filter_explicit_default_cancel,
+    filter_explicit_default_abort,
+    filter_users_cancel,
+    filter_users_abort,
+    filter_labeled_cancel,
+    filter_labeled_abort,
+    filter_project_no_tools_cancel,
+    filter_project_no_tools_abort,
+
+    fn configuration(self: FilterArm) FilterConfiguration {
+        var config: FilterConfiguration = switch (self) {
+            .filter_omitted_cancel, .filter_omitted_abort => .{},
+            .filter_explicit_default_cancel, .filter_explicit_default_abort => .{ .owner = .default },
+            .filter_users_cancel, .filter_users_abort => .{ .owner = .users, .expected = .users, .visible_count = 3 },
+            .filter_labeled_cancel, .filter_labeled_abort => .{ .owner = .labeled, .expected = .labeled, .visible_count = 2 },
+            .filter_project_no_tools_cancel, .filter_project_no_tools_abort => .{
+                .owner = .users,
+                .project = .no_tools,
+                .expected = .no_tools,
+                .visible_count = 5,
+            },
+        };
+        config.abort = switch (self) {
+            .filter_omitted_abort, .filter_explicit_default_abort, .filter_users_abort, .filter_labeled_abort, .filter_project_no_tools_abort => true,
+            else => false,
+        };
+        return config;
+    }
+};
+
+const HiddenArm = enum {
+    hidden_ancestor_cancel,
+    hidden_ancestor_abort,
+    hidden_ancestor_confirm,
+    hidden_ancestor_abort_confirm,
+    hidden_fallback_cancel,
+    hidden_fallback_abort,
+    hidden_fallback_confirm,
+    hidden_fallback_abort_confirm,
+
+    fn ancestor(self: HiddenArm) bool {
+        return switch (self) {
+            .hidden_ancestor_cancel, .hidden_ancestor_abort, .hidden_ancestor_confirm, .hidden_ancestor_abort_confirm => true,
+            else => false,
+        };
+    }
+
+    fn aborts(self: HiddenArm) bool {
+        return switch (self) {
+            .hidden_ancestor_abort, .hidden_ancestor_abort_confirm, .hidden_fallback_abort, .hidden_fallback_abort_confirm => true,
+            else => false,
+        };
+    }
+
+    fn confirms(self: HiddenArm) bool {
+        return switch (self) {
+            .hidden_ancestor_confirm, .hidden_ancestor_abort_confirm, .hidden_fallback_confirm, .hidden_fallback_abort_confirm => true,
+            else => false,
+        };
+    }
+
+    fn configuration(self: HiddenArm) FilterConfiguration {
+        return if (self.ancestor())
+            .{ .owner = .users, .expected = .users, .visible_count = 3, .abort = self.aborts() }
+        else
+            .{ .owner = .labeled, .expected = .labeled, .visible_count = 2, .abort = self.aborts() };
+    }
+};
+
 pub const cases = .{
     .{ "test_offline_injected_tree_summary_real_terminal_dispatch", realTerminalDispatch },
+    .{ "test_offline_injected_tree_summary_restores_configured_filter", restoresConfiguredFilter },
+    .{ "test_offline_injected_tree_summary_hidden_selection_restores_ancestor_or_last", restoresHiddenSelection },
+    .{ "test_owned_tree_ctrl_b_f_pages_respect_editor_bindings", treeCtrlBFPages },
 };
 
 fn realTerminalDispatch(ctx: *Case) !void {
@@ -101,6 +187,212 @@ fn realTerminalDispatch(ctx: *Case) !void {
     }
 }
 
+fn restoresConfiguredFilter(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    try ctx.write(marker_name, marker_content);
+    const binary = ctx.binary;
+    ctx.binary = ctx.runner;
+    defer ctx.binary = binary;
+    try ctx.env.put("TERM", "xterm-256color");
+
+    for (std.meta.tags(FilterArm)) |arm| {
+        const config = arm.configuration();
+        const initial = try std.fmt.allocPrint(ctx.a, " {s} Filter:", .{@tagName(config.expected)});
+        const queried = try std.fmt.allocPrint(ctx.a, "[1/1] {s} Filter: {s}", .{ @tagName(config.expected), target_text });
+        // In each configured view the selected original is the last visible
+        // row; the header is an exact fresh focus witness after reopening.
+        const restored = try std.fmt.allocPrint(ctx.a, "[{d}/{d}] {s} Filter:", .{ config.visible_count, config.visible_count, @tagName(config.expected) });
+        const select_target = [_]Stage{
+            .{ .wait_for = .{ .saw = initial }, .keys = target_text },
+            .{ .wait_for = .{ .saw = queried }, .keys = "\r" },
+        };
+        const cancel = select_target ++ [_]Stage{
+            .{ .wait_for = .{ .saw = modal }, .keys = "\x03" },
+            .{ .wait_for = .{ .saw = restored }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\r" },
+        };
+        const abort = select_target ++ [_]Stage{
+            .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\r" },
+            .{ .wait_for = .{ .saw = restored }, .keys = "\x03" },
+        };
+        const stages: []const Stage = if (config.abort) &abort else &cancel;
+        const result = try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{ marker_arg, @tagName(arm) },
+            .stages = stages,
+            .timeout_ms = 12_000,
+            .stage_timeout_ms = 5_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        try Case.contains(result.output, restored);
+        try Case.absent(result.output, " all Filter:");
+        try Case.contains(result.output, try std.fmt.allocPrint(ctx.a, "tree-summary-host verified {s}", .{@tagName(arm)}));
+        if (config.abort) {
+            try Case.contains(result.output, "Branch summarization cancelled.");
+            try Case.absent(result.output, "Branch summary saved.");
+        } else {
+            // Enter after the restored header does not repeat the query or
+            // move selection. Child checks exact original draft/parent.
+            try Case.contains(result.output, "Branch summary saved.");
+        }
+    }
+}
+
+fn restoresHiddenSelection(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    try ctx.write(marker_name, marker_content);
+    const binary = ctx.binary;
+    ctx.binary = ctx.runner;
+    defer ctx.binary = binary;
+    try ctx.env.put("TERM", "xterm-256color");
+
+    for (std.meta.tags(HiddenArm)) |arm| {
+        const config = arm.configuration();
+        const initial = try std.fmt.allocPrint(ctx.a, " {s} Filter:", .{@tagName(config.expected)});
+        const hidden_text: []const u8 = if (arm.ancestor()) "inactive-parent-fixture" else "shared-fixture-root";
+        const queried = try std.fmt.allocPrint(ctx.a, "[1/1] all Filter: {s}", .{hidden_text});
+        // Users: the hidden inactive assistant's parent is the first visible
+        // root, not its later visible child. Labeled: the hidden root has no
+        // visible ancestor; last visible target, not first labeled outgoing.
+        const restored: []const u8 = if (arm.ancestor()) "[1/3] users Filter:" else "[2/2] labeled Filter:";
+        const select_hidden = [_]Stage{
+            .{ .wait_for = .{ .saw = initial }, .keys = "\x01" },
+            .{ .wait_for = .{ .saw = " all Filter:" }, .keys = hidden_text },
+            .{ .wait_for = .{ .saw = queried }, .keys = "\r" },
+            .{ .wait_for = .{ .saw = modal }, .keys = if (arm.aborts()) "\x1b[B\r" else "\x03" },
+        };
+        const leave = select_hidden ++ [_]Stage{
+            .{ .wait_for = .{ .saw = restored }, .keys = "\x03" },
+        };
+        const confirm = select_hidden ++ [_]Stage{
+            .{ .wait_for = .{ .saw = restored }, .keys = "\r" },
+            // The restored row's summary modal must be newly confirmed.
+            .{ .wait_for = .{ .saw = modal }, .keys = "\r" },
+        };
+        const stages: []const Stage = if (arm.confirms()) &confirm else &leave;
+        const result = try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{ marker_arg, @tagName(arm) },
+            .stages = stages,
+            .timeout_ms = 12_000,
+            .stage_timeout_ms = 5_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        try Case.contains(result.output, queried);
+        try Case.contains(result.output, restored);
+        try Case.contains(result.output, try std.fmt.allocPrint(ctx.a, "tree-summary-host verified {s}", .{@tagName(arm)}));
+        try Case.absent(result.output, "Branch summary saved.");
+        if (arm.aborts()) try Case.contains(result.output, "Branch summarization cancelled.");
+        if (arm.confirms()) {
+            try Case.contains(result.output, "Branch selected.");
+        } else {
+            try Case.absent(result.output, "Branch selected.");
+        }
+    }
+}
+
+fn treeCtrlBFPages(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    // This fixture launches the shipped Pi CLI, not the injected summary
+    // host. Only navigation/cancellation is exercised; no callback binding.
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.answers(&.{});
+    const archive = "fixture-tree-editor-pages.jsonl";
+    var source: Io.Writer.Allocating = .init(ctx.a);
+    defer source.deinit();
+    try source.writer.writeAll(try std.json.Stringify.valueAlloc(ctx.a, .{
+        .type = "header",
+        .id = "fictional-tree-editor-pages",
+        .cwd = ".",
+        .tipId = "m30",
+        .next_seq = 31,
+    }, .{}));
+    try source.writer.writeByte('\n');
+    for (1..31) |i| {
+        const id = try std.fmt.allocPrint(ctx.a, "m{d}", .{i});
+        const parent: ?[]const u8 = if (i == 1) null else try std.fmt.allocPrint(ctx.a, "m{d}", .{i - 1});
+        const text = try std.fmt.allocPrint(ctx.a, "{s} fixture row {d}", .{ if (i % 2 == 1) "needle" else "other", i });
+        try source.writer.writeAll(try std.json.Stringify.valueAlloc(ctx.a, .{
+            .type = "message",
+            .id = id,
+            .parentId = parent,
+            .role = if (i == 1) @as([]const u8, "user") else "assistant",
+            .content = text,
+        }, .{}));
+        try source.writer.writeByte('\n');
+    }
+    try ctx.write(archive, source.written());
+    const schema = "\"$schema\":\"https://pi.dev/schemas/keybindings.schema.json\",";
+    const swapped_path = "tree-editor-pages-swapped.json";
+    const unbound_path = "tree-editor-pages-unbound.json";
+    try ctx.write(swapped_path, "{" ++ schema ++ "\"tui.editor.cursorLeft\":\"ctrl+f\",\"tui.editor.cursorRight\":\"ctrl+b\"}");
+    try ctx.write(unbound_path, "{" ++ schema ++ "\"tui.editor.cursorLeft\":[],\"tui.editor.cursorRight\":[]}");
+
+    // The owned 24-row POSIX PTY and 30-row ConPTY both use the native
+    // nine-row page cap. Every key waits for a fresh exact header.
+    const normal = [_]Stage{
+        .{ .keys = "/tree\r" },
+        .{ .wait_for = .{ .saw = "[30/30] default Filter:" }, .keys = "\x02" },
+        .{ .wait_for = .{ .saw = "[21/30] default Filter:" }, .keys = "\x06" },
+        .{ .wait_for = .{ .saw = "[30/30] default Filter:" }, .keys = "\x1b[H" },
+        .{ .wait_for = .{ .saw = "[1/30] default Filter:" }, .keys = "needle" },
+        .{ .wait_for = .{ .saw = "[1/15] default Filter: needle" }, .keys = "\x1b[102;5u" },
+        .{ .wait_for = .{ .saw = "[10/15] default Filter: needle" }, .keys = "\x7f" ** 6 },
+        // Clearing the query keeps the moved original row (m19), not the
+        // filtered index or the original m1. Encoded Ctrl+B pages to m10.
+        .{ .wait_for = .{ .saw = "[19/30] default Filter:" }, .keys = "\x1b[98;5u" },
+        .{ .wait_for = .{ .saw = "[10/30] default Filter:" }, .keys = "\x1b[D" },
+        // Plain left/right still fold/expand the same native hierarchy row.
+        .{ .wait_for = .{ .saw = "[10/10] default Filter:" }, .keys = "\x1b[C" },
+        .{ .wait_for = .{ .saw = "[10/30] default Filter:" }, .keys = "\x03" },
+        .{ .wait_for = .prompt, .keys = "/quit\r" },
+    };
+    const swapped = [_]Stage{
+        .{ .keys = "/tree\r" },
+        .{ .wait_for = .{ .saw = "[30/30] default Filter:" }, .keys = "\x06" },
+        .{ .wait_for = .{ .saw = "[21/30] default Filter:" }, .keys = "\x02" },
+        .{ .wait_for = .{ .saw = "[30/30] default Filter:" }, .keys = "\x1b[102;5u" },
+        .{ .wait_for = .{ .saw = "[21/30] default Filter:" }, .keys = "\x1b[98;5u" },
+        .{ .wait_for = .{ .saw = "[30/30] default Filter:" }, .keys = "\x03" },
+        .{ .wait_for = .prompt, .keys = "/quit\r" },
+    };
+    const unbound = [_]Stage{
+        .{ .keys = "/tree\r" },
+        .{ .wait_for = .{ .saw = "[30/30] default Filter:" }, .keys = "\x1b[H" },
+        .{ .wait_for = .{ .saw = "[1/30] default Filter:" }, .keys = "\x1b[6~" },
+        // Mid-list so both otherwise-active directions would visibly move.
+        .{ .wait_for = .{ .saw = "[10/30] default Filter:" }, .keys = "\x02" },
+        .{ .wait_for = .{ .saw = "[10/30] default Filter:" }, .keys = "\x06" },
+        .{ .wait_for = .{ .saw = "[10/30] default Filter:" }, .keys = "\x1b[98;5u" },
+        .{ .wait_for = .{ .saw = "[10/30] default Filter:" }, .keys = "\x1b[102;5u" },
+        .{ .wait_for = .{ .saw = "[10/30] default Filter:" }, .keys = "\x03" },
+        .{ .wait_for = .prompt, .keys = "/quit\r" },
+    };
+    for ([_]struct { flags: []const []const u8, stages: []const Stage }{
+        .{ .flags = &.{}, .stages = &normal },
+        .{ .flags = &.{ "--keybindings", swapped_path }, .stages = &swapped },
+        .{ .flags = &.{ "--keybindings", unbound_path }, .stages = &unbound },
+    }) |arm| {
+        const result = try terminal.run(ctx, .{
+            .session = archive,
+            .flags = arm.flags,
+            .stages = arm.stages,
+            .timeout_ms = 15_000,
+            .stage_timeout_ms = 5_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        try Case.absent(result.output, "Branch selected.");
+        try Case.absent(result.output, modal);
+        try std.testing.expectEqualStrings(source.written(), try ctx.read(archive));
+    }
+}
+
 const SlashContext = pi.coding_agent.slash.SlashContext;
 const Provider = @typeInfo(@FieldType(SlashContext, "branch_summary_provider")).optional.child;
 const Request = @typeInfo(@typeInfo(@FieldType(Provider, "summarize")).pointer.child).@"fn".params[1].type.?;
@@ -136,7 +428,18 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     const io = init.io;
     const a = init.arena.allocator();
     const gpa = init.gpa;
-    const arm = std.meta.stringToEnum(Arm, raw[9]) orelse return error.InvalidTreeSummaryFixture;
+    const hidden_arm = std.meta.stringToEnum(HiddenArm, raw[9]);
+    const configured: ?FilterConfiguration = if (hidden_arm) |hidden_case|
+        hidden_case.configuration()
+    else if (std.meta.stringToEnum(FilterArm, raw[9])) |filter_arm|
+        filter_arm.configuration()
+    else
+        null;
+    const arm: Arm = std.meta.stringToEnum(Arm, raw[9]) orelse
+        if (hidden_arm) |hidden_case| (if (hidden_case.aborts()) .abort else .plain) else if (configured) |filter|
+            (if (filter.abort) .abort else .default_after_back)
+        else
+            return error.InvalidTreeSummaryFixture;
     const cwd = try Io.Dir.cwd().realPathFileAlloc(io, ".", a);
     const case_leaf = std.fs.path.basename(cwd);
     const run_leaf = std.fs.path.basename(std.fs.path.dirname(cwd) orelse return error.InvalidTreeSummaryFixture);
@@ -163,7 +466,7 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     var marker_reader: Io.File.Reader = .init(marker_file, io, &marker_buffer);
     const marker = try marker_reader.interface.allocRemaining(a, .limited(128));
     if (!Case.eql(marker, marker_content)) return error.InvalidTreeSummaryFixture;
-    const child_dir = try std.fmt.allocPrint(a, "tree-summary-host-{s}", .{@tagName(arm)});
+    const child_dir = try std.fmt.allocPrint(a, "tree-summary-host-{s}", .{raw[9]});
     try Io.Dir.cwd().createDir(io, child_dir, .default_dir);
     const dir = try std.fs.path.join(a, &.{ cwd, child_dir });
 
@@ -174,8 +477,27 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     const selected_parent = try store.session.appendMessage(root, "assistant", "inactive-parent-fixture", null, null);
     const selected = try store.session.appendMessage(selected_parent, "user", target_text, null, null);
     const outgoing = try store.session.appendMessage(root, "user", "outgoing-visible-question", null, null);
-    const hidden = try store.session.appendMessage(outgoing, "custom", "withheld-custom-fixture", null, null);
+    // Distinguish Default (six rows) from No Tools (five). The original
+    // fixture remains six unfiltered rows, without this extra tool result.
+    const prior = if (configured != null) try store.session.append(.{
+        .id = "",
+        .parent_id = outgoing,
+        .role = "tool",
+        .content = "withheld-tool-fixture",
+        .tool_call_id = "fixture-tool-call",
+    }) else outgoing;
+    const hidden = try store.session.appendMessage(prior, "custom", "withheld-custom-fixture", null, null);
     const tip = try store.session.appendMessage(hidden, "assistant", "outgoing-visible-answer", null, null);
+    if (configured) |filter| if (filter.expected == .labeled) {
+        // In the hidden-root scenario there is deliberately no visible
+        // ancestor. The two labels are on outgoing and alternate user rows.
+        if (hidden_arm != null)
+            try store.session.setLabel(outgoing, "fixture outgoing label", null)
+        else
+            try store.session.setLabel(root, "fixture root label", null);
+        try store.session.setLabel(selected, "fixture chosen label", null);
+    };
+    const root_copy = try a.dupe(u8, root);
     const parent_copy = try a.dupe(u8, selected_parent);
     const selected_copy = try a.dupe(u8, selected);
     const tip_copy = try a.dupe(u8, tip);
@@ -187,6 +509,11 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     var settings: pi.coding_agent.settings.Settings = .{};
     defer settings.deinit(gpa);
     settings.branch_summary.skip_prompt = arm == .skip_prompt;
+    if (configured) |filter| {
+        settings.tree_filter = filter.owner;
+        settings.project_tree_filter = filter.project;
+    }
+    var presentation = pi.coding_agent.settings.LocalPresentation.fromStartup(settings);
     var cfg: pi.agent.AgentConfig = .{ .compaction = .{ .context_window = 32_768 } };
     var model: ?[]const u8 = null;
     var provider_name: ?[]const u8 = null;
@@ -219,6 +546,7 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
         .settings_text = "",
         .trust_project = false,
         .live = &live,
+        .local_presentation = if (configured != null) &presentation else null,
         .local_fullscreen = true,
         .local_transcript_viewport = true,
         .branch_summary_provider = .{ .context = &fixture, .summarize = OfflineFixture.summarize },
@@ -236,7 +564,29 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
         break :selected_result try pi.coding_agent.pickers.dispatch(ctx, reader, "/tree");
     };
     const t = std.testing;
-    if (arm == .abort) {
+    if (hidden_arm) |hidden_case| {
+        try t.expectEqual(@as(usize, if (hidden_case.aborts()) 1 else 0), fixture.calls);
+        try t.expectEqual(count, store.session.entries.items.len);
+        if (!hidden_case.confirms()) {
+            // Restoring focus to an alternate visible row must not select
+            // it or take a draft. The entire saved archive stays identical.
+            try t.expect(result == .handled);
+            try t.expectEqualStrings(tip_copy, store.session.lastEntryId().?);
+            const after = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+            try t.expectEqualStrings(before, after);
+        } else {
+            try t.expect(result == .switched);
+            if (hidden_case.ancestor()) {
+                try t.expect(result.switched == null);
+                try t.expectEqualStrings(root_copy, store.session.lastEntryId().?);
+            } else {
+                const draft = result.switched orelse return error.ExpectedFixtureDraft;
+                defer gpa.free(draft);
+                try t.expectEqualStrings(target_text, draft);
+                try t.expectEqualStrings(parent_copy, store.session.lastEntryId().?);
+            }
+        }
+    } else if (arm == .abort) {
         try t.expect(result == .handled);
         try t.expectEqual(@as(usize, 1), fixture.calls);
         try t.expectEqualStrings(tip_copy, store.session.lastEntryId().?);
@@ -275,6 +625,7 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
         try t.expectEqual(memory.kind, saved.kind);
         try t.expectEqualStrings(memory.content, saved.content);
         if (memory.parent_id) |parent| try t.expectEqualStrings(parent, saved.parent_id.?) else try t.expect(saved.parent_id == null);
+        if (memory.label) |label| try t.expectEqualStrings(label, saved.label.?) else try t.expect(saved.label == null);
     }
-    try Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(a, "tree-summary-host verified {s}\n", .{@tagName(arm)}));
+    try Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(a, "tree-summary-host verified {s}\n", .{raw[9]}));
 }

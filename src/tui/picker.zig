@@ -204,6 +204,7 @@ const Menu = struct {
     model_scope_keys: keymap.ModelScopeBindings = .{},
     startup_save: ?StartupSaveGesture = null,
     owned_tree_all_toggle: bool = false,
+    tree_editor_pages: ?TreeEditorPages = null,
     owned_cancelled: ?*bool = null,
     fork_newest_matching: bool = false,
     fork_escape_timeout_ms: ?u16 = null,
@@ -479,6 +480,19 @@ const Menu = struct {
             .@"tui.select.confirm", .@"tui.select.cancel" => unreachable,
         }
         self.rememberTreeQueryMove(previous);
+        return true;
+    }
+
+    fn treeEditorPageShortcut(self: *Menu, key: Key) bool {
+        const pages = self.tree_editor_pages orelse return false;
+        if (self.tree == null or (key != .@"ctrl+b" and key != .@"ctrl+f")) return false;
+        const previous = self.pos;
+        if (pages.get(key)) |direction| switch (direction) {
+            .up => self.pos -|= self.page,
+            .down => self.pos = @min(self.pos +| self.page, self.count -| 1),
+        };
+        self.rememberTreeQueryMove(previous);
+        // A displaced or explicitly unbound chord must not fall through.
         return true;
     }
 
@@ -1500,6 +1514,9 @@ const Menu = struct {
                     // EOF or query clearing in this scoped picker.
                     if (self.direct_tree_filter_toggles and (key == .@"ctrl+d" or key == .@"ctrl+u")) continue;
                 }
+                if (b == 0x02 or b == 0x06) if (Key.editorControl(b)) |key| {
+                    if (self.treeEditorPageShortcut(key)) continue;
+                };
             }
             switch (b) {
                 3 => return self.reportCancellation(),
@@ -1563,6 +1580,7 @@ const Menu = struct {
                             else => {},
                         };
                         if (self.pickerMoveShortcut(key)) continue;
+                        if (self.treeEditorPageShortcut(key)) continue;
                         if (self.wrappedExcerptMotion(key, wrapped_geometry)) continue;
                         // A removed modified chord does not fall back to the
                         // ordinary arrow behavior. Other surfaces stay unchanged.
@@ -1649,6 +1667,56 @@ pub const Layout = union(enum) {
     models: struct { enabled: []bool, order: []usize, items: ?[]const model_search.Item = null, keys: keymap.ModelScopeBindings = .{} },
 };
 
+/// Only a summary modal reopen uses this original-row anchor. The freshly
+/// reopened tree has no query or folds, so use exactly its configured strict
+/// visibility predicate, then walk parent-before-child links. An invisible
+/// selection falls back to the last visible original if no ancestor survives.
+/// Ordinary picker initial selection, motion, filtering and keys are unchanged.
+pub fn summaryReopenInitial(layout: Layout, original: usize) usize {
+    const view = switch (layout) {
+        .tree_with_filter => |configured| configured,
+        else => return original,
+    };
+    var current: ?usize = if (original < view.nodes.len) original else null;
+    while (current) |row| {
+        const node = view.nodes[row];
+        if (view.initial.includes(node, true)) return row;
+        // Validated preorder parents always decrease. Fail closed to the
+        // ordinary last-visible fallback if given an invalid scratch link.
+        current = if (node.parent) |parent| if (parent < row) parent else null else null;
+    }
+    var row = view.nodes.len;
+    while (row != 0) {
+        row -= 1;
+        if (view.initial.includes(view.nodes[row], true)) return row;
+    }
+    // An empty filtered view has no selected row and still needs a new choice.
+    return 0;
+}
+
+test "summary modal reopen anchors visible originals nearest ancestor or last visible fallback" {
+    const t = std.testing;
+    var nodes = [_]Node{
+        .{ .parent = null, .end = 4, .user_turn = true },
+        .{ .parent = 0, .end = 3, .bookkeeping = true },
+        .{ .parent = 1, .end = 3 },
+        .{ .parent = 0, .end = 4, .user_turn = true },
+        .{ .parent = null, .end = 5, .user_turn = true, .labeled = true },
+        .{ .parent = null, .end = 6, .user_turn = true, .labeled = true },
+    };
+    const users: Layout = .{ .tree_with_filter = .{ .nodes = &nodes, .initial = .users } };
+    // Two hidden levels walk back to the visible root, not the later user.
+    try t.expectEqual(@as(usize, 0), summaryReopenInitial(users, 2));
+    try t.expectEqual(@as(usize, 3), summaryReopenInitial(users, 3));
+    const labeled: Layout = .{ .tree_with_filter = .{ .nodes = &nodes, .initial = .labeled } };
+    try t.expectEqual(@as(usize, 5), summaryReopenInitial(labeled, 2));
+    try t.expectEqual(@as(usize, 4), summaryReopenInitial(labeled, 4));
+    try t.expectEqual(@as(usize, 5), summaryReopenInitial(labeled, 5));
+    try t.expectEqual(@as(usize, 2), summaryReopenInitial(.{ .tree = &nodes }, 2));
+    const none: Layout = .{ .tree_with_filter = .{ .nodes = nodes[0..4], .initial = .labeled } };
+    try t.expectEqual(@as(usize, 0), summaryReopenInitial(none, 2));
+}
+
 pub fn selectMenu(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout) !?usize {
     return selectMenuWithTreeKeys(a, io, reader, title, labels, initial, layout, .{});
 }
@@ -1690,6 +1758,7 @@ pub const PickerKeys = struct {
     tree: keymap.TreeBindings = .{},
     direct_tree_filter_toggles: bool = false,
     owned_tree_all_toggle: bool = false,
+    tree_editor_pages: ?TreeEditorPages = null,
     moves: keymap.PickerMoveBindings = .{},
     transcript: ?keymap.TranscriptBindings = null,
     transcript_prompts: []const bool = &.{},
@@ -1706,6 +1775,114 @@ pub const PickerKeys = struct {
     transcript_wheel_accelerate: bool = true,
     editable_tree: ?TreeLabelEditor = null,
 };
+
+/// The two ordinary owned tree control chords follow their effective
+/// horizontal editor actions. Deliberately do not generalize this to arrows
+/// (native hierarchy navigation) or arbitrary remapped editor shortcuts.
+pub const TreeEditorPages = struct {
+    const Direction = enum { up, down };
+    backward: ?Direction,
+    forward: ?Direction,
+
+    pub fn fromBindings(bindings: ?*const keymap.Bindings) TreeEditorPages {
+        return .{ .backward = resolve(bindings, .@"ctrl+b"), .forward = resolve(bindings, .@"ctrl+f") };
+    }
+
+    fn resolve(bindings: ?*const keymap.Bindings, key: Key) ?Direction {
+        const normal = key.nativeEdit() orelse return null;
+        const effective = if (bindings) |map| map.gesture(key) orelse unchanged: {
+            // Match the existing editor's profile replacement and legacy
+            // alias boundary; do not invent a page action for another binding.
+            if (map.lookup(key) != null or map.replaces(normal)) return null;
+            break :unchanged normal;
+        } else normal;
+        return switch (effective) {
+            .@"tui.editor.cursorLeft" => .up,
+            .@"tui.editor.cursorRight" => .down,
+            else => null,
+        };
+    }
+
+    fn get(self: TreeEditorPages, key: Key) ?Direction {
+        return switch (key) {
+            .@"ctrl+b" => self.backward,
+            .@"ctrl+f" => self.forward,
+            else => null,
+        };
+    }
+};
+
+test "owned tree Ctrl+B and Ctrl+F page using effective editor actions and retain query anchors" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const schema = "\"$schema\":\"https://pi.dev/schemas/keybindings.schema.json\",";
+    const swapped = try keymap.Bindings.parse(a, "{" ++ schema ++ "\"tui.editor.cursorLeft\":\"ctrl+f\",\"tui.editor.cursorRight\":\"ctrl+b\"}");
+    const unbound = try keymap.Bindings.parse(a, "{" ++ schema ++ "\"tui.editor.cursorLeft\":[],\"tui.editor.cursorRight\":[]}");
+    const displaced = try keymap.Bindings.parse(a, "{" ++ schema ++ "\"tui.editor.cursorLeft\":\"f2\",\"tui.editor.deleteWordBackward\":\"ctrl+f\"}");
+    const legacy = try keymap.Bindings.parse(a, "{\"tui.editor.cursorLeft\":[]}");
+    const labels = [_][]const u8{ "one", "two", "three", "four", "five", "six", "seven", "eight", "nine" };
+    var independent: [labels.len]Node = undefined;
+    for (&independent, 0..) |*node, i| node.* = .{ .parent = null, .end = i + 1 };
+    for ([_]struct { pages: ?TreeEditorPages, keys: []const u8, selected: usize }{
+        .{ .pages = TreeEditorPages.fromBindings(null), .keys = "\x02\rZ", .selected = 1 },
+        .{ .pages = TreeEditorPages.fromBindings(null), .keys = "\x06\rZ", .selected = 7 },
+        .{ .pages = TreeEditorPages.fromBindings(null), .keys = "\x1b[98;5u\rZ", .selected = 1 },
+        .{ .pages = TreeEditorPages.fromBindings(null), .keys = "\x1b[102;5u\rZ", .selected = 7 },
+        .{ .pages = TreeEditorPages.fromBindings(&swapped), .keys = "\x02\rZ", .selected = 7 },
+        .{ .pages = TreeEditorPages.fromBindings(&swapped), .keys = "\x1b[102;5u\rZ", .selected = 1 },
+        .{ .pages = TreeEditorPages.fromBindings(&unbound), .keys = "\x02\x06\x1b[98;5u\x1b[102;5u\rZ", .selected = 4 },
+        .{ .pages = TreeEditorPages.fromBindings(&displaced), .keys = "\x02\x1b[102;5u\x1b[12~\rZ", .selected = 4 },
+        .{ .pages = TreeEditorPages.fromBindings(&legacy), .keys = "\x02\rZ", .selected = 1 },
+        .{ .pages = null, .keys = "\x02\x06\x1b[98;5u\x1b[102;5u\rZ", .selected = 4 },
+    }) |scenario| {
+        var nodes = independent;
+        var rows: [labels.len]usize = undefined;
+        var input = Io.Reader.fixed(scenario.keys);
+        var menu: Menu = .{
+            .labels = &labels,
+            .matches = &rows,
+            .tree = &nodes,
+            .direct_tree_filter_toggles = true,
+            .tree_editor_pages = scenario.pages,
+        };
+        try t.expectEqual(@as(?usize, scenario.selected), try menu.choose(a, &input, null, 80, 4));
+        try t.expectEqual(@as(u8, 'Z'), try input.takeByte());
+    }
+    const query_labels = [_][]const u8{
+        "needle one", "other two", "needle three", "other four", "needle five", "other six", "needle seven", "other eight", "needle nine",
+    };
+    var query_nodes = independent;
+    var query_rows: [labels.len]usize = undefined;
+    var query_input = Io.Reader.fixed("needle\x06" ++ "\x7f" ** 6 ++ "\rZ");
+    var query_menu: Menu = .{
+        .labels = &query_labels,
+        .matches = &query_rows,
+        .tree = &query_nodes,
+        .direct_tree_filter_toggles = true,
+        .tree_editor_pages = TreeEditorPages.fromBindings(null),
+    };
+    // Page within five matches, then erase the query; keep original row 6,
+    // not the same filtered position or the previously active original.
+    try t.expectEqual(@as(?usize, 6), try query_menu.choose(a, &query_input, null, 80, 0));
+    try t.expectEqual(@as(u8, 'Z'), try query_input.takeByte());
+
+    var chain: [labels.len]Node = undefined;
+    for (&chain, 0..) |*node, i| node.* = .{ .parent = if (i == 0) null else i - 1, .end = chain.len };
+    var arrow_rows: [labels.len]usize = undefined;
+    var arrow_input = Io.Reader.fixed("\x1b[D\rZ");
+    var arrow_menu: Menu = .{
+        .labels = &labels,
+        .matches = &arrow_rows,
+        .tree = &chain,
+        .direct_tree_filter_toggles = true,
+        .tree_editor_pages = TreeEditorPages.fromBindings(null),
+    };
+    try t.expectEqual(@as(?usize, 4), try arrow_menu.choose(a, &arrow_input, null, 80, 4));
+    try t.expectEqual(@as(usize, 5), arrow_menu.count);
+    try t.expectEqual(@as(u8, 'Z'), try arrow_input.takeByte());
+}
 
 pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys) !?usize {
     return selectMenuImpl(a, io, reader, title, labels, initial, layout, bindings, null, false, null);
@@ -1846,6 +2023,7 @@ fn selectMenuImpl(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
         .tree_keys = bindings.tree,
         .direct_tree_filter_toggles = bindings.direct_tree_filter_toggles,
         .owned_tree_all_toggle = bindings.owned_tree_all_toggle and bindings.direct_tree_filter_toggles and cancelled == null,
+        .tree_editor_pages = if (bindings.owned_tree_all_toggle and bindings.direct_tree_filter_toggles and cancelled == null) bindings.tree_editor_pages else null,
         .editable_tree = bindings.editable_tree,
         .picker_moves = bindings.moves,
         .transcript_moves = bindings.transcript,

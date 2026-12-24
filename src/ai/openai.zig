@@ -1106,3 +1106,167 @@ test "native Ant Ling collected Chat admits only canonical settled text blanks" 
     try t.expectEqualStrings(legacy.content, scoped.content);
     try t.expect(receipt.candidate == null and receipt.terminal == null);
 }
+
+test "offline dedicated summary clients preserve ordinary retry and cutoff state at encoded body limits" {
+    const t = std.testing;
+    const a = t.allocator;
+    const summary = @import("../agent/summary_provider.zig");
+    const summary_model = @import("../agent/summary_model.zig");
+    const Probe = struct {
+        dedicated: *OpenAIClient,
+        ordinary: *const OpenAIClient,
+        exact_cap: bool,
+        calls: usize = 0,
+        encoded_bytes: usize = 0,
+        logical_bytes: usize = 0,
+
+        fn complete(ctx: *anyopaque, gpa: std.mem.Allocator, messages: []const ai.ChatMessage, tools_json: []const u8) !ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            const client_data = self.dedicated;
+            try t.expect(client_data.first_text_retry == null);
+            try t.expectEqualStrings("[]", tools_json);
+            try t.expectEqual(@as(usize, 2), messages.len);
+            try t.expectEqualStrings("system", messages[0].role);
+            try t.expectEqualStrings("user", messages[1].role);
+            try t.expect(!try client_data.wireUsesSse(messages, tools_json, false));
+            // Same data-only shape would qualify for the ordinary armed
+            // first-request retry. Prove the hazard on a disposable value
+            // through the pure options predicate only, never its request.
+            var admission_witness = self.ordinary.*;
+            const inherited = admission_witness.takeRequestOptions(messages, tools_json, false);
+            try t.expectEqual(self.ordinary.first_text_retry.?, inherited.provider_retry);
+            try t.expectEqual(@TypeOf(inherited.replay_admission).no_tool_effects, inherited.replay_admission);
+            try t.expect(admission_witness.first_text_retry == null);
+            // The actual collected request's admission function on this
+            // independently initialized client cannot borrow an armed retry.
+            // At this point the URL is only inert data used by the predicate.
+            const admitted = client_data.takeRequestOptions(messages, tools_json, false);
+            try t.expectEqual(@as(usize, 0), admitted.provider_retry.max_retries);
+            try t.expectEqual(@TypeOf(admitted.replay_admission).deny, admitted.replay_admission);
+            try t.expect(client_data.first_text_retry == null);
+            const inner = try std.json.parseFromSlice(std.json.Value, gpa, messages[1].content, .{});
+            defer inner.deinit();
+            try t.expectEqualStrings("pi-zig-summary-v1", inner.value.object.get("schema").?.string);
+            try t.expectEqual(@as(i64, 64), inner.value.object.get("maxSummaryBytes").?.integer);
+            const encoded = try client_data.requestPayload(gpa, messages, tools_json, false, .standard);
+            defer gpa.free(encoded);
+            self.encoded_bytes = encoded.len;
+            self.logical_bytes = messages[0].content.len + messages[1].content.len;
+            try t.expect(encoded.len > self.logical_bytes);
+            const outer = try std.json.parseFromSlice(std.json.Value, gpa, encoded, .{});
+            defer outer.deinit();
+            const obj = outer.value.object;
+            try t.expectEqualStrings(client_data.model, obj.get("model").?.string);
+            try t.expect(!obj.contains("tools"));
+            if (client_data.api == .chat) {
+                try t.expectEqual(@as(i64, 37), obj.get("max_completion_tokens").?.integer);
+                try t.expect(!obj.contains("stream"));
+                const serialized = obj.get("messages").?.array.items;
+                try t.expectEqual(messages.len, serialized.len);
+                for (serialized, messages) |row, expected| {
+                    try t.expectEqualStrings(expected.role, row.object.get("role").?.string);
+                    try t.expectEqualStrings(expected.content, row.object.get("content").?.string);
+                }
+            } else {
+                try t.expectEqual(@as(i64, 37), obj.get("max_output_tokens").?.integer);
+                try t.expect(!obj.get("store").?.bool and !obj.get("stream").?.bool);
+                try t.expectEqualStrings(messages[0].content, obj.get("instructions").?.string);
+                const serialized = obj.get("input").?.array.items;
+                try t.expectEqual(@as(usize, 1), serialized.len);
+                try t.expectEqualStrings("message", serialized[0].object.get("type").?.string);
+                try t.expectEqualStrings("user", serialized[0].object.get("role").?.string);
+                try t.expectEqualStrings(messages[1].content, serialized[0].object.get("content").?.string);
+            }
+            // A content-length-only check would incorrectly admit this
+            // one-byte-short cap. The actual request re-serializes and checks
+            // these exact encoded bytes, not a text-length approximation.
+            client_data.input_limits.maxRequestBytes = encoded.len - @intFromBool(!self.exact_cap);
+            try t.expect(client_data.input_limits.maxRequestBytes.? >= self.logical_bytes);
+            if (self.exact_cap) {
+                try client_data.input_limits.check(encoded.len, messages);
+            } else {
+                try t.expectError(error.PromptTooLarge, client_data.input_limits.check(encoded.len, messages));
+            }
+            // Double offline guard: unsupported URL scheme is rejected by
+            // endpoint() before auth/transport, and even a regression cannot
+            // open a socket through Io.failing. An empty fixture key is never
+            // read from the environment or used in an external request.
+            client_data.base_url = "ftp://fictional-summary.invalid";
+            return client_data.client().complete(gpa, messages, tools_json);
+        }
+    };
+    const retry: ai.transport.ProviderRetryPolicy = .{ .max_retries = 2, .max_retry_delay_ms = 80 };
+    var ordinary_buffer = [_]u8{0x5a} ** 128;
+    var ordinary_cutoff: ai.wire.ChatOutputCutoff = .{ .buffer = &ordinary_buffer };
+    ordinary_cutoff.recordCollected("fictional ordinary cutoff receipt");
+    ordinary_cutoff.streamed_bytes = 19;
+    const ordinary_bytes_before = ordinary_buffer;
+    var ordinary: OpenAIClient = .{
+        .gpa = a,
+        .io = Io.failing,
+        .api_key = "",
+        .base_url = ai.providers.defaultBaseUrl(.openai),
+        .model = "fictional-ordinary-model",
+        .max_output_tokens = 256,
+        .first_text_retry = retry,
+        .output_cutoff = &ordinary_cutoff,
+        .input_limits = .{ .maxRequestBytes = 16_384 },
+    };
+    const ordinary_handle = ordinary.client();
+    const request: summary.Request = .{
+        .purpose = .compaction,
+        .rows = &.{ .{ .role = "user", .text = "fictional quote \"nested\" and newline\nwith slash \\" }, .{ .role = "assistant", .text = "fictional UTF-8 \u{03bb}" } },
+        .custom_instructions = "fictional summary focus",
+    };
+    const Api = @FieldType(OpenAIClient, "api");
+    for ([_]Api{ .chat, .responses }) |api| {
+        var prior_encoded: ?usize = null;
+        for ([_]bool{ false, true }) |exact| {
+            var summary_buffer = [_]u8{0x7c} ** 128;
+            var summary_cutoff: ai.wire.ChatOutputCutoff = .{ .buffer = &summary_buffer };
+            summary_cutoff.recordCollected("fictional prior summary receipt");
+            summary_cutoff.streamed_bytes = 4;
+            // Independent owned mutable state with a distinct summary output
+            // budget. Never clone the ordinary request's retry or cutoff.
+            var dedicated: OpenAIClient = .{
+                .gpa = a,
+                .io = Io.failing,
+                .api_key = "",
+                .base_url = ai.providers.defaultBaseUrl(.openai),
+                .model = "fictional-summary-model",
+                .api = api,
+                .max_output_tokens = 37,
+                .first_text_retry = null,
+                .output_cutoff = &summary_cutoff,
+                .input_limits = .{ .images = .{ .maxPerRequest = 0 } },
+            };
+            try t.expect(dedicated.client().ptr != ordinary_handle.ptr);
+            try t.expect(dedicated.output_cutoff.? != ordinary.output_cutoff.?);
+            var probe: Probe = .{ .dedicated = &dedicated, .ordinary = &ordinary, .exact_cap = exact };
+            var adapter: summary_model.Adapter = .{ .allocator = a, .client = .{ .ptr = &probe, .completeFn = Probe.complete } };
+            var output: [64]u8 = undefined;
+            if (exact) {
+                // Reaching the deterministic invalid endpoint is proof the
+                // inclusive cap passed, not a live provider attempt.
+                try t.expectError(error.InvalidBaseUrl, adapter.provider().generate(request, &output));
+                try t.expectEqual(prior_encoded.?, probe.encoded_bytes);
+            } else {
+                try t.expectError(error.PromptTooLarge, adapter.provider().generate(request, &output));
+                prior_encoded = probe.encoded_bytes;
+            }
+            try t.expectEqual(@as(usize, 1), probe.calls);
+            try t.expect(probe.encoded_bytes > probe.logical_bytes);
+            try t.expect(adapter.observation() == .client_invoked_response_unknown);
+            try t.expect(dedicated.first_text_retry == null);
+            try t.expectEqual(@as(usize, 0), summary_cutoff.collected_bytes);
+            try t.expectEqual(@as(usize, 0), summary_cutoff.streamed_bytes);
+            try t.expectEqual(retry, ordinary.first_text_retry.?);
+            try t.expectEqual(@as(?usize, 256), ordinary.max_output_tokens);
+            try t.expectEqual(@as(?usize, 16_384), ordinary.input_limits.maxRequestBytes);
+            try t.expectEqualStrings("fictional ordinary cutoff receipt", ordinary_cutoff.collected());
+            try t.expectEqual(@as(usize, 19), ordinary_cutoff.streamed_bytes);
+            try t.expectEqualSlices(u8, &ordinary_bytes_before, &ordinary_buffer);
+        }
+    }
+}
