@@ -1563,7 +1563,7 @@ fn ownedTreeAllFilterToggle(ctx: *Case) !void {
     for ([_]struct { profile_bytes: []const u8, keys_path: ?[]const u8 = null, steps: []const Stage }{
         .{ .profile_bytes = "{}", .steps = &.{
             .{ .keys = "/tree\r" },
-            .{ .wait_for = .{ .saw = "[4/5] default Filter:" }, .keys = "needle" },
+            .{ .wait_for = .{ .saw = "[4/5] default Filter:" }, .keys = "\x1b[Hneedle" },
             .{ .wait_for = .{ .saw = "[1/4] default Filter: needle" }, .keys = down },
             .{ .wait_for = .{ .saw = "[2/4] default Filter: needle" }, .keys = ctrl_a },
             .{ .wait_for = .{ .saw = "[2/5] all Filter: needle" }, .keys = ctrl_a },
@@ -1571,7 +1571,7 @@ fn ownedTreeAllFilterToggle(ctx: *Case) !void {
         } },
         .{ .profile_bytes = "{\"treeFilterMode\":\"all\"}", .keys_path = rebound_path, .steps = &.{
             .{ .keys = "/tree\r" },
-            .{ .wait_for = .{ .saw = "[4/6] all Filter:" }, .keys = "needle" },
+            .{ .wait_for = .{ .saw = "[4/6] all Filter:" }, .keys = "\x1b[Hneedle" },
             .{ .wait_for = .{ .saw = "[1/5] all Filter: needle" }, .keys = ctrl_a ++ down },
             .{ .wait_for = .{ .saw = "[2/5] all Filter: needle" }, .keys = f7 },
             .{ .wait_for = .{ .saw = "[2/4] default Filter: needle" }, .keys = f7 },
@@ -1579,7 +1579,7 @@ fn ownedTreeAllFilterToggle(ctx: *Case) !void {
         } },
         .{ .profile_bytes = "{\"treeFilterMode\":\"all\"}", .keys_path = disabled_path, .steps = &.{
             .{ .keys = "/tree\r" },
-            .{ .wait_for = .{ .saw = "[4/6] all Filter:" }, .keys = "needle" },
+            .{ .wait_for = .{ .saw = "[4/6] all Filter:" }, .keys = "\x1b[Hneedle" },
             .{ .wait_for = .{ .saw = "[1/5] all Filter: needle" }, .keys = ctrl_a ++ down },
             .{ .wait_for = .{ .saw = "[2/5] all Filter: needle" }, .keys = f7 ++ down },
             .{ .wait_for = .{ .saw = "[3/5] all Filter: needle" }, .keys = cancel },
@@ -1733,7 +1733,7 @@ fn treeDefaultAndUserToggles(ctx: *Case) !void {
     try ctx.write(disabled, disabled_map);
 
     try Witness.drive(ctx, null, &.{
-        .{ .view = Witness.full_tip, .keys = "needle" },
+        .{ .view = Witness.full_tip, .keys = "\x1b[Hneedle" },
         .{ .view = Witness.all_hit_root, .keys = down ++ down },
         .{ .view = Witness.all_hit_chosen, .keys = ctrl_d },
         .{ .view = Witness.default_hit, .keys = ctrl_u },
@@ -1744,7 +1744,7 @@ fn treeDefaultAndUserToggles(ctx: *Case) !void {
     });
 
     try Witness.drive(ctx, aliases, &.{
-        .{ .view = Witness.full_tip, .keys = "needle" },
+        .{ .view = Witness.full_tip, .keys = "\x1b[Hneedle" },
         .{ .view = Witness.all_hit_root, .keys = down ++ down },
         // All remains visible and the query is intact after both displaced
         // physical chords. Ordinary motion gives each a fresh receipt.
@@ -1764,7 +1764,7 @@ fn treeDefaultAndUserToggles(ctx: *Case) !void {
     });
 
     try Witness.drive(ctx, disabled, &.{
-        .{ .view = Witness.full_tip, .keys = "needle" },
+        .{ .view = Witness.full_tip, .keys = "\x1b[Hneedle" },
         .{ .view = Witness.all_hit_root, .keys = ctrl_d ++ down },
         .{ .view = Witness.all_hit_parent, .keys = ctrl_u ++ down },
         .{ .view = Witness.all_hit_chosen, .keys = f2 ++ up },
@@ -1820,7 +1820,7 @@ fn ownedTreeQueryRestoresFocus(ctx: *Case) !void {
         .timeout_ms = 16000,
         .stages = &.{
             .{ .keys = "/tree\r" },
-            .{ .wait_for = .{ .saw = "f6 copy selected message" }, .keys = "needle" },
+            .{ .wait_for = .{ .saw = "f6 copy selected message" }, .keys = "\x1b[Hneedle" },
             .{ .wait_for = .{ .saw = first_hit }, .keys = "\x1b[B" },
             .{ .wait_for = .{ .saw = selected }, .keys = " shared" },
             .{ .wait_for = .{ .saw = narrowed }, .keys = "!" },
@@ -2163,7 +2163,7 @@ fn editableTreeLabels(ctx: *Case) !void {
         .timeout_ms = 24000,
         .stages = &.{
             .{ .keys = "/tree\r" },
-            .{ .wait_for = .{ .saw = "[2/2] all Filter:" }, .keys = "L" },
+            .{ .wait_for = .{ .saw = "[2/2] all Filter:" }, .keys = "\x1b[HL" },
             .{ .wait_for = .{ .saw = "Filter: L" }, .keys = "\x7f" },
             .{ .wait_for = .{ .saw = "[1/2] all Filter:" }, .keys = "\x1b[12~" },
             .{ .wait_for = .{ .saw = "Edit row label" }, .keys = "\x15local draft\x03" },
@@ -2244,7 +2244,7 @@ fn scopedTreeLabelEdit(ctx: *Case) !void {
         .timeout_ms = 16000,
         .stages = &.{
             .{ .keys = "/tree\r" },
-            .{ .wait_for = .{ .saw = "[5/5] all Filter:" }, .keys = shift_l ++ "zqv-dupe" },
+            .{ .wait_for = .{ .saw = "[5/5] all Filter:" }, .keys = shift_l ++ "\x1b[H\x1b[Bzqv-dupe" },
             .{ .wait_for = .{ .saw = "[1/3] all Filter: zqv-dupe" }, .keys = "\x1b[B" },
             .{ .wait_for = .{ .saw = "[2/3] all Filter: zqv-dupe" }, .keys = f5 },
             .{ .wait_for = .{ .saw = "Edit row label" }, .keys = "\x15/quit\r" },
@@ -2320,7 +2320,7 @@ fn scopedTreeLabelEdit(ctx: *Case) !void {
         .timeout_ms = 16000,
         .stages = &.{
             .{ .keys = "/tree\r" },
-            .{ .wait_for = .{ .saw = "[5/5] all Filter:" }, .keys = shift_l ++ "zqv-dupe" },
+            .{ .wait_for = .{ .saw = "[5/5] all Filter:" }, .keys = shift_l ++ "\x1b[H\x1b[Bzqv-dupe" },
             .{ .wait_for = .{ .saw = "[1/3] all Filter: zqv-dupe" }, .keys = f5 ++ ("\x7f" ** "zqv-dupe".len) ++ "twin-b" },
             .{ .wait_for = .{ .saw = "[1/1] all Filter: twin-b" }, .keys = f6 ++ ("\x7f" ** "twin-b".len) ++ "zqv-disabled" },
             .{ .wait_for = .{ .saw = "[0/0] all Filter: zqv-disabled" }, .keys = "\x03/session\r" },
@@ -2765,7 +2765,7 @@ fn filteredTreeBranchBindings(ctx: *Case) !void {
         .timeout_ms = 16000,
         .stages = &.{
             .{ .keys = "/tree\r" },
-            .{ .wait_for = .{ .saw = "[6/7] all Filter:" }, .keys = "twig-marker" },
+            .{ .wait_for = .{ .saw = "[6/7] all Filter:" }, .keys = "\x1b[Htwig-marker" },
             .{ .wait_for = .{ .saw = "[1/5] all Filter: twig-marker" }, .keys = down },
             .{ .wait_for = .{ .saw = "[2/5] all Filter: twig-marker" }, .keys = "\x1b[17~" },
             // Slot 3 is another visible member of the same projected arm:
@@ -2786,7 +2786,7 @@ fn filteredTreeBranchBindings(ctx: *Case) !void {
         .timeout_ms = 16000,
         .stages = &.{
             .{ .keys = "/tree\r" },
-            .{ .wait_for = .{ .saw = "[6/7] all Filter:" }, .keys = "twig-marker" },
+            .{ .wait_for = .{ .saw = "[6/7] all Filter:" }, .keys = "\x1b[Htwig-marker" },
             .{ .wait_for = .{ .saw = "[1/5] all Filter: twig-marker" }, .keys = down ++ down },
             // Every retired chord starts at the middle. The final ordinary
             // arrow must reach a different slot, rather than rely on an
