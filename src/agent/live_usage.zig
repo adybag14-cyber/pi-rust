@@ -221,6 +221,35 @@ pub const Ledger = struct {
         }
     }
 
+    /// Snapshot only the bookkeeping a receipt-free starting input can
+    /// change. The caller must prove its exact user/custom suffix first.
+    pub const StartingInputMark = struct {
+        selected: ?Selection,
+        first_unbound: ?usize,
+        nodes: usize,
+        detached: bool,
+    };
+
+    pub fn beforeStartingInput(self: *const Ledger) StartingInputMark {
+        return .{
+            .selected = self.selected,
+            .first_unbound = self.first_unbound,
+            .nodes = self.nodes.items.len,
+            .detached = self.detached,
+        };
+    }
+
+    pub fn canDiscardStartingInput(self: *const Ledger, mark: StartingInputMark) bool {
+        return self.nodes.items.len == mark.nodes and self.detached == mark.detached;
+    }
+
+    pub fn discardStartingInput(self: *Ledger, first: usize, end: usize, mark: StartingInputMark) void {
+        std.debug.assert(self.canDiscardStartingInput(mark));
+        for (first..end) |ordinal| _ = self.anchors.remove(ordinal);
+        self.selected = mark.selected;
+        self.first_unbound = mark.first_unbound;
+    }
+
     pub fn discardUsers(self: *Ledger, first: usize, end: usize, restored: ?usize) void {
         for (first..end) |ordinal| _ = self.anchors.remove(ordinal);
         if (self.first_unbound) |lost| {

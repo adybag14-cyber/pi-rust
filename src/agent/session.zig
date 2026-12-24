@@ -665,6 +665,67 @@ pub const Session = struct {
         return .{ .count = self.entries.items.len, .dirty = self.dirty };
     }
 
+    /// Only the explicitly admitted SDK starting block uses this mark.
+    pub const PendingStartingInput = struct {
+        owner: *const Session,
+        prior_tip: ?usize,
+        next_seq: u64,
+        pending: PendingInput,
+        usage: live_usage.Ledger.StartingInputMark,
+    };
+
+    pub fn beforeStartingInput(self: *const Session) !PendingStartingInput {
+        return .{
+            .owner = self,
+            .prior_tip = try self.originalActiveOrdinal(),
+            .next_seq = self.next_seq,
+            .pending = self.beforeInput(),
+            .usage = self.original_usage.beforeStartingInput(),
+        };
+    }
+
+    /// The receipt names only the user and typed custom entries just
+    /// appended by this one run. Never discard an assistant, tool, other
+    /// input or noncontiguous ancestry, even on unexpected failure.
+    pub fn discardRejectedStartingInput(self: *Session, mark: PendingStartingInput, ids: []const []const u8) bool {
+        const first = mark.pending.count;
+        if (mark.owner != self or first > self.entries.items.len or ids.len > 9) return false;
+        const suffix = self.entries.items[first..];
+        if (suffix.len != ids.len or self.next_seq != mark.next_seq +| @as(u64, @intCast(ids.len)) or
+            !self.original_usage.canDiscardStartingInput(mark.usage)) return false;
+        if (suffix.len == 0) return true;
+        if (mark.prior_tip) |ordinal| {
+            if (ordinal >= first) return false;
+            const prior = suffix[0].parent_id orelse return false;
+            if (!std.mem.eql(u8, prior, self.entries.items[ordinal].id)) return false;
+        } else if (suffix[0].parent_id != null) return false;
+        const tip = self.lastEntryId() orelse return false;
+        if (!std.mem.eql(u8, tip, suffix[suffix.len - 1].id)) return false;
+        for (suffix, ids, 0..) |row, id, i| {
+            if (row.kind != .message or !std.mem.eql(u8, row.id, id)) return false;
+            if (i == 0) {
+                if (!std.mem.eql(u8, row.role, "user")) return false;
+            } else {
+                if (!std.mem.eql(u8, row.role, "custom") or row.custom_type == null) return false;
+                const parent = row.parent_id orelse return false;
+                if (!std.mem.eql(u8, parent, suffix[i - 1].id)) return false;
+            }
+        }
+        if (self.tip_id) |id| self.gpa.free(id);
+        self.tip_id = suffix[0].parent_id;
+        suffix[0].parent_id = null;
+        self.original_usage.discardStartingInput(first, self.entries.items.len, mark.usage);
+        for (suffix) |*row| {
+            const removed = self.index.remove(row.id);
+            std.debug.assert(removed);
+            row.deinit(self.gpa);
+        }
+        self.entries.shrinkRetainingCapacity(first);
+        self.dirty = mark.pending.dirty;
+        // Like legacy input rollback, never reuse IDs exposed to listeners.
+        return true;
+    }
+
     /// A provider failure must not silently resend an unaccepted prompt
     /// on the next turn. Only remove an all-user suffix. Never erase a
     /// completed model response, a tool call or its result.
