@@ -649,6 +649,7 @@ pub fn runStoredWithStartingCustom(
 ) !RunResult {
     try block.validate();
     if (block.messages.len == 0) return runStored(gpa, io, cwd, client, store, user_message, config, on_event, event_ctx);
+    if (config.max_turns == 0) return error.InvalidTurnLimit;
     const before = store.session.next_seq;
     var cfg = config;
     cfg.checkpoint = store;
@@ -656,7 +657,7 @@ pub fn runStoredWithStartingCustom(
         // An entirely rejected initial block consumed more than one ID,
         // but it did not commit history. Preserve the old error-save rule
         // for every completed assistant/tool boundary or unproven rollback.
-        if (!block.rejected and store.session.next_seq > before +| 1) {
+        if (block.accepted_activity and !block.rejected and store.session.next_seq > before +| 1) {
             try store.save(io);
             block.recordCommit();
         }
