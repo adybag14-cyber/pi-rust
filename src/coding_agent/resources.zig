@@ -55,6 +55,12 @@ fn eq(a: []const u8, b: []const u8) bool {
 fn pathArg(arg: []const u8) bool {
     return std.mem.endsWith(u8, arg, ".md") or std.mem.indexOfAny(u8, arg, "/\\") != null or std.fs.path.isAbsolute(arg) or eq(arg, ".");
 }
+// Only the two admitted leading-dot spellings share a comparison key.
+// Loading still uses the original input and the existing owned path reader.
+fn markedPromptComparisonKey(arg: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, arg, "././") and configured_files.isPortableRelativePath(arg[4..])) return arg[2..];
+    return arg;
+}
 const ExplicitParts = struct {
     parts: [32][]const u8 = undefined,
     len: usize = 0,
@@ -700,13 +706,14 @@ const Inventory = struct {
         defer admitted.deinit(self.a);
         for (args) |arg| {
             const marked = pathArg(arg);
-            // Exact CLI spelling, never an alias. Remember only the marked
-            // prompt inputs that were already admitted into this snapshot.
+            // Remember only marked prompts already admitted into this
+            // snapshot; the narrow comparison never changes the loaded path.
             const track = !skill and marked and args.len > 1;
-            if (track and admitted.contains(arg)) continue;
+            const key = if (track) markedPromptComparisonKey(arg) else arg;
+            if (track and admitted.contains(key)) continue;
 
             if (try self.explicitOwned(cwd, arg, marked, skill)) {
-                if (track) try admitted.put(self.a, arg, {});
+                if (track) try admitted.put(self.a, key, {});
                 if (!skill and !marked) try self.bare_template_paths.append(self.a, arg);
                 continue;
             }
@@ -727,7 +734,7 @@ const Inventory = struct {
             } else {
                 if (!try self.scanExplicitPresence(path, .temporary, skill)) return error.NoResourcesAtPath;
             }
-            if (track) try admitted.put(self.a, arg, {});
+            if (track) try admitted.put(self.a, key, {});
         }
     }
 };
@@ -4206,6 +4213,27 @@ test "conventional prompt rules use held settings and preserve the last staged e
     defer empty.deinit();
     try PromptProbe.expansion(&empty, "/after-empty", "Fictional declared fallback");
     try t.expectEqual(@as(usize, 1), PromptProbe.project_reads);
+}
+
+test "marked prompt comparison folds only the validated single and double leading dot pair" {
+    const t = std.testing;
+    for ([_][]const u8{ "name.md", "prompts", "nested/prompt.md", "nested/directory" }) |suffix| {
+        const first = try std.fmt.allocPrint(t.allocator, "./{s}", .{suffix});
+        defer t.allocator.free(first);
+        const second = try std.fmt.allocPrint(t.allocator, "././{s}", .{suffix});
+        defer t.allocator.free(second);
+        const third = try std.fmt.allocPrint(t.allocator, "./././{s}", .{suffix});
+        defer t.allocator.free(third);
+        try t.expectEqualStrings(first, markedPromptComparisonKey(first));
+        try t.expectEqualStrings(first, markedPromptComparisonKey(second));
+        try t.expectEqualStrings(third, markedPromptComparisonKey(third));
+        try t.expectEqualStrings(suffix, markedPromptComparisonKey(suffix));
+    }
+    for ([_][]const u8{
+        "name",      "name.md",    "./",       "././",          "././.hidden.md", "././name/..", "././a//b",   "././directory/",
+        "././a/./b", "././con.md", "././a\\b", ".\\.\\name.md", "/name.md",       "C:/name.md",  "../name.md",
+    }) |raw| try t.expectEqualStrings(raw, markedPromptComparisonKey(raw));
+    try t.expect(!eq(markedPromptComparisonKey("./one.md"), markedPromptComparisonKey("././two.md")));
 }
 
 test "repeated exact marked prompt files and directories are admitted once per reload" {
