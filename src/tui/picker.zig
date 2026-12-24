@@ -208,6 +208,7 @@ const Menu = struct {
     owned_cancelled: ?*bool = null,
     fork_newest_matching: bool = false,
     fork_escape_timeout_ms: ?u16 = null,
+    tree_escape_timeout_ms: ?u16 = null,
     tree_copy: ?TreeCopyGesture = null,
     picker_moves: keymap.PickerMoveBindings = .{},
     transcript_moves: ?keymap.TranscriptBindings = null,
@@ -1528,9 +1529,13 @@ const Menu = struct {
                 0x15 => self.changeQueryLength(0),
                 8, 127 => self.changeQueryLength(@import("grapheme.zig").previous(self.query[0..self.len], self.len)),
                 0x1b, '\t', 0x10, 0x0e => {
-                    if (b == 0x1b) if (self.fork_escape_timeout_ms) |timeout_ms| {
+                    const escape_timeout = if (self.tree_escape_timeout_ms != null) self.tree_escape_timeout_ms else self.fork_escape_timeout_ms;
+                    if (b == 0x1b) if (escape_timeout) |timeout_ms| {
                         if (io) |channel| switch (try tty.waitOwnedForkEscapeByte(reader, channel, timeout_ms)) {
-                            .expired => return self.reportCancellation(),
+                            .expired => {
+                                if (self.tree_escape_timeout_ms != null and self.clearTreeQueryForCancel()) continue;
+                                return self.reportCancellation();
+                            },
                             // Keep buffered or readable sequences, and the old decoder's EOF/read error.
                             .readable, .closed_or_unavailable => {},
                         };
@@ -1759,6 +1764,7 @@ pub const PickerKeys = struct {
     direct_tree_filter_toggles: bool = false,
     owned_tree_all_toggle: bool = false,
     tree_editor_pages: ?TreeEditorPages = null,
+    tree_escape_timeout_ms: ?u16 = null,
     moves: keymap.PickerMoveBindings = .{},
     transcript: ?keymap.TranscriptBindings = null,
     transcript_prompts: []const bool = &.{},
@@ -2039,6 +2045,7 @@ fn selectMenuImpl(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
         .owned_cancelled = cancelled,
         .fork_newest_matching = fork_newest_matching,
         .fork_escape_timeout_ms = fork_escape_timeout_ms,
+        .tree_escape_timeout_ms = if (tree != null and bindings.owned_tree_all_toggle and cancelled == null) bindings.tree_escape_timeout_ms else null,
         .tree_copy = bindings.tree_copy,
         .can_thread = layout == .saved and layout.saved.can_thread,
         .initial_threaded = layout == .saved and layout.saved.can_thread,

@@ -87,6 +87,9 @@ pub const SlashContext = struct {
     // Explicit per-confirmation injection only. A factory is never opened
     // merely by offering the menu, and failure cannot fall back to a client.
     branch_summary_factory: ?@import("../agent/summary_attempt.zig").Factory = null,
+    // Launcher-owned ordinary fullscreen tree only; never park a chooser
+    // or infer permission from a redirected or fixture reader.
+    owned_tree_escape_timeout_ms: ?u16 = null,
     local_compaction_notice: bool = false,
     program_status: ?@import("../tui/capabilities.zig").ProgramStatus = null,
     keybindings_source: @import("../tui/keys.zig").Source = .none,

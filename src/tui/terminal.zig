@@ -89,8 +89,8 @@ pub fn waitPosixEscapeByte(reader: *Io.Reader, io: Io, ms: u16) !PosixEscapeRead
     return .closed_or_unavailable;
 }
 
-/// Only the ordinary owned fork picker may use the conservative Windows
-/// probe. Never consume an event or reinterpret an inconclusive snapshot as
+/// Only the ordinary owned fork or tree picker may use the conservative
+/// Windows probe. Never consume an event or reinterpret an inconclusive snapshot as
 /// an elapsed standalone Escape. The earlier POSIX route is unchanged.
 pub fn waitOwnedForkEscapeByte(reader: *Io.Reader, io: Io, ms: u16) !OwnedEscapeReadiness {
     if (comptime os == .windows) {
