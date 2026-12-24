@@ -4792,6 +4792,423 @@ test "dedicated typed RPC abort returns before raw join and shutdown publishes o
     }
 }
 
+test "embedding manual completion is delivered before terminal response without another input or duplicate receipt accounting" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const dedicated = @import("../agent/summary_dedicated.zig");
+    const receipts = @import("../agent/summary_receipt.zig");
+    const Scenario = enum { success, refusal, cancel, failed_persistence, no_reader, local_default, synchronous, failed_start, default_disabled };
+    const Fault = struct {
+        var path: ?[]const u8 = null;
+        var guard: ?*const ManualSummaryControl = null;
+        var hits: std.atomic.Value(usize) = .init(0);
+        var claimed: std.atomic.Value(bool) = .init(false);
+
+        // Restrict the fault to the synthetic archive's actual atomic
+        // create, after all reads and the cancellation/commit claim.
+        fn create(userdata: ?*anyopaque, dir: Io.Dir, sub_path: []const u8, opts: Io.Dir.CreateFileAtomicOptions) Io.Dir.CreateFileAtomicError!Io.File.Atomic {
+            if (path) |target| if (eq(sub_path, target)) {
+                _ = hits.fetchAdd(1, .release);
+                claimed.store(if (guard) |control| control.state.load(.acquire) == .committing else false, .release);
+                return error.AccessDenied;
+            };
+            return t.io.vtable.dirCreateFileAtomic(userdata, dir, sub_path, opts);
+        }
+    };
+    const Fixture = struct {
+        scenario: Scenario,
+        io: Io,
+        raw_calls: std.atomic.Value(usize) = .init(0),
+        raw_exits: std.atomic.Value(usize) = .init(0),
+        generic_calls: std.atomic.Value(usize) = .init(0),
+        generic_exits: std.atomic.Value(usize) = .init(0),
+        ordinary_calls: std.atomic.Value(usize) = .init(0),
+        raw_wait: Io.Event = .unset,
+        cancel_seen: std.atomic.Value(bool) = .init(false),
+        notice_ready: Io.Event = .unset,
+        release_notice: Io.Event = .unset,
+        notice_timeout: std.atomic.Value(bool) = .init(false),
+        notice_count: usize = 0,
+        request_id_matches: bool = false,
+        outcome: ?ManualSummaryCompletion.Outcome = null,
+        notice_receipt: ?receipts.Receipt = null,
+        notice_selected: bool = false,
+        notice_raw_invoked: bool = false,
+        joined_at_notice: bool = false,
+        release_count: usize = 0,
+        release_receipt: ?receipts.Receipt = null,
+        release_raw_invoked: bool = false,
+
+        fn forbidden(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.ordinary_calls.fetchAdd(1, .release);
+            return error.UnexpectedOrdinaryModelCall;
+        }
+
+        fn generic(raw: *anyopaque, alloc: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.generic_calls.fetchAdd(1, .release);
+            defer _ = self.generic_exits.fetchAdd(1, .release);
+            const text = try alloc.dupe(u8, "fictional generic callback summary");
+            errdefer alloc.free(text);
+            // A legacy host can observe usage without exposing a strict
+            // immutable receipt reader. Absence is never reported zero.
+            return .{ .content = text, .tool_calls = try alloc.alloc(ai.ToolCall, 0), .usage = ai.Usage{} };
+        }
+
+        fn syncSummary(raw: ?*anyopaque, _: agent.compaction.summary_provider.Request, buffer: []u8) anyerror!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.generic_calls.fetchAdd(1, .release);
+            defer _ = self.generic_exits.fetchAdd(1, .release);
+            const text = "fictional synchronous callback summary";
+            @memcpy(buffer[0..text.len], text);
+            return text.len;
+        }
+
+        fn respond(raw: ?*anyopaque, alloc: Allocator, worker_io: Io, req: dedicated.RawRequest) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.raw_calls.fetchAdd(1, .release);
+            defer _ = self.raw_exits.fetchAdd(1, .release);
+            if (self.scenario == .failed_start) return error.RawAdmittedAfterFailedStartFrame;
+            try t.expectEqual(@as(usize, 0), req.options.provider_retry.max_retries);
+            if (self.scenario == .failed_persistence) Fault.guard = req.control;
+            const response: []const u8 = if (self.scenario == .refusal)
+                "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional callback refused text\"},{\"type\":\"refusal\",\"refusal\":\"fictional refusal\"}]}],\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"total_tokens\":0,\"input_tokens_details\":{\"cached_tokens\":0}}}"
+            else
+                "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional dedicated callback summary\"}]}],\"usage\":{\"input_tokens\":20,\"output_tokens\":5,\"total_tokens\":25,\"input_tokens_details\":{\"cached_tokens\":2}}}";
+            if (self.scenario == .cancel) {
+                self.raw_wait.wait(worker_io) catch |err| {
+                    if (err != error.Canceled) return err;
+                    try t.expect(req.control.cancelled());
+                    self.cancel_seen.store(true, .release);
+                    return alloc.dupe(u8, response);
+                };
+                return error.UnexpectedFictionalWake;
+            }
+            return alloc.dupe(u8, response);
+        }
+
+        fn complete(raw: ?*anyopaque, value: ManualSummaryCompletion) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.notice_count += 1;
+            self.outcome = value.outcome;
+            self.request_id_matches = switch (self.scenario) {
+                .success => if (value.request_id) |id| id == .integer and id.integer == 713 else false,
+                .refusal => if (value.request_id) |id| id == .string and eq(id.string, "fictional owned refusal id") else false,
+                .cancel => if (value.request_id) |id| id == .string and eq(id.string, "fictional owned cancel id") else false,
+                .failed_persistence => if (value.request_id) |id| id == .integer and id.integer == 814 else false,
+                .no_reader => value.request_id == null,
+                else => false,
+            };
+            self.joined_at_notice = self.raw_calls.load(.acquire) == self.raw_exits.load(.acquire) and self.generic_calls.load(.acquire) == self.generic_exits.load(.acquire);
+            if (value.receipt) |receipt| {
+                self.notice_selected = receipt.format == .responses and eq(receipt.physical_model_id, "fictional-completion-model");
+                self.notice_raw_invoked = receipt.raw_invoked;
+                self.notice_receipt = receipt.observation;
+            }
+            self.notice_ready.set(self.io);
+            // Keep terminal frame delivery pending until the test proves
+            // availability without another input line or an outer join.
+            const duration: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5000), .clock = .awake } };
+            const until = duration.toDeadline(self.io);
+            while (!self.release_notice.isSet()) {
+                self.release_notice.waitTimeout(self.io, until) catch |err| switch (err) {
+                    error.Timeout => {
+                        if (until.deadline.durationFromNow(self.io).raw.toNanoseconds() <= 0) {
+                            self.notice_timeout.store(true, .release);
+                            return;
+                        }
+                    },
+                    error.Canceled => {
+                        self.notice_timeout.store(true, .release);
+                        return;
+                    },
+                };
+            }
+        }
+
+        fn released(raw: ?*anyopaque, value: dedicated.Receipt) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.release_count += 1;
+            self.release_receipt = value.observation;
+            self.release_raw_invoked = value.raw_invoked;
+        }
+
+        fn waitRaw(self: *@This()) !void {
+            for (0..1000) |_| {
+                if (@atomicLoad(Io.Event, &self.raw_wait, .acquire) == .waiting) return;
+                if (self.raw_exits.load(.acquire) != 0) return error.CompletionRawDidNotBlock;
+                try self.io.sleep(.fromMilliseconds(2), .awake);
+            }
+            return error.CompletionRawWaitTimeout;
+        }
+
+        fn waitNotice(self: *@This()) !void {
+            const duration: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5000), .clock = .awake } };
+            const until = duration.toDeadline(self.io);
+            while (!self.notice_ready.isSet()) {
+                self.notice_ready.waitTimeout(self.io, until) catch |err| switch (err) {
+                    error.Timeout => if (until.deadline.durationFromNow(self.io).raw.toNanoseconds() <= 0) return error.ManualCompletionNoticeTimeout,
+                    error.Canceled => return err,
+                };
+            }
+        }
+    };
+
+    for ([_]Scenario{ .success, .refusal, .cancel, .failed_persistence, .no_reader, .local_default, .synchronous, .failed_start, .default_disabled }) |scenario| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+        var store = try session.Store.open(a, io, dir, dir, .{});
+        defer store.deinit();
+        for (0..5) |_| {
+            const question = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional history question", null, null);
+            _ = try store.session.append(.{ .id = "", .parent_id = question, .role = "assistant", .content = "fictional history answer", .usage = .{ .input = 4, .output = 1 } });
+        }
+        try store.save(io);
+        const path = try a.dupe(u8, store.path.?);
+        defer a.free(path);
+        const memory_before = try store.session.toJsonl(a);
+        defer a.free(memory_before);
+        const bytes_before = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+        defer a.free(bytes_before);
+        const totals = store.session.usageTotals();
+        Fault.path = if (scenario == .failed_persistence) path else null;
+        Fault.guard = null;
+        Fault.hits.store(0, .release);
+        Fault.claimed.store(false, .release);
+        defer {
+            Fault.path = null;
+            Fault.guard = null;
+        }
+        var table = io.vtable.*;
+        table.dirCreateFileAtomic = Fault.create;
+        const server_io: Io = if (scenario == .failed_persistence) .{ .userdata = io.userdata, .vtable = &table } else io;
+        var cfg = loop.AgentConfig{ .system_prompt = "", .tool_filter = .{ .no_tools = true } };
+        var owned_system: ?[]u8 = null;
+        var owned_context: ?[]u8 = null;
+        var model: ?[]const u8 = null;
+        var model_owned = false;
+        var live: live_state.LiveState = .{
+            .gpa = a,
+            .io = server_io,
+            .cwd = dir,
+            .agent_dir = null,
+            .agent_cfg = &cfg,
+            .owned_system = &owned_system,
+            .owned_context = &owned_context,
+            .model_display = &model,
+            .model_display_owned = &model_owned,
+        };
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        var picture: ai.images.Builder = .{};
+        try picture.add(sa, "GIF89a0000");
+        var fake: Fixture = .{ .scenario = scenario, .io = server_io };
+        var snapshot = try dedicated.Snapshot.init(a, .{
+            .provider = "openai",
+            .api = "openai-responses",
+            .physical_model_id = "fictional-completion-model",
+            .canonical_collected = true,
+        }, .{ .request_bytes = 4096, .output_tokens = 32, .response_bytes = 4096, .timeout_ms = 10_000 });
+        defer snapshot.deinit(a);
+        var factory: dedicated.Factory = .{
+            .selected = &snapshot,
+            .raw = .{ .context = &fake, .response = Fixture.respond },
+            .receipt_sink = .{ .context = &fake, .observe = Fixture.released },
+        };
+        var captured: Io.Writer.Allocating = .init(a);
+        defer captured.deinit();
+        var failed_writer: Io.Writer = .failing;
+        const forbidden: ai.ModelClient = .{ .ptr = &fake, .completeFn = Fixture.forbidden };
+        var server: Server = .{
+            .live = &live,
+            .store = &store,
+            .client = forbidden,
+            .provider = "fictional-disabled",
+            .compaction_summary_provider = if (scenario == .synchronous) .{ .context = &fake, .summarize = Fixture.syncSummary } else null,
+            .manual_summary_host = .{ .client = if (scenario == .no_reader) .{ .ptr = &fake, .completeFn = Fixture.generic } else forbidden },
+            .manual_summary_factory = if (scenario == .no_reader) null else factory.factory(),
+            .test_request_output = if (scenario == .failed_start) &failed_writer else &captured.writer,
+            .concurrent = scenario != .synchronous,
+            .queue = .{ .gpa = a, .io = server_io },
+        };
+        if (scenario != .default_disabled)
+            server.manual_summary_completion = .{ .context = &fake, .complete = Fixture.complete };
+        defer server.deinit();
+        defer fake.release_notice.set(server_io);
+        try server.queue.push(.steer, "fictional completion steering", false);
+        try server.queue.pushInput(.followUp, "fictional completion attachment", picture.items.items, false);
+        const inventory = server.queue.inspect(null).?;
+        const pending = try server.queue.snapshot(sa, false);
+        const pending_bytes = server.queue.bytes;
+        const request = switch (scenario) {
+            .success => "{\"id\":713,\"type\":\"compact\",\"summaryStrategy\":\"provider\"}",
+            .refusal => "{\"id\":\"fictional owned refusal id\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}",
+            .cancel => "{\"id\":\"fictional owned cancel id\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}",
+            .failed_persistence => "{\"id\":814,\"type\":\"compact\",\"summaryStrategy\":\"provider\"}",
+            .no_reader => "{\"type\":\"compact\",\"summaryStrategy\":\"provider\"}",
+            .local_default => "{\"id\":\"ordinary-local\",\"type\":\"compact\"}",
+            .synchronous => "{\"id\":\"ordinary-sync\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}",
+            .failed_start => "{\"id\":\"failed-start\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}",
+            .default_disabled => "{\"id\":\"completion-disabled\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}",
+        };
+        const receives_notice = switch (scenario) {
+            .success, .refusal, .cancel, .failed_persistence, .no_reader => true,
+            else => false,
+        };
+        if (scenario == .failed_start) {
+            try t.expectError(error.WriteFailed, server.line(request));
+        } else {
+            try t.expect(try server.line(request));
+            if (scenario == .cancel) {
+                try fake.waitRaw();
+                try t.expect(try server.line("{\"id\":\"completion-abort\",\"type\":\"abort\"}"));
+            }
+            if (receives_notice) {
+                // No additional line/get_state/quit or outer join is sent.
+                // Only the embedding's completion event may wake us.
+                try fake.waitNotice();
+                try t.expectEqual(@as(usize, 1), fake.notice_count);
+                try t.expect(fake.request_id_matches and fake.joined_at_notice);
+                try t.expectEqual(@as(usize, 0), fake.release_count);
+                try t.expect(server.worker != null and server.current.?.manual != null and server.queue.busy());
+                try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+                try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+                try t.expectEqual(pending_bytes, server.queue.bytes);
+                output_lock.lockUncancelable(server_io);
+                {
+                    defer output_lock.unlock(server_io);
+                    try t.expect(std.mem.indexOf(u8, captured.written(), "compaction_start") != null);
+                    try t.expect(std.mem.indexOf(u8, captured.written(), "compaction_end") == null);
+                    if (scenario == .cancel) try t.expect(std.mem.indexOf(u8, captured.written(), "completion-abort") != null);
+                }
+                fake.release_notice.set(server_io);
+            }
+        }
+        try server.join();
+        try server.join();
+        try t.expect(!fake.notice_timeout.load(.acquire));
+        try t.expectEqual(@as(usize, if (receives_notice) 1 else 0), fake.notice_count);
+        const dedicated_admitted = scenario != .no_reader and scenario != .local_default and scenario != .synchronous;
+        try t.expectEqual(@as(usize, if (dedicated_admitted) 1 else 0), fake.release_count);
+        try t.expectEqual(@as(usize, if (dedicated_admitted and scenario != .failed_start) 1 else 0), fake.raw_calls.load(.acquire));
+        try t.expectEqual(fake.raw_calls.load(.acquire), fake.raw_exits.load(.acquire));
+        try t.expectEqual(@as(usize, if (scenario == .no_reader or scenario == .synchronous) 1 else 0), fake.generic_calls.load(.acquire));
+        try t.expectEqual(@as(usize, 0), fake.ordinary_calls.load(.acquire));
+        try t.expect(!server.queue.busy() and !server.queue.aborted() and !server.queue.compacting.load(.acquire));
+        try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+        try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+        try t.expectEqual(pending_bytes, server.queue.bytes);
+        try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+        if (receives_notice) {
+            const outcome = fake.outcome.?;
+            switch (scenario) {
+                .success, .no_reader => try t.expect(outcome == .applied),
+                .refusal => try t.expect(outcome == .failed and outcome.failed == error.SummaryProviderRefused),
+                .cancel => try t.expect(outcome == .failed and outcome.failed == error.Aborted and fake.cancel_seen.load(.acquire)),
+                .failed_persistence => {
+                    try t.expect(outcome == .failed and outcome.failed == error.AccessDenied);
+                    try t.expectEqual(@as(usize, 1), Fault.hits.load(.acquire));
+                    try t.expect(Fault.claimed.load(.acquire));
+                },
+                else => unreachable,
+            }
+            if (scenario == .no_reader) {
+                try t.expect(fake.notice_receipt == null and fake.release_receipt == null);
+            } else {
+                try t.expect(fake.notice_selected and fake.notice_raw_invoked and fake.release_raw_invoked);
+                const numeric = fake.notice_receipt.?;
+                try t.expect(std.meta.eql(numeric, fake.release_receipt.?));
+                try t.expect(numeric.numeric == .reported);
+                if (scenario == .refusal) {
+                    try t.expectEqual(receipts.ClientState.invoked_response_unknown, numeric.client);
+                    try t.expectEqual(@as(u64, 0), numeric.numeric.reported.input_total);
+                    try t.expectEqual(@as(u64, 0), numeric.numeric.reported.output_total);
+                    try t.expectEqual(@as(?u64, 0), numeric.numeric.reported.total_tokens);
+                    try t.expect(std.meta.eql(ai.Usage{}, numeric.numeric.reported.normalized.?));
+                } else {
+                    try t.expectEqual(receipts.ClientState.response_observed, numeric.client);
+                    try t.expectEqual(@as(u64, 20), numeric.numeric.reported.input_total);
+                    try t.expectEqual(@as(u64, 5), numeric.numeric.reported.output_total);
+                    try t.expectEqual(@as(?u64, 25), numeric.numeric.reported.total_tokens);
+                }
+            }
+        } else if (scenario == .failed_start) {
+            try t.expect(fake.notice_receipt == null);
+            try t.expect(!fake.release_raw_invoked);
+            try t.expect(fake.release_receipt.?.client == .not_invoked and fake.release_receipt.?.numeric == .unvalidated);
+        }
+        const applied = switch (scenario) {
+            .success, .no_reader, .local_default, .synchronous, .default_disabled => true,
+            else => false,
+        };
+        if (!applied) {
+            const memory_after = try store.session.toJsonl(a);
+            defer a.free(memory_after);
+            try t.expectEqualStrings(memory_before, memory_after);
+            const bytes_after = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+            defer a.free(bytes_after);
+            try t.expectEqualStrings(bytes_before, bytes_after);
+        } else {
+            var reopened = try session.Session.load(a, io, path);
+            defer reopened.deinit();
+            try t.expectEqualStrings(store.session.lastEntryId().?, reopened.lastEntryId().?);
+            try t.expect(std.meta.eql(totals, reopened.usageTotals()));
+        }
+        const steering = (try server.queue.pop(false)).?;
+        defer steering.deinit();
+        const follow = (try server.queue.pop(true)).?;
+        defer follow.deinit();
+        try t.expectEqual(@as(usize, 1), steering.items.len);
+        try t.expectEqual(@as(usize, 1), follow.items.len);
+        try t.expectEqualStrings("fictional completion steering", steering.items[0].text);
+        try t.expectEqualStrings("fictional completion attachment", follow.items[0].text);
+        try t.expectEqual(@as(usize, 1), follow.items[0].images.len);
+        try t.expectEqualStrings(picture.items.items[0].data, follow.items[0].images[0].data);
+        if (scenario == .failed_start) {
+            try t.expectEqual(@as(usize, 0), captured.written().len);
+        } else {
+            // Embedding completion does not add or replace any JSONL event,
+            // response or receipt fields.
+            var frames = std.mem.splitScalar(u8, captured.written(), '\n');
+            var starts: usize = 0;
+            var ends: usize = 0;
+            var results: usize = 0;
+            var abort_replies: usize = 0;
+            while (frames.next()) |frame| {
+                if (frame.len == 0) continue;
+                const row = try std.json.parseFromSliceLeaky(Value, sa, frame, .{});
+                try t.expect(!row.object.contains("receipt"));
+                const kind = try str(row, "type");
+                if (eq(kind, "compaction_start")) {
+                    starts += 1;
+                } else if (eq(kind, "compaction_end")) {
+                    ends += 1;
+                    try t.expectEqual(scenario == .cancel, (try field(row, "aborted")).bool);
+                } else {
+                    try t.expectEqualStrings("response", kind);
+                    if (row.object.get("id")) |id| {
+                        if (id == .string and eq(id.string, "completion-abort")) {
+                            abort_replies += 1;
+                            continue;
+                        }
+                    }
+                    results += 1;
+                    try t.expectEqual(applied, (try field(row, "success")).bool);
+                }
+            }
+            try t.expectEqual(@as(usize, 1), starts);
+            try t.expectEqual(@as(usize, 1), ends);
+            try t.expectEqual(@as(usize, 1), results);
+            try t.expectEqual(@as(usize, if (scenario == .cancel) 1 else 0), abort_replies);
+        }
+    }
+}
+
 test "typed RPC line executes an injected fictional summary with exact success and cancellation frames" {
     const t = std.testing;
     const a = t.allocator;
