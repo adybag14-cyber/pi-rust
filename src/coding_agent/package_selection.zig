@@ -386,9 +386,25 @@ fn subtractPersonalPaletteMembers(a: Allocator, plan: RegisteredPlan, path: []co
     const max = packages.max_palette_declarations;
     if (inherited.len > max or value != .array or value.array.items.len > max) return error.InvalidPackagePaletteFilter;
     var removed = [_]bool{false} ** max;
+    var removed_count: usize = 0;
     for (value.array.items) |item| {
         if (item != .string or item.string.len < 2 or (item.string[0] != '-' and !(allow_bang and item.string[0] == '!'))) return error.InvalidPackagePaletteFilter;
-        const member = try packages.literalPaletteMember(item.string[1..]);
+        const raw = item.string[1..];
+        if (item.string[0] == '!' and std.mem.indexOfScalar(u8, raw, '*') != null) {
+            const spelling = if (std.mem.startsWith(u8, raw, "./")) raw[2..] else raw;
+            const pattern = InstalledProjectWildcard.parse(spelling, .palette) orelse return error.InvalidPackagePalettePath;
+            var matched = false;
+            for (inherited, 0..) |name, index| {
+                if (!pattern.matches(name)) continue;
+                if (removed[index]) return error.DuplicatePackagePalettePath;
+                removed[index] = true;
+                removed_count += 1;
+                matched = true;
+            }
+            if (!matched) return error.InvalidPackagePaletteFilter;
+            continue;
+        }
+        const member = try packages.literalPaletteMember(raw);
         // A bang exclusion is a literal relative member with a parent;
         // the optional "./" spelling cannot turn a bare filename into one.
         if (item.string[0] == '!' and std.mem.indexOfScalar(u8, member, '/') == null) return error.InvalidPackagePaletteFilter;
@@ -397,8 +413,11 @@ fn subtractPersonalPaletteMembers(a: Allocator, plan: RegisteredPlan, path: []co
         } else return error.InvalidPackagePaletteFilter;
         if (removed[index]) return error.DuplicatePackagePalettePath;
         removed[index] = true;
+        removed_count += 1;
     }
-    const remaining = try a.alloc([]const u8, inherited.len - value.array.items.len);
+    // One bounded wildcard can remove several inherited positives; only
+    // the actual matched count contributes to the resulting capacity.
+    const remaining = try a.alloc([]const u8, inherited.len - removed_count);
     var count: usize = 0;
     for (inherited, 0..) |name, i| {
         if (removed[i]) continue;
@@ -628,6 +647,14 @@ const PersonalBangMembers = union(enum) {
     unbound,
     untyped,
     members: []const []const u8,
+
+    fn inherited(self: PersonalBangMembers) ![]const []const u8 {
+        return switch (self) {
+            .unbound => error.UnboundPersonalPackageDelta,
+            .untyped => error.ProjectPackageDeltaRequiresTypedMembers,
+            .members => |members| members,
+        };
+    }
 };
 
 // Only the held project settings projection may supply this inherited
@@ -643,40 +670,61 @@ fn parseMarkdownDenials(a: Allocator, value: std.json.Value, comptime skill: boo
     return parseMarkdownDenialsWithBang(a, value, skill, null);
 }
 
+// A wildcard expands only into the same exact literal denial list used
+// by the existing Markdown loader. Refuse overlaps and bound the result,
+// including unrelated legacy literal minuses, before any package access.
+fn appendMarkdownDenial(normalized: [][]const u8, count: *usize, member: []const u8, comptime skill: bool) !void {
+    const invalid = if (skill) error.InvalidPackageSkillFilter else error.InvalidPackagePromptFilter;
+    const duplicate = if (skill) error.DuplicatePackageSkillPath else error.DuplicatePackagePromptPath;
+    for (normalized[0..count.*]) |prior| {
+        if (std.mem.eql(u8, prior, member)) return duplicate;
+    }
+    if (count.* == normalized.len) return invalid;
+    normalized[count.*] = member;
+    count.* += 1;
+}
+
 fn parseMarkdownDenialsWithBang(a: Allocator, value: std.json.Value, comptime skill: bool, bang: ?PersonalBangMembers) ![]const []const u8 {
     const max = if (skill) packages.max_skill_members else packages.max_prompt_members;
     const invalid = if (skill) error.InvalidPackageSkillFilter else error.InvalidPackagePromptFilter;
-    const duplicate = if (skill) error.DuplicatePackageSkillPath else error.DuplicatePackagePromptPath;
+    const invalid_path = if (skill) error.InvalidPackageSkillPath else error.InvalidPackagePromptPath;
     if (value != .array or value.array.items.len > max) return invalid;
     var normalized: [max][]const u8 = undefined;
-    for (value.array.items, 0..) |item, i| {
+    var count: usize = 0;
+    for (value.array.items) |item| {
         if (item != .string or item.string.len < 2 or (item.string[0] != '-' and !(bang != null and item.string[0] == '!'))) return invalid;
         const path = item.string[1..];
-        const literal = if (skill) try packages.literalSkillMember(path) else try packages.literalPromptMember(path);
         // Only the exact literal and one portable "./" spelling are admitted.
         const spelling = if (std.mem.startsWith(u8, path, "./")) path[2..] else path;
+        if (item.string[0] == '!' and std.mem.indexOfScalar(u8, spelling, '*') != null) {
+            const pattern = InstalledProjectWildcard.parse(spelling, if (skill) .skill else .prompt) orelse return invalid_path;
+            const inherited = try bang.?.inherited();
+            if (inherited.len > max) return invalid;
+            var matched = false;
+            for (inherited) |member| {
+                if (!pattern.matches(member)) continue;
+                try appendMarkdownDenial(&normalized, &count, member, skill);
+                matched = true;
+            }
+            if (!matched) return invalid;
+            continue;
+        }
+        const literal = if (skill) try packages.literalSkillMember(path) else try packages.literalPromptMember(path);
         if (!std.mem.eql(u8, spelling, literal)) return invalid;
         if (item.string[0] == '!') {
             // The bounded bang lane requires a slash after normalization.
             // Preserve the old minus behavior for typed bare filenames.
             if (std.mem.indexOfScalar(u8, literal, '/') == null) return invalid;
-            const inherited = switch (bang.?) {
-                .unbound => return error.UnboundPersonalPackageDelta,
-                .untyped => return error.ProjectPackageDeltaRequiresTypedMembers,
-                .members => |members| members,
-            };
+            const inherited = try bang.?.inherited();
             // Match the already-retained typed allowlist, not the manifest
             // or filesystem. This subtraction can never introduce a member.
             for (inherited) |member| {
                 if (std.mem.eql(u8, member, literal)) break;
             } else return invalid;
         }
-        for (normalized[0..i]) |prior| {
-            if (std.mem.eql(u8, prior, literal)) return duplicate;
-        }
-        normalized[i] = literal;
+        try appendMarkdownDenial(&normalized, &count, literal, skill);
     }
-    return copyNames(a, normalized[0..value.array.items.len]);
+    return copyNames(a, normalized[0..count]);
 }
 
 pub const ProjectMembers = struct {
