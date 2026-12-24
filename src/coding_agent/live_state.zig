@@ -605,6 +605,10 @@ pub fn applyReload(state: *LiveState) ![]u8 {
     return staged.commit(state);
 }
 
+pub fn stageResourceReload(state: *LiveState) !StagedReload {
+    return stageReload(state, false);
+}
+
 pub fn stageOwnerQueueReload(state: *LiveState) !StagedReload {
     return stageReload(state, true);
 }

@@ -1182,6 +1182,13 @@ pub fn declaredPaletteFiles(a: Allocator, gpa: Allocator, io: Io, pkg: Package, 
 
 /// Only names already admitted by the manifest can become palette reads.
 pub fn declaredPaletteFilesFiltered(a: Allocator, gpa: Allocator, io: Io, pkg: Package, remaining: usize, allow: ?[]const []const u8) ![]const []const u8 {
+    return declaredPaletteFilesForRegistered(a, gpa, io, pkg, remaining, allow, false);
+}
+
+/// The caller has already selected this registry identity and checked the
+/// presence of all typed member policies. Only a completely untyped empty
+/// pi object can opt into conventional flat palettes.
+pub fn declaredPaletteFilesForRegistered(a: Allocator, gpa: Allocator, io: Io, pkg: Package, remaining: usize, allow: ?[]const []const u8, conventional_allowed: bool) ![]const []const u8 {
     if (!pkg.loads(.skills) and !pkg.loads(.prompts)) return &.{};
     if (allow) |members| {
         if (members.len == 0) return &.{};
@@ -1199,6 +1206,15 @@ pub fn declaredPaletteFilesFiltered(a: Allocator, gpa: Allocator, io: Io, pkg: P
     };
     const view = try decodeManifest(work, bytes);
     if (!eq(view.name orelse std.fs.path.basename(pkg.path), pkg.name)) return error.PackagePaletteIdentityChanged;
+    if (conventional_allowed and allow == null) {
+        if (view.pi) |pi| {
+            if (pi.object.count() == 0) {
+                const result = try conventionalRegisteredPalettes(a, work, io, root, remaining);
+                try requirePaletteIdentity(io, root, pkg.path);
+                return result;
+            }
+        }
+    }
     const names = try declaredPaletteNames(work, view.pi, if (allow == null) remaining else max_palette_declarations);
     var selected: [max_palette_declarations][]const u8 = undefined;
     var n: usize = 0;
@@ -1215,6 +1231,56 @@ pub fn declaredPaletteFilesFiltered(a: Allocator, gpa: Allocator, io: Io, pkg: P
     const result = try a.alloc([]const u8, n);
     for (selected[0..n], result) |name, *json| json.* = try readPaletteLeaf(a, io, root, name);
     try requirePaletteIdentity(io, root, pkg.path);
+    return result;
+}
+
+fn conventionalRegisteredPalettes(a: Allocator, scratch: Allocator, io: Io, root: Io.Dir, remaining: usize) ![]const []const u8 {
+    const info = root.statFile(io, "themes", .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => return err,
+    };
+    if (info.kind != .directory) return &.{};
+    const dir = try root.openDir(io, "themes", .{ .iterate = true, .follow_symlinks = false });
+    defer dir.close(io);
+
+    var names: [max_palette_declarations][]const u8 = undefined;
+    var n: usize = 0;
+    var over_limit = false;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        // Pi reads these rules in the conventional scan root. Until their
+        // grammar is supported here, presence alone withholds this fallback.
+        for ([_][]const u8{ ".gitignore", ".ignore", ".fdignore" }) |name| {
+            const matches = if (@import("builtin").os.tag == .windows)
+                std.ascii.eqlIgnoreCase(entry.name, name)
+            else
+                eq(entry.name, name);
+            if (matches) return &.{};
+        }
+        if (entry.kind != .file or entry.name.len == 0 or entry.name[0] == '.' or
+            !std.mem.endsWith(u8, entry.name, ".json")) continue;
+        if (n == @min(remaining, max_palette_declarations)) {
+            // Keep examining names for an unsupported ignore policy, without
+            // allocating another candidate or reading any palette body.
+            over_limit = true;
+            continue;
+        }
+        names[n] = try scratch.dupe(u8, entry.name);
+        n += 1;
+    }
+    if (over_limit) return error.TooManyPackagePalettes;
+    std.mem.sortUnstable([]const u8, names[0..n], {}, struct {
+        fn less(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.less);
+    for (names[0..n], 0..) |name, i| {
+        const literal = try literalPaletteMember(name);
+        if (!eq(literal, name)) return error.InvalidPackagePalettePath;
+        for (names[0..i]) |old| if (samePaletteMember(old, name)) return error.DuplicatePackagePalettePath;
+    }
+    const result = try a.alloc([]const u8, n);
+    for (names[0..n], result) |name, *json| json.* = try readPaletteLeaf(a, io, dir, name);
     return result;
 }
 
@@ -1452,13 +1518,15 @@ fn manifestForRegisteredConfig(a: Allocator, io: Io, pkg: Package, load_skills: 
 pub fn manifestForMembers(a: Allocator, io: Io, pkg: Package, load_skills: bool, load_prompts: bool, filters: MemberFilters) !Manifest {
     const has_typed_members = (load_skills and filters.skills != null) or
         (load_prompts and filters.prompts != null);
-    const empty_pi_skill_owner = if (load_skills and pkg.loads(.skills) and
+    const fallback_skills = load_skills and pkg.loads(.skills);
+    const fallback_prompts = load_prompts and pkg.loads(.prompts);
+    const empty_pi: ?EmptyPiFallback = if ((fallback_skills or fallback_prompts) and
         filters.skills == null and filters.prompts == null and !filters.palette_filter_present and
         filters.denied.skills.len == 0 and filters.denied.prompts.len == 0)
-        pkg.name
+        .{ .name = pkg.name, .skills = fallback_skills, .prompts = fallback_prompts }
     else
         null;
-    return manifestWithMembers(a, io, pkg.path, if (has_typed_members) pkg.name else null, load_skills, load_prompts, filters, pkg.exclusions(.skills), pkg.exclusions(.prompts), null, empty_pi_skill_owner);
+    return manifestWithMembers(a, io, pkg.path, if (has_typed_members) pkg.name else null, load_skills, load_prompts, filters, pkg.exclusions(.skills), pkg.exclusions(.prompts), null, empty_pi);
 }
 
 pub fn openProjectMarkdownRoot(io: Io, pkg: Package) !Io.Dir {
@@ -1521,7 +1589,9 @@ fn validateTypedDenials(denied: []const []const u8, typed: bool, comptime skill:
     }
 }
 
-fn manifestWithMembers(a: Allocator, io: Io, base: []const u8, registered_name: ?[]const u8, load_skills: bool, load_prompts: bool, filters: MemberFilters, excluded_skills: []const []const u8, excluded_prompts: []const []const u8, held_root: ?Io.Dir, empty_pi_skill_owner: ?[]const u8) !Manifest {
+const EmptyPiFallback = struct { name: []const u8, skills: bool, prompts: bool };
+
+fn manifestWithMembers(a: Allocator, io: Io, base: []const u8, registered_name: ?[]const u8, load_skills: bool, load_prompts: bool, filters: MemberFilters, excluded_skills: []const []const u8, excluded_prompts: []const []const u8, held_root: ?Io.Dir, empty_pi: ?EmptyPiFallback) !Manifest {
     const prompt_members = if (load_prompts) filters.prompts else null;
     if (prompt_members) |allow| {
         if (allow.len == 0) return error.EmptyPackagePromptFilter;
@@ -1560,19 +1630,21 @@ fn manifestWithMembers(a: Allocator, io: Io, base: []const u8, registered_name: 
         if (!eq(name, expected)) return error.PackageNameChanged;
     }
     var skill_pi = pi;
-    if (empty_pi_skill_owner) |expected| {
+    var prompt_pi = pi;
+    if (empty_pi) |fallback| {
         if (pi) |decl| {
             // An empty object has no declarations. Verify the registered
-            // identity before opening the same conventional skills route.
+            // identity before taking either enabled conventional route.
             if (decl.object.count() == 0) {
-                if (!eq(name, expected)) return error.PackageNameChanged;
-                skill_pi = null;
+                if (!eq(name, fallback.name)) return error.PackageNameChanged;
+                if (fallback.skills) skill_pi = null;
+                if (fallback.prompts) prompt_pi = null;
             }
         }
     }
     return .{
         .name = name,
-        .prompts = if (load_prompts) try resources(a, io, base, pi, false, prompt_members, excluded_prompts, filters.denied.prompts, held_root != null) else &.{},
+        .prompts = if (load_prompts) try resources(a, io, base, prompt_pi, false, prompt_members, excluded_prompts, filters.denied.prompts, held_root != null) else &.{},
         .skills = if (load_skills) try resources(a, io, base, skill_pi, true, skill_members, excluded_skills, filters.denied.skills, held_root != null) else &.{},
     };
 }
@@ -1835,6 +1907,103 @@ test "registered palette declarations accept bounded literal JSON only before an
     const malformed = try decodeManifest(a, "{\"pi\":{\"themes\":[3]}}");
     try t.expectError(error.BadPackageManifest, declaredPaletteNames(a, malformed.pi, 4));
     try t.expectError(error.InvalidPackagePaletteRoot, paletteRootPrefix("./not-registered"));
+}
+
+test "registered empty pi conventional palettes remain flat bounded and untyped" {
+    const t = std.testing;
+    const plain = t.io;
+    const Probe = struct {
+        threadlocal var leaf_stats: usize = 0;
+        threadlocal var ignore_stats: usize = 0;
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            const leaf = std.fs.path.basename(path);
+            if (!eq(leaf, "package.json") and std.mem.endsWith(u8, leaf, ".json")) leaf_stats += 1;
+            for ([_][]const u8{ ".gitignore", ".ignore", ".fdignore" }) |name|
+                if (eq(leaf, name)) {
+                    ignore_stats += 1;
+                };
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, options);
+        }
+        fn reset() void {
+            leaf_stats = 0;
+            ignore_stats = 0;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    try tmp.dir.createDirPath(plain, "owned/themes/nested");
+    const row: Package = .{ .name = "fictional-palettes", .path = try tmp.dir.realPathFileAlloc(plain, "owned", a) };
+    const manifest_path = "owned/package.json";
+    const empty_pi = "{\"name\":\"fictional-palettes\",\"pi\":{}}";
+    try tmp.dir.writeFile(plain, .{ .sub_path = manifest_path, .data = empty_pi });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "owned/themes/z.json", .data = "last" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "owned/themes/a.json", .data = "first" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "owned/themes/.hidden.json", .data = "must not read" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "owned/themes/nested/deep.json", .data = "must not read" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "owned/themes/notes.JSON", .data = "not an upstream lowercase JSON leaf" });
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    defer Probe.reset();
+
+    Probe.reset();
+    const first = try declaredPaletteFilesForRegistered(a, t.allocator, io, row, 2, null, true);
+    try t.expectEqual(@as(usize, 2), first.len);
+    try t.expectEqualStrings("first", first[0]);
+    try t.expectEqualStrings("last", first[1]);
+    try t.expectEqual(@as(usize, 4), Probe.leaf_stats);
+
+    Probe.reset();
+    try t.expectError(error.TooManyPackagePalettes, declaredPaletteFilesForRegistered(a, t.allocator, io, row, 1, null, true));
+    try t.expectEqual(@as(usize, 0), Probe.leaf_stats);
+    for ([_][]const u8{ ".gitignore", ".ignore", ".fdignore" }) |name| {
+        const path = try std.fs.path.join(a, &.{ "owned", "themes", name });
+        try tmp.dir.writeFile(plain, .{ .sub_path = path, .data = "*" });
+        Probe.reset();
+        try t.expectEqual(@as(usize, 0), (try declaredPaletteFilesForRegistered(a, t.allocator, io, row, 1, null, true)).len);
+        try t.expectEqual(@as(usize, 0), Probe.leaf_stats);
+        try t.expectEqual(@as(usize, 0), Probe.ignore_stats);
+        try tmp.dir.deleteFile(plain, path);
+    }
+
+    for ([_][]const u8{
+        "{\"name\":\"fictional-palettes\"}",
+        "{\"name\":\"fictional-palettes\",\"pi\":{\"themes\":[]}}",
+        "{\"name\":\"fictional-palettes\",\"pi\":{\"prompts\":[]}}",
+    }) |denied| {
+        try tmp.dir.writeFile(plain, .{ .sub_path = manifest_path, .data = denied });
+        Probe.reset();
+        try t.expectEqual(@as(usize, 0), (try declaredPaletteFilesForRegistered(a, t.allocator, io, row, 2, null, true)).len);
+        try t.expectEqual(@as(usize, 0), Probe.leaf_stats);
+    }
+    try tmp.dir.writeFile(plain, .{ .sub_path = manifest_path, .data = empty_pi });
+    Probe.reset();
+    try t.expectEqual(@as(usize, 0), (try declaredPaletteFiles(a, t.allocator, io, row, 2)).len);
+    try t.expectEqual(@as(usize, 0), (try declaredPaletteFilesForRegistered(a, t.allocator, io, row, 2, null, false)).len);
+    try t.expectEqual(@as(usize, 0), (try declaredPaletteFilesForRegistered(a, t.allocator, io, row, 2, &.{"themes/a.json"}, true)).len);
+    try t.expectEqual(@as(usize, 0), (try declaredPaletteFilesForRegistered(a, t.allocator, io, row, 2, &.{}, true)).len);
+    var disabled = row;
+    disabled.skills_enabled = false;
+    disabled.prompts_enabled = false;
+    try t.expectEqual(@as(usize, 0), (try declaredPaletteFilesForRegistered(a, t.allocator, io, disabled, 2, null, true)).len);
+    try t.expectEqual(@as(usize, 0), Probe.leaf_stats);
+    var wrong = row;
+    wrong.name = "different-identity";
+    try t.expectError(error.PackagePaletteIdentityChanged, declaredPaletteFilesForRegistered(a, t.allocator, io, wrong, 2, null, true));
+    try t.expectEqual(@as(usize, 0), Probe.leaf_stats);
+
+    for (0..max_palette_declarations - 2) |i| {
+        const name = try std.fmt.allocPrint(a, "owned/themes/m{d}.json", .{i});
+        try tmp.dir.writeFile(plain, .{ .sub_path = name, .data = "ordinary" });
+    }
+    try t.expectEqual(@as(usize, max_palette_declarations), (try declaredPaletteFilesForRegistered(a, t.allocator, io, row, max_palette_declarations, null, true)).len);
+    try tmp.dir.writeFile(plain, .{ .sub_path = "owned/themes/overflow.json", .data = "must not read" });
+    Probe.reset();
+    try t.expectError(error.TooManyPackagePalettes, declaredPaletteFilesForRegistered(a, t.allocator, io, row, max_palette_declarations + 1, null, true));
+    try t.expectEqual(@as(usize, 0), Probe.leaf_stats);
 }
 
 test "owned package manifest summary counts inert declarations without resolving them" {
@@ -2121,7 +2290,7 @@ test "install list remove package" {
     try std.testing.expectEqual(@as(usize, 0), after.len);
 }
 
-test "registered empty pi admits only the existing conventional skill directory" {
+test "registered empty pi admits only enabled conventional Markdown directories" {
     const t = std.testing;
     const plain = t.io;
     const Probe = struct {
@@ -2143,10 +2312,14 @@ test "registered empty pi admits only the existing conventional skill directory"
             return std.testing.io.vtable.dirStatFile(userdata, dir, path, flags);
         }
 
-        fn none() !void {
-            try std.testing.expectEqual(@as(usize, 0), skills);
-            try std.testing.expectEqual(@as(usize, 0), prompts);
+        fn counts(wanted_skills: usize, wanted_prompts: usize) !void {
+            try std.testing.expectEqual(wanted_skills, skills);
+            try std.testing.expectEqual(wanted_prompts, prompts);
             try std.testing.expectEqual(@as(usize, 0), outside);
+        }
+
+        fn none() !void {
+            try counts(0, 0);
         }
     };
     var tmp = t.tmpDir(.{});
@@ -2172,20 +2345,54 @@ test "registered empty pi admits only the existing conventional skill directory"
     try t.expectEqual(@as(usize, 1), admitted.skills.len);
     try t.expect(!admitted.skills[0].file and admitted.skills[0].held_member == null);
     try t.expectEqualStrings(try std.fs.path.join(a, &.{ pkg_dir, "skills" }), admitted.skills[0].path);
-    try t.expectEqual(@as(usize, 0), admitted.prompts.len);
-    try t.expectEqual(@as(usize, 1), Probe.skills);
-    try t.expectEqual(@as(usize, 0), Probe.prompts);
+    try t.expectEqual(@as(usize, 1), admitted.prompts.len);
+    try t.expect(!admitted.prompts[0].file and admitted.prompts[0].held_member == null);
+    try t.expectEqualStrings(try std.fs.path.join(a, &.{ pkg_dir, "prompts" }), admitted.prompts[0].path);
+    try Probe.counts(1, 1);
 
     Probe.reset();
-    try t.expectEqual(@as(usize, 0), (try manifestFor(a, io, pkg_dir, true, true)).skills.len);
-    try t.expectEqual(@as(usize, 0), (try manifestForRegisteredConfig(a, io, registered, true, true)).skills.len);
-    try t.expectEqual(@as(usize, 0), (try manifestForMembers(a, io, registered, false, true, .{})).skills.len);
-    try t.expectEqual(@as(usize, 0), (try manifestForMembers(a, io, registered, true, true, .{ .skills = &.{"skills/kept/SKILL.md"} })).skills.len);
-    try t.expectEqual(@as(usize, 0), (try manifestForMembers(a, io, registered, true, false, .{ .prompts = &.{"prompts/kept.md"} })).skills.len);
+    const prompts_only = try manifestForMembers(a, io, registered, false, true, .{});
+    try t.expectEqual(@as(usize, 0), prompts_only.skills.len);
+    try t.expectEqual(@as(usize, 1), prompts_only.prompts.len);
+    try Probe.counts(0, 1);
+
+    Probe.reset();
+    const skills_only = try manifestForMembers(a, io, registered, true, false, .{});
+    try t.expectEqual(@as(usize, 1), skills_only.skills.len);
+    try t.expectEqual(@as(usize, 0), skills_only.prompts.len);
+    try Probe.counts(1, 0);
+
+    Probe.reset();
+    const installation = try manifestFor(a, io, pkg_dir, true, true);
+    try t.expectEqual(@as(usize, 0), installation.skills.len);
+    try t.expectEqual(@as(usize, 0), installation.prompts.len);
+    const registry_config = try manifestForRegisteredConfig(a, io, registered, true, true);
+    try t.expectEqual(@as(usize, 0), registry_config.skills.len);
+    try t.expectEqual(@as(usize, 0), registry_config.prompts.len);
+    const skill_typed = try manifestForMembers(a, io, registered, true, true, .{ .skills = &.{"skills/kept/SKILL.md"} });
+    try t.expectEqual(@as(usize, 0), skill_typed.skills.len);
+    try t.expectEqual(@as(usize, 0), skill_typed.prompts.len);
+    const prompt_typed = try manifestForMembers(a, io, registered, true, false, .{ .prompts = &.{"prompts/kept.md"} });
+    try t.expectEqual(@as(usize, 0), prompt_typed.skills.len);
+    try t.expectEqual(@as(usize, 0), prompt_typed.prompts.len);
+    const palette_typed = try manifestForMembers(a, io, registered, false, true, .{ .palette_filter_present = true });
+    try t.expectEqual(@as(usize, 0), palette_typed.prompts.len);
+    try Probe.none();
+
     var disabled = registered;
     disabled.skills_enabled = false;
-    try t.expectEqual(@as(usize, 0), (try manifestForMembers(a, io, disabled, true, true, .{})).skills.len);
-    try Probe.none();
+    Probe.reset();
+    const skills_disabled = try manifestForMembers(a, io, disabled, true, true, .{});
+    try t.expectEqual(@as(usize, 0), skills_disabled.skills.len);
+    try t.expectEqual(@as(usize, 1), skills_disabled.prompts.len);
+    try Probe.counts(0, 1);
+    disabled.skills_enabled = null;
+    disabled.prompts_enabled = false;
+    Probe.reset();
+    const prompts_disabled = try manifestForMembers(a, io, disabled, true, true, .{});
+    try t.expectEqual(@as(usize, 1), prompts_disabled.skills.len);
+    try t.expectEqual(@as(usize, 0), prompts_disabled.prompts.len);
+    try Probe.counts(1, 0);
 
     const withheld = [_][]const u8{
         "{\"name\":\"registered-empty\",\"pi\":{\"skills\":[]}}",
@@ -2204,6 +2411,8 @@ test "registered empty pi admits only the existing conventional skill directory"
     try tmp.dir.writeFile(plain, .{ .sub_path = metadata, .data = "{\"name\":\"different-package\",\"pi\":{}}" });
     Probe.reset();
     try t.expectError(error.PackageNameChanged, manifestForMembers(a, io, registered, true, true, .{}));
+    try Probe.none();
+    try t.expectError(error.PackageNameChanged, manifestForMembers(a, io, registered, false, true, .{}));
     try Probe.none();
 
     try tmp.dir.writeFile(plain, .{ .sub_path = metadata, .data = "{\"name\":\"registered-empty\",\"pi\":{\"skills\":[\"../unowned.md\"]}}" });

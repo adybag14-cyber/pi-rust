@@ -419,14 +419,14 @@ pub const Registry = struct {
         else
             try package_selection.loadRegistered(a, io, agent_dir, trusted_profile);
         const project_filters = if (project_settings) |scope|
-            try package_selection.projectPaletteFiltersFromSettings(a, scope.parsed.value, project_dir.?, planned.project)
+            try package_selection.projectPaletteFiltersFromHeldPlan(a, scope, project_dir.?, planned)
         else
             package_selection.ProjectPaletteFilters{};
         const scopes = [_][]const packages.Package{ planned.project, planned.user };
         var eligible: usize = 0;
         for (scopes, 0..) |scope, i| {
             for (scope) |pkg| {
-                const filter = if (i == 1) planned.personalPaletteMembers(pkg.path) else project_filters.forPath(pkg.path);
+                const filter = if (i == 1) project_filters.forPersonalPath(planned, pkg.path) else project_filters.forPath(pkg.path);
                 if (filter) |members| if (members.len == 0) continue;
                 if (pkg.loads(.skills) or pkg.loads(.prompts)) eligible += 1;
             }
@@ -434,8 +434,13 @@ pub const Registry = struct {
         if (eligible > 32) return error.TooManyPackagePaletteSources;
         for (scopes, 0..) |scope, i| {
             for (scope) |pkg| {
-                const filter = if (i == 1) planned.personalPaletteMembers(pkg.path) else project_filters.forPath(pkg.path);
-                const palettes = try packages.declaredPaletteFilesFiltered(self.arena, gpa, io, pkg, max_files - self.attempts, filter);
+                const filter = if (i == 1) project_filters.forPersonalPath(planned, pkg.path) else project_filters.forPath(pkg.path);
+                const personal_typed = i == 1 and planned.personalHasTypedMembers(pkg.path);
+                const project_typed = if (project_settings) |held|
+                    package_selection.projectHasTypedPaletteFallbackBlock(held, project_dir.?, planned.project, pkg.path)
+                else
+                    false;
+                const palettes = try packages.declaredPaletteFilesForRegistered(self.arena, gpa, io, pkg, max_files - self.attempts, filter, !personal_typed and !project_typed);
                 for (palettes) |json| {
                     try self.reserveFile();
                     try self.applyFile(json, .package);
@@ -1956,6 +1961,326 @@ test "profile package objects narrow only declared palettes before member I/O" {
 
     try t.expectError(error.InvalidPackagePalettePath, package_selection.parse(gpa, "{\"packages\":[{\"source\":\"./pkg\",\"themes\":[\"palettes/*.json\"]}]}", profile));
     try t.expectError(error.UnsupportedPackageSelectionField, package_selection.parse(gpa, "{\"packages\":[{\"source\":\"./pkg\",\"extensions\":[]}]}", profile));
+}
+
+test "registered empty pi conventional palette eligibility uses all held typed policies and reloads atomically" {
+    const t = std.testing;
+    const plain = t.io;
+    const Probe = struct {
+        threadlocal var project_stats: usize = 0;
+        threadlocal var personal_stats: usize = 0;
+        threadlocal var hidden_stats: usize = 0;
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            const leaf = std.fs.path.basename(path);
+            if (std.mem.eql(u8, leaf, "registered-project.json")) project_stats += 1;
+            if (std.mem.eql(u8, leaf, "registered-personal.json")) personal_stats += 1;
+            if (std.mem.eql(u8, leaf, ".hidden.json") or std.mem.eql(u8, leaf, "nested.json")) hidden_stats += 1;
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, options);
+        }
+        fn reset() void {
+            project_stats = 0;
+            personal_stats = 0;
+            hidden_stats = 0;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    for ([_][]const u8{ "work/.pi", "work/empty-project/themes/nested", "profile/empty-personal/themes" }) |path|
+        try tmp.dir.createDirPath(plain, path);
+    const project = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const project_rows = [_]packages.Package{.{
+        .name = "empty-project",
+        .path = try tmp.dir.realPathFileAlloc(plain, "work/empty-project", a),
+    }};
+    const personal_rows = [_]packages.Package{.{
+        .name = "empty-personal",
+        .path = try tmp.dir.realPathFileAlloc(plain, "profile/empty-personal", a),
+    }};
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/.pi/packages.json", .data = try std.json.Stringify.valueAlloc(a, project_rows, .{ .emit_null_optional_fields = false }) });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/packages.json", .data = try std.json.Stringify.valueAlloc(a, personal_rows, .{ .emit_null_optional_fields = false }) });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/empty-project/package.json", .data = "{\"name\":\"empty-project\",\"pi\":{}}" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/empty-personal/package.json", .data = "{\"name\":\"empty-personal\",\"pi\":{}}" });
+    const project_file = "work/empty-project/themes/registered-project.json";
+    const personal_file = "profile/empty-personal/themes/registered-personal.json";
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_file, .data = "{\"name\":\"discovered-project\",\"colors\":{\"accent\":29}}" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = personal_file, .data = "{\"name\":\"discovered-personal\",\"colors\":{\"accent\":37}}" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/empty-project/themes/.hidden.json", .data = "must not parse" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/empty-project/themes/nested/nested.json", .data = "must not parse" });
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    defer Probe.reset();
+    var opts = Snapshot.Options{ .agent_dir = profile, .project_dir = project, .paths = &.{}, .disabled = false };
+    Probe.reset();
+    var off = try Snapshot.init(t.allocator, io, opts);
+    defer off.deinit();
+    try t.expect(off.registry.index("discovered-project") == null and off.registry.index("discovered-personal") == null);
+    try t.expectEqual(@as(usize, 0), Probe.project_stats + Probe.personal_stats);
+    opts.project_dir = null;
+    opts.package_themes = true;
+    Probe.reset();
+    var untrusted = try Snapshot.init(t.allocator, io, opts);
+    defer untrusted.deinit();
+    try t.expect(untrusted.registry.index("discovered-project") == null);
+    try t.expect(untrusted.registry.index("discovered-personal") != null);
+    try t.expectEqual(@as(usize, 0), Probe.project_stats);
+    opts.project_dir = project;
+    opts.project_package_palette_filters = true;
+    Probe.reset();
+    var initial = try Snapshot.init(t.allocator, io, opts);
+    defer initial.deinit();
+    try initial.registry.select("discovered-project");
+    try t.expectEqualStrings("\x1b[38;5;29m", initial.registry.get().accent);
+    try t.expect(initial.registry.index("discovered-personal") != null);
+    try t.expect(Probe.project_stats > 0 and Probe.personal_stats > 0);
+    try t.expectEqual(@as(usize, 0), Probe.hidden_stats);
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_file, .data = "{\"name\":\"discovered-project\",\"colors\":{\"accent\":47}}" });
+    var changed = try initial.reload(io);
+    defer changed.deinit();
+    try t.expectEqualStrings("discovered-project", changed.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;47m", changed.registry.get().accent);
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_file, .data = "{\"name\":\"discovered-project\",\"colors\":{\"accent\":\"\\u001b[2J\"}}" });
+    try t.expectError(error.InvalidColor, changed.reload(io));
+    try t.expectEqualStrings("discovered-project", changed.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;47m", changed.registry.get().accent);
+    try tmp.dir.writeFile(plain, .{ .sub_path = personal_file, .data = "also must not parse when typed" });
+
+    for ([_][]const u8{
+        "{\"packages\":[{\"source\":\"./empty-project\",\"skills\":[]}]}",
+        "{\"packages\":[{\"source\":\"./empty-project\",\"prompts\":[\"prompts/allowed.md\"]}]}",
+        "{\"packages\":[{\"source\":\"./empty-project\",\"themes\":[]}]}",
+    }, 0..) |project_policy, i| {
+        try tmp.dir.writeFile(plain, .{ .sub_path = "work/.pi/settings.json", .data = project_policy });
+        const personal_policy = ([_][]const u8{
+            "{\"packages\":[{\"source\":\"./empty-personal\",\"prompts\":[]}]}",
+            "{\"packages\":[{\"source\":\"./empty-personal\",\"skills\":[\"skills/allowed.md\"]}]}",
+            "{\"packages\":[{\"source\":\"./empty-personal\",\"themes\":[]}]}",
+        })[i];
+        try tmp.dir.writeFile(plain, .{ .sub_path = "profile/settings.json", .data = personal_policy });
+        Probe.reset();
+        var withheld = try changed.reload(io);
+        defer withheld.deinit();
+        try t.expect(withheld.registry.index("discovered-project") == null and withheld.registry.index("discovered-personal") == null);
+        try t.expectEqual(@as(usize, 0), Probe.project_stats + Probe.personal_stats + Probe.hidden_stats);
+    }
+
+    // The same raw project declarations stay inert without the existing
+    // project-filter opt-in. Personal typed policy remains independently active.
+    var standalone_opts = opts;
+    standalone_opts.project_package_palette_filters = false;
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_file, .data = "{\"name\":\"discovered-project\",\"colors\":{\"accent\":47}}" });
+    for ([_][]const u8{
+        "{\"packages\":[{\"source\":\"./empty-project\",\"skills\":[]}]}",
+        "{\"packages\":[{\"source\":\"./empty-project\",\"prompts\":[\"prompts/allowed.md\"]}]}",
+        "{\"packages\":[{\"source\":\"./empty-project\",\"themes\":[]}]}",
+    }) |inactive_policy| {
+        try tmp.dir.writeFile(plain, .{ .sub_path = "work/.pi/settings.json", .data = inactive_policy });
+        Probe.reset();
+        var standalone = try Snapshot.init(t.allocator, io, standalone_opts);
+        defer standalone.deinit();
+        try standalone.registry.select("discovered-project");
+        try t.expectEqualStrings("\x1b[38;5;47m", standalone.registry.get().accent);
+        try t.expect(standalone.registry.index("discovered-personal") == null);
+        try t.expect(Probe.project_stats > 0);
+        try t.expectEqual(@as(usize, 0), Probe.personal_stats + Probe.hidden_stats);
+    }
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_file, .data = "{\"name\":\"discovered-project\",\"colors\":{\"accent\":\"\\u001b[2J\"}}" });
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/settings.json", .data = "{}" });
+    const personal_key = try std.fmt.allocPrint(a, "path:{s}", .{personal_rows[0].path});
+    const Delta = struct { source: []const u8, autoload: bool = false, prompts: []const []const u8 = &.{"-prompts/blocked.md"} };
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/.pi/settings.json", .data = try std.json.Stringify.valueAlloc(a, .{ .packages = [_]Delta{.{ .source = personal_key }} }, .{}) });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/empty-project/themes/.ignore", .data = "*" });
+    Probe.reset();
+    var held = try changed.reload(io);
+    defer held.deinit();
+    try t.expect(held.registry.index("discovered-project") == null and held.registry.index("discovered-personal") == null);
+    try t.expectEqual(@as(usize, 0), Probe.project_stats + Probe.personal_stats + Probe.hidden_stats);
+    try t.expectEqualStrings("\x1b[38;5;47m", changed.registry.get().accent);
+}
+
+test "retained personal palette subtraction preserves eligible limits and last good" {
+    const t = std.testing;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const package_dir = "profile/typed-personal-root";
+    const manifest_path = package_dir ++ "/package.json";
+    const removed_path = package_dir ++ "/palettes/delta-remove.json";
+    const retained_path = package_dir ++ "/palettes/delta-keep.json";
+    const owner_settings = "profile/settings.json";
+    const project_settings = "work/.pi/settings.json";
+    const project_registry = "work/.pi/packages.json";
+    const manifest = "{\"name\":\"typed-personal-palette\",\"pi\":{\"themes\":[\"palettes/delta-remove.json\",\"palettes/delta-keep.json\"]}}";
+    const removed = "{\"name\":\"delta-remove\",\"colors\":{\"accent\":45}}";
+    const retained = "{\"name\":\"delta-keep\",\"colors\":{\"accent\":71}}";
+
+    const Probe = struct {
+        threadlocal var package_roots: usize = 0;
+        threadlocal var manifests: usize = 0;
+        threadlocal var removed_stats: usize = 0;
+        threadlocal var retained_stats: usize = 0;
+
+        fn reset() void {
+            package_roots = 0;
+            manifests = 0;
+            removed_stats = 0;
+            retained_stats = 0;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            const leaf = std.fs.path.basename(path);
+            if (std.mem.eql(u8, leaf, "typed-personal-root")) package_roots += 1;
+            if (std.mem.eql(u8, leaf, "package.json")) manifests += 1;
+            if (std.mem.eql(u8, leaf, "delta-remove.json")) removed_stats += 1;
+            if (std.mem.eql(u8, leaf, "delta-keep.json")) retained_stats += 1;
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, options);
+        }
+
+        fn none() !void {
+            try t.expectEqual(@as(usize, 0), package_roots);
+            try t.expectEqual(@as(usize, 0), manifests);
+            try t.expectEqual(@as(usize, 0), removed_stats);
+            try t.expectEqual(@as(usize, 0), retained_stats);
+        }
+    };
+    const Fixture = struct {
+        fn delta(alloc: Allocator, key: []const u8, members: anytype) ![]const u8 {
+            return std.json.Stringify.valueAlloc(alloc, .{
+                .packages = .{.{ .source = key, .autoload = false, .themes = members }},
+            }, .{});
+        }
+    };
+
+    try tmp.dir.createDirPath(plain, package_dir ++ "/palettes");
+    try tmp.dir.createDirPath(plain, "work/.pi");
+    const owned_root = try tmp.dir.realPathFileAlloc(plain, package_dir, a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const project = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const source = try std.fmt.allocPrint(a, "path:{s}", .{owned_root});
+    const reg: packages.Package = .{ .name = "typed-personal-palette", .path = owned_root };
+    const registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{reg}, .{ .emit_null_optional_fields = false });
+    const inherited = try std.json.Stringify.valueAlloc(a, .{
+        .packages = .{.{ .source = source, .themes = [_][]const u8{ "palettes/delta-remove.json", "palettes/delta-keep.json" } }},
+    }, .{});
+    const partial = try Fixture.delta(a, source, [_][]const u8{"-./palettes/delta-remove.json"});
+    const complete = try Fixture.delta(a, source, [_][]const u8{ "-palettes/delta-remove.json", "-palettes/delta-keep.json" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/packages.json", .data = registry });
+    try tmp.dir.writeFile(plain, .{ .sub_path = owner_settings, .data = inherited });
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_settings, .data = partial });
+    try tmp.dir.writeFile(plain, .{ .sub_path = manifest_path, .data = manifest });
+    try tmp.dir.writeFile(plain, .{ .sub_path = removed_path, .data = removed });
+    try tmp.dir.writeFile(plain, .{ .sub_path = retained_path, .data = retained });
+
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    defer Probe.reset();
+    var opts: Snapshot.Options = .{ .agent_dir = profile, .project_dir = project, .paths = &.{}, .disabled = false, .package_themes = true };
+
+    // The new rule is still inactive without both old opt-ins or project trust.
+    var package_only = try Snapshot.init(t.allocator, io, opts);
+    defer package_only.deinit();
+    try t.expect(package_only.registry.index("delta-remove") != null);
+    try t.expect(package_only.registry.index("delta-keep") != null);
+    opts.project_package_palette_filters = true;
+    opts.project_dir = null;
+    var untrusted = try Snapshot.init(t.allocator, io, opts);
+    defer untrusted.deinit();
+    try t.expect(untrusted.registry.index("delta-remove") != null);
+    try t.expect(untrusted.registry.index("delta-keep") != null);
+    opts.project_dir = project;
+    opts.package_themes = false;
+    Probe.reset();
+    var filter_only = try Snapshot.init(t.allocator, io, opts);
+    defer filter_only.deinit();
+    try t.expect(filter_only.registry.index("delta-keep") == null);
+    try Probe.none();
+    opts.package_themes = true;
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = removed_path, .data = "A denied ordinary palette must not be read." });
+    Probe.reset();
+    var active = try Snapshot.init(t.allocator, io, opts);
+    defer active.deinit();
+    try active.registry.select("delta-keep");
+    try t.expect(active.registry.index("delta-remove") == null);
+    try t.expectEqualStrings("\x1b[38;5;71m", active.registry.get().accent);
+    try t.expect(Probe.package_roots > 0 and Probe.manifests > 0 and Probe.retained_stats > 0);
+    try t.expectEqual(@as(usize, 0), Probe.removed_stats);
+
+    // Policy errors never replace the live colors or touch package contents.
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_settings, .data = try Fixture.delta(a, source, true) });
+    Probe.reset();
+    try t.expectError(error.InvalidPackagePaletteFilter, active.reloadForOwnerDepth(io));
+    try Probe.none();
+    try t.expectEqualStrings("delta-keep", active.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;71m", active.registry.get().accent);
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_settings, .data = complete });
+    try tmp.dir.writeFile(plain, .{ .sub_path = manifest_path, .data = "A fully excluded package manifest must not be read." });
+    Probe.reset();
+    var exhausted = try active.reload(io);
+    defer exhausted.deinit();
+    try Probe.none();
+    try t.expect(exhausted.registry.index("delta-keep") == null and exhausted.registry.index("delta-remove") == null);
+
+    // A project registry winner shadows the whole personal row as before.
+    var shadow = reg;
+    shadow.skills_enabled = false;
+    shadow.prompts_enabled = false;
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_registry, .data = try std.json.Stringify.valueAlloc(a, [_]packages.Package{shadow}, .{ .emit_null_optional_fields = false }) });
+    Probe.reset();
+    try t.expectError(error.UnsupportedProjectPackageMemberField, active.reload(io));
+    try Probe.none();
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_registry, .data = "[]" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = owner_settings, .data = "{}" });
+    Probe.reset();
+    try t.expectError(error.ProjectPackageDeltaRequiresTypedMembers, active.reload(io));
+    try Probe.none();
+    try tmp.dir.writeFile(plain, .{ .sub_path = owner_settings, .data = "{\"packages\":[]}" });
+    Probe.reset();
+    try t.expectError(error.UnboundPersonalPackageDelta, active.reload(io));
+    try Probe.none();
+    try t.expectEqualStrings("delta-keep", active.registry.get().name);
+    try t.expectEqualStrings("\x1b[38;5;71m", active.registry.get().accent);
+
+    // At the existing source cap, only the narrowed allowlist can make all
+    // eligible roots fit. These other roots have ordinary empty declarations.
+    try tmp.dir.writeFile(plain, .{ .sub_path = owner_settings, .data = inherited });
+    var other_packages: [32]packages.Package = undefined;
+    for (&other_packages, 0..) |*row, index| {
+        const name = try std.fmt.allocPrint(a, "capacity-palette-{d}", .{index});
+        const relative = try std.fs.path.join(a, &.{ "work", name });
+        try tmp.dir.createDirPath(plain, relative);
+        row.* = .{ .name = name, .path = try tmp.dir.realPathFileAlloc(plain, relative, a) };
+        try tmp.dir.writeFile(plain, .{
+            .sub_path = try std.fs.path.join(a, &.{ relative, "package.json" }),
+            .data = try std.json.Stringify.valueAlloc(a, .{ .name = name, .pi = .{ .themes = [_][]const u8{} } }, .{}),
+        });
+    }
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_registry, .data = try std.json.Stringify.valueAlloc(a, other_packages, .{ .emit_null_optional_fields = false }) });
+    Probe.reset();
+    var at_cap = try active.reload(io);
+    defer at_cap.deinit();
+    try t.expect(Probe.manifests > 0);
+    try t.expectEqual(@as(usize, 0), Probe.package_roots);
+    try t.expectEqual(@as(usize, 0), Probe.removed_stats);
+    try t.expectEqual(@as(usize, 0), Probe.retained_stats);
+    try t.expect(at_cap.registry.index("delta-keep") == null);
+
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_settings, .data = try Fixture.delta(a, source, [_][]const u8{}) });
+    Probe.reset();
+    try t.expectError(error.TooManyPackagePaletteSources, active.reload(io));
+    try Probe.none();
+    try t.expectEqualStrings("delta-keep", active.registry.get().name);
 }
 
 test "configured and registered owner palettes reload from the same held settings generation" {

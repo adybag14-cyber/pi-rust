@@ -31,6 +31,7 @@ pub const cases = .{
     .{ "test_local_package_lifecycle_manifest_scope_and_no_execution", localPackage },
     .{ "test_local_package_commands_keep_same_name_registries_separate", scopedSameNamePackageCommands },
     .{ "test_registered_empty_pi_skill_is_available_only_in_the_trusted_scope_across_reload", registeredEmptyPiSkills },
+    .{ "test_posix_registered_empty_pi_prompt_executes_and_retains_last_good", registeredEmptyPiPromptReloadExecution },
     .{ "test_registered_package_identity_project_filter_shadows_personal_duplicate_only", packageIdentity },
     .{ "test_configured_prompt_files_are_scoped_and_respect_explicit_discovery", configuredPrompts },
     .{ "test_posix_prompt_precedence_and_reload_execute_last_good_selection", promptPrecedenceReloadExecution },
@@ -44,6 +45,7 @@ pub const cases = .{
     .{ "test_configured_resource_filters_are_scope_local_and_never_expand_roots", configuredResourceFilters },
     .{ "test_explicit_owned_prompt_file_rejects_missing_stem", explicitOwnedStemlessPrompt },
     .{ "test_local_package_config_controls_only_selected_categories", configurePackage },
+    .{ "test_registered_empty_pi_conventional_palettes_reach_native_startup_and_reload", registeredEmptyPiPalettes },
     .{ "test_project_package_palette_opt_ins_reach_native_startup_and_reload", projectPackagePaletteOptIns },
     .{ "test_profile_package_sources_only_narrow_registered_read_only_resources", profilePackageSelection },
     .{ "test_local_package_configuration_filters_an_exact_declared_file", configureResourceFile },
@@ -1197,24 +1199,29 @@ fn registeredEmptyPiSkills(ctx: *Case) !void {
     const package_name = "@local/empty-pi-fixture";
     const marker_name = "skill:empty-pi-ordinary";
     const denied_name = "skill:empty-pi-denied";
+    const prompt_name = "empty-pi-prompt";
+    const denied_prompt_name = "empty-pi-denied-prompt";
     const registry_path = ".pi/packages.json";
     const manifest_path = package_dir ++ "/package.json";
     const RegistryRow = struct {
         name: []const u8,
         path: []const u8,
         excluded_skills: []const []const u8,
+        excluded_prompts: []const []const u8,
     };
     const registry = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{.{
         .name = package_name,
         .path = try ctx.path(package_dir),
         .excluded_skills = &.{"skills/refused/SKILL.md"},
+        .excluded_prompts = &.{"prompts/" ++ denied_prompt_name ++ ".md"},
     }}, .{});
     try ctx.write(
         package_dir ++ "/skills/ordinary/SKILL.md",
         "---\nname: empty-pi-ordinary\ndescription: Fictional conventional skill\n---\nFictional owned skill body",
     );
     try ctx.write(package_dir ++ "/skills/refused/SKILL.md", "\xff");
-    try ctx.write(package_dir ++ "/prompts/not-a-fallback.md", "This prompt stays unavailable.");
+    try ctx.write(package_dir ++ "/prompts/" ++ prompt_name ++ ".md", "Fictional registered prompt $1");
+    try ctx.write(package_dir ++ "/prompts/" ++ denied_prompt_name ++ ".md", "\xff");
     try ctx.write(registry_path, registry);
     try ctx.write(manifest_path, "{\"name\":\"" ++ package_name ++ "\",\"pi\":{}}");
     try ctx.env.put("PI_OFFLINE", "1");
@@ -1239,14 +1246,31 @@ fn registeredEmptyPiSkills(ctx: *Case) !void {
     try expect(selected_rows.len == 1);
     try eql("project", try text(try field(selected_rows[0], "sourceInfo"), "scope"));
     try expect((try ctx.pick(before.array.items, "name", denied_name)).len == 0);
-    try expect((try ctx.pick(before.array.items, "name", "not-a-fallback")).len == 0);
+    const selected_prompts = try ctx.pick(before.array.items, "name", prompt_name);
+    try expect(selected_prompts.len == 1);
+    try eql("project", try text(try field(selected_prompts[0], "sourceInfo"), "scope"));
+    try expect((try ctx.pick(before.array.items, "name", denied_prompt_name)).len == 0);
 
     const untrusted = try ctx.rpc(commands, &(base_args ++ [_][]const u8{"--no-approve"}));
     const untrusted_rows = (try field(try Case.data(untrusted[0]), "commands")).array.items;
     try expect((try ctx.pick(untrusted_rows, "name", marker_name)).len == 0);
+    try expect((try ctx.pick(untrusted_rows, "name", prompt_name)).len == 0);
     const disabled = try ctx.rpc(commands, &(base_args ++ [_][]const u8{ "--approve", "--no-skills" }));
     const disabled_rows = (try field(try Case.data(disabled[0]), "commands")).array.items;
     try expect((try ctx.pick(disabled_rows, "name", marker_name)).len == 0);
+    try expect((try ctx.pick(disabled_rows, "name", prompt_name)).len == 1);
+    const prompts_disabled = try ctx.rpc(commands, &(base_args ++ [_][]const u8{ "--approve", "--no-prompt-templates" }));
+    const prompts_disabled_rows = (try field(try Case.data(prompts_disabled[0]), "commands")).array.items;
+    try expect((try ctx.pick(prompts_disabled_rows, "name", prompt_name)).len == 0);
+    try expect((try ctx.pick(prompts_disabled_rows, "name", marker_name)).len == 1);
+
+    const offline_receipt = "Fictional expanded prompt verified.";
+    try ctx.answersValue(.{.{
+        .content = offline_receipt,
+        .expect = .{ .roles = &[_][]const u8{"user"}, .last_contains = "Fictional registered prompt from-argv" },
+    }});
+    const expanded = try ctx.pi(&(base_args ++ [_][]const u8{ "--approve", "--no-skills", "-p", "/" ++ prompt_name ++ " from-argv" }), .{});
+    try has(expanded.stdout, offline_receipt);
 
     try ctx.write(manifest_path, "{\"name\":\"" ++ package_name ++ "\",\"pi\":{\"skills\":[]}}");
     const withheld = try ctx.rpc(requests, &(base_args ++ [_][]const u8{"--approve"}));
@@ -1256,6 +1280,95 @@ fn registeredEmptyPiSkills(ctx: *Case) !void {
     const empty_after = try field(try Case.data(withheld[2]), "commands");
     try expect(Case.jsonEqual(empty_before, empty_after));
     try expect((try ctx.pick(empty_before.array.items, "name", marker_name)).len == 0);
+    try expect((try ctx.pick(empty_before.array.items, "name", prompt_name)).len == 0);
+
+    try ctx.write(manifest_path, "{\"name\":\"" ++ package_name ++ "\",\"pi\":{\"prompts\":[]}}");
+    const empty_prompts = try ctx.rpc(requests, &(base_args ++ [_][]const u8{ "--approve", "--no-skills" }));
+    try expect(empty_prompts.len == 3);
+    try expect(try Case.truth(empty_prompts[1], "success"));
+    const explicit_before = try field(try Case.data(empty_prompts[0]), "commands");
+    const explicit_after = try field(try Case.data(empty_prompts[2]), "commands");
+    try expect(Case.jsonEqual(explicit_before, explicit_after));
+    try expect((try ctx.pick(explicit_before.array.items, "name", prompt_name)).len == 0);
+    try eql(registry, try ctx.read(registry_path));
+}
+
+fn registeredEmptyPiPromptReloadExecution(ctx: *Case) !void {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const terminal = if (builtin.os.tag == .windows) @import("windows_pty.zig") else @import("posix_pty.zig");
+
+    const package_dir = "empty-pi-prompt-reload";
+    const package_name = "@local/empty-pi-prompt-reload";
+    const prompt_name = "empty-pi-reload";
+    const prompt_path = package_dir ++ "/prompts/" ++ prompt_name ++ ".md";
+    const manifest_path = package_dir ++ "/package.json";
+    const registry_path = ".pi/packages.json";
+    const archive = "owned-empty-pi-prompt-reload.jsonl";
+    const start_prompt = "EMPTY-PI-START $1";
+    const next_prompt = "EMPTY-PI-NEXT $1";
+    const valid_manifest = "{\"name\":\"" ++ package_name ++ "\",\"pi\":{}}";
+    const malformed_manifest = "{\"name\":\"" ++ package_name ++ "\",\"pi\":false}";
+    const good_id = "owned-empty-pi-prompt-write";
+    const bad_id = "owned-empty-pi-manifest-write";
+    const good_ack = "Fictional registered prompt updated.";
+    const bad_ack = "Fictional malformed package manifest written.";
+    const good_receipt = try std.fmt.allocPrint(ctx.a, "Wrote {d} bytes to {s}", .{ next_prompt.len, prompt_path });
+    const bad_receipt = try std.fmt.allocPrint(ctx.a, "Wrote {d} bytes to {s}", .{ malformed_manifest.len, manifest_path });
+    const RegistryRow = struct { name: []const u8, path: []const u8 };
+    const registry = try std.json.Stringify.valueAlloc(ctx.a, [_]RegistryRow{.{
+        .name = package_name,
+        .path = try ctx.path(package_dir),
+    }}, .{});
+
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.write(prompt_path, start_prompt);
+    try ctx.write(manifest_path, valid_manifest);
+    try ctx.write(registry_path, registry);
+    try ctx.answersValue(.{
+        .{ .content = "Fictional registered prompt at startup." },
+        .{ .tool_calls = .{.{ .id = good_id, .name = "write", .arguments = .{ .path = prompt_path, .content = next_prompt } }} },
+        .{ .content = good_ack, .expect = .{ .streaming = false, .last_contains = good_receipt, .last_tool_call_id = good_id, .last_is_error = false } },
+        .{ .content = "Fictional registered prompt after reload." },
+        .{ .tool_calls = .{.{ .id = bad_id, .name = "write", .arguments = .{ .path = manifest_path, .content = malformed_manifest } }} },
+        .{ .content = bad_ack, .expect = .{ .streaming = false, .last_contains = bad_receipt, .last_tool_call_id = bad_id, .last_is_error = false } },
+        .{ .content = "Fictional registered prompt retained." },
+    });
+    const result = try terminal.run(ctx, .{
+        .session = archive,
+        .timeout_ms = 16000,
+        .flags = &.{
+            "--approve",   "--tools",  "write",                             "--no-skills",     "--no-context-files",
+            "--no-themes", "--no-mcp", "--no-default-append-system-prompt", "--system-prompt", "Fictional instructions.",
+        },
+        .stages = &.{
+            .{ .keys = "/" ++ prompt_name ++ " first\r" },
+            .{ .wait_for = .prompt, .keys = "Update the fictional package prompt.\r" },
+            .{ .wait_for = .{ .saw = good_ack }, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = "/" ++ prompt_name ++ " fresh\r" },
+            .{ .wait_for = .prompt, .keys = "Break the fictional package manifest.\r" },
+            .{ .wait_for = .{ .saw = bad_ack }, .keys = "/reload\r" },
+            .{ .wait_for = .prompt, .keys = "/" ++ prompt_name ++ " retained\r" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    });
+    try expect(result.term == .exited and result.term.exited == 0);
+    const reloaded = "Reloaded: 0 context file(s), 0 skill(s), 1 template(s)";
+    const success_at = std.mem.indexOf(u8, result.output, reloaded) orelse return error.MissingPackagePromptReload;
+    try has(result.output[0..success_at], good_ack);
+    try has(result.output[success_at..], bad_ack);
+    try has(result.output[success_at..], "BadPackageManifest");
+    try expect(std.mem.count(u8, result.output, reloaded) == 1);
+    try not(result.output, "MockExhausted");
+    try ctx.expectUsers(archive, &.{
+        "EMPTY-PI-START first",
+        "Update the fictional package prompt.",
+        "EMPTY-PI-NEXT fresh",
+        "Break the fictional package manifest.",
+        "EMPTY-PI-NEXT retained",
+    });
+    try eql(malformed_manifest, try ctx.read(manifest_path));
     try eql(registry, try ctx.read(registry_path));
 }
 
@@ -1376,6 +1489,71 @@ fn packageCommandNames(ctx: *Case, trusted: bool, expected: []const []const u8) 
         };
         try expect(count == 1);
     }
+}
+
+fn registeredEmptyPiPalettes(ctx: *Case) !void {
+    const bundle = "owned-empty-palette";
+    const registry = ".pi/packages.json";
+    const Row = struct { name: []const u8, path: []const u8 };
+    const encoded = try std.json.Stringify.valueAlloc(ctx.a, [_]Row{.{ .name = bundle, .path = try ctx.path(bundle) }}, .{});
+    try ctx.write(registry, encoded);
+    try ctx.write(bundle ++ "/package.json", "{\"name\":\"" ++ bundle ++ "\",\"pi\":{}}");
+    try ctx.write(bundle ++ "/themes/ordinary.json", "{\"name\":\"native-empty-pi-choice\",\"colors\":{\"accent\":29}}");
+    try ctx.write(bundle ++ "/themes/.hidden.json", "must not parse");
+    try ctx.write(bundle ++ "/themes/nested/unavailable.json", "must not parse");
+    try ctx.env.put("PI_OFFLINE", "1");
+    try ctx.env.put("NO_COLOR", "1");
+    const unexpected_answer = "Fictional provider answer that must not be used.";
+    try ctx.answers(&.{unexpected_answer});
+    const base = [_][]const u8{
+        "-i",
+        "--no-session",
+        "--no-tools",
+        "--no-mcp",
+        "--no-skills",
+        "--no-context-files",
+        "--no-default-append-system-prompt",
+        "--system-prompt",
+        "Fictional system",
+        "--use-theme",
+        "native-empty-pi-choice",
+    };
+    const enabled = try std.mem.concat(ctx.a, []const u8, &.{ &base, &.{ "--approve", "--package-themes" } });
+    const loaded = try ctx.pi(enabled, .{ .input = "/reload\n/quit\n" });
+    try has(loaded.stdout, "Reloaded: 0 context file(s), 0 skill(s), 0 template(s)");
+    try not(loaded.stderr, "UnknownTheme");
+    try not(loaded.stdout, unexpected_answer);
+    try not(loaded.stderr, unexpected_answer);
+
+    // A Markdown-only project member list is inert without its separate opt-in.
+    try ctx.write(".pi/settings.json", "{\"packages\":[{\"source\":\"./" ++ bundle ++ "\",\"prompts\":[]}]}");
+    const inactive = try ctx.pi(enabled, .{ .input = "/reload\n/quit\n" });
+    try has(inactive.stdout, "Reloaded: 0 context file(s), 0 skill(s), 0 template(s)");
+    try not(inactive.stderr, "UnknownTheme");
+    try not(inactive.stdout, unexpected_answer);
+    try not(inactive.stderr, unexpected_answer);
+    const both = try std.mem.concat(ctx.a, []const u8, &.{ enabled, &.{"--project-package-member-filters"} });
+    const withheld = try ctx.pi(both, .{ .input = "/quit\n", .success = false });
+    try has(withheld.stderr, "UnknownTheme");
+    try not(withheld.stdout, unexpected_answer);
+    try not(withheld.stderr, unexpected_answer);
+    try ctx.write(".pi/settings.json", "{}");
+
+    for ([_][]const []const u8{
+        &.{"--approve"},
+        &.{ "--no-approve", "--package-themes" },
+    }) |flags| {
+        const args = try std.mem.concat(ctx.a, []const u8, &.{ &base, flags });
+        const denied = try ctx.pi(args, .{ .input = "/quit\n", .success = false });
+        try has(denied.stderr, "UnknownTheme");
+        try not(denied.stdout, unexpected_answer);
+    }
+    try ctx.write(bundle ++ "/themes/.fdignore", "*");
+    const ignored = try ctx.pi(enabled, .{ .input = "/quit\n", .success = false });
+    try has(ignored.stderr, "UnknownTheme");
+    try not(ignored.stdout, unexpected_answer);
+    try eql(encoded, try ctx.read(registry));
+    try expect((try ctx.sessionFiles()).len == 0);
 }
 
 fn projectPackagePaletteOptIns(ctx: *Case) !void {
