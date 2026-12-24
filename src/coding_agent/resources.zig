@@ -3318,6 +3318,122 @@ test "held typed package commands report the registered base without changing sk
     try t.expectEqual(@as(usize, 0), untrusted.commands.len);
 }
 
+test "automatic prompt basename rules withhold ordinary bodies in both admitted scopes" {
+    const t = std.testing;
+    const plain = t.io;
+    const Probe = struct {
+        const leaves = [_][]const u8{
+            "owner-drop.md",
+            "owner-guard.md",
+            "project-drop.md",
+            "project-guard.md",
+            "owner-keep.md",
+            "project-keep.md",
+        };
+        threadlocal var stats: [leaves.len]usize = [_]usize{0} ** leaves.len;
+        threadlocal var opens: [leaves.len]usize = [_]usize{0} ** leaves.len;
+
+        fn reset() void {
+            @memset(&stats, 0);
+            @memset(&opens, 0);
+        }
+
+        fn index(path: []const u8) ?usize {
+            const leaf = std.fs.path.basename(path);
+            for (leaves, 0..) |name, i| {
+                if (std.mem.eql(u8, leaf, name)) return i;
+            }
+            return null;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (index(path)) |i| stats[i] += 1;
+            return std.testing.io.vtable.dirStatFile(userdata, dir, path, flags);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (index(path)) |i| opens[i] += 1;
+            return std.testing.io.vtable.dirOpenFile(userdata, dir, path, flags);
+        }
+
+        fn denied() !void {
+            for (stats[0..4], opens[0..4]) |s, o| {
+                try std.testing.expectEqual(@as(usize, 0), s);
+                try std.testing.expectEqual(@as(usize, 0), o);
+            }
+        }
+
+        fn expected(snap: *const Snapshot, command: []const u8, body: []const u8) !void {
+            const expanded = (try snap.expand(std.testing.allocator, command, "fictional-model", "fictional-provider")) orelse
+                return error.TestUnexpectedResult;
+            defer std.testing.allocator.free(expanded);
+            try std.testing.expectEqualStrings(body, expanded);
+        }
+    };
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    try tmp.dir.createDirPath(plain, "profile/prompts");
+    try tmp.dir.createDirPath(plain, "work/.pi/prompts");
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const project = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    for ([_][]const u8{
+        "profile/prompts/owner-drop.md",
+        "profile/prompts/owner-guard.md",
+        "work/.pi/prompts/project-drop.md",
+        "work/.pi/prompts/project-guard.md",
+    }) |path| try tmp.dir.writeFile(plain, .{ .sub_path = path, .data = "\xff" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "profile/prompts/owner-keep.md", .data = "Fictional owner basename $1" });
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/.pi/prompts/project-keep.md", .data = "Fictional project basename $1" });
+
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    defer Probe.reset();
+    const opts: Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .no_skills = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "Fictional instructions.",
+    };
+    for ([_]struct { profile: []const u8, project: []const u8 }{
+        .{
+            .profile = "{\"prompts\":[\"!owner-*.md\",\"+owner-keep.md\",\"-owner-guard.md\",\"+prompts/owner-guard.md\"]}",
+            .project = "{\"prompts\":[\"!project-*.md\",\"+prompts/project-keep.md\",\"-prompts/project-guard.md\",\"+project-guard.md\"]}",
+        },
+        .{
+            .profile = "{\"prompts\":[\"+prompts/owner-guard.md\",\"-owner-guard.md\",\"+owner-keep.md\",\"!owner-*.md\"]}",
+            .project = "{\"prompts\":[\"+project-guard.md\",\"-prompts/project-guard.md\",\"+prompts/project-keep.md\",\"!project-*.md\"]}",
+        },
+    }, 0..) |generation, i| {
+        try tmp.dir.writeFile(plain, .{ .sub_path = "profile/settings.json", .data = generation.profile });
+        try tmp.dir.writeFile(plain, .{ .sub_path = "work/.pi/settings.json", .data = generation.project });
+        Probe.reset();
+        var current = try Snapshot.load(t.allocator, io, project, profile, opts);
+        defer current.deinit();
+        try Probe.denied();
+        try t.expect(Probe.opens[4] > 0 and Probe.opens[5] > 0);
+        try Probe.expected(&current, "/owner-keep token", "Fictional owner basename token");
+        try Probe.expected(&current, "/project-keep token", "Fictional project basename token");
+        for ([_][]const u8{ "owner-drop", "owner-guard", "project-drop", "project-guard" }) |name| {
+            for (current.commands) |command| try t.expect(!std.mem.eql(u8, name, command.name));
+        }
+        if (i == 1) {
+            try tmp.dir.writeFile(plain, .{ .sub_path = "work/.pi/settings.json", .data = "{\"prompts\":[false]}" });
+            Probe.reset();
+            try t.expectError(error.InvalidConfiguredPromptPath, Snapshot.load(t.allocator, io, project, profile, opts));
+            try Probe.denied();
+            try Probe.expected(&current, "/owner-keep token", "Fictional owner basename token");
+            try Probe.expected(&current, "/project-keep token", "Fictional project basename token");
+        }
+    }
+}
+
 test "conventional prompt rules use held settings and preserve the last staged expansion" {
     const t = std.testing;
     const plain = t.io;
