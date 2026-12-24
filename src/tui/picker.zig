@@ -237,6 +237,9 @@ const Menu = struct {
     direct_tree_filter_toggles: bool = false,
     direct_tree_filter_active: bool = false,
     tree_query_original: ?usize = null,
+    // Only the ordinary owned tree retains its last original through a
+    // temporarily empty filter/query; legacy and parked menus keep old rules.
+    owned_tree_original: ?usize = null,
     show_label_times: bool = false,
     checked: ?[]bool = null,
     order: ?[]usize = null,
@@ -341,6 +344,8 @@ const Menu = struct {
     }
 
     fn filter(self: *Menu) void {
+        if (self.owned_tree_all_toggle and self.tree != null and self.pos < self.count)
+            self.owned_tree_original = self.matches[self.pos];
         self.tree_query_original = null;
         self.pos = 0;
         self.count = 0;
@@ -555,8 +560,51 @@ const Menu = struct {
         self.applyTreeFilter(mode, false);
     }
 
+    fn ownedTreeOriginal(self: *const Menu) ?usize {
+        return if (self.pos < self.count) self.matches[self.pos] else self.owned_tree_original;
+    }
+
+    fn resetOwnedTreeFolds(self: *Menu) void {
+        self.resetProjectedFolds();
+        if (self.tree) |nodes| for (nodes) |*node| {
+            node.folded = false;
+        };
+    }
+
+    fn restoreOwnedTreeOriginal(self: *Menu, original: ?usize) void {
+        const nodes = self.tree orelse return;
+        self.owned_tree_original = original;
+        if (self.count == 0) return;
+        // Actual filtered original IDs are already in validated preorder.
+        // Walk the parent chain and candidate prefix monotonically. A
+        // missing visible ancestor falls back to the last visible entry.
+        self.pos = self.count - 1;
+        var current = original;
+        var end = self.count;
+        while (current) |row| {
+            if (row >= nodes.len) break;
+            while (end != 0 and self.matches[end - 1] > row) end -= 1;
+            if (end == 0) break;
+            if (self.matches[end - 1] == row) {
+                self.pos = end - 1;
+                break;
+            }
+            current = if (nodes[row].parent) |parent| if (parent < row) parent else null else null;
+        }
+        self.owned_tree_original = self.matches[self.pos];
+    }
+
     fn applyTreeFilter(self: *Menu, mode: Filter, direct: bool) void {
         const nodes = self.tree orelse return;
+        if (self.owned_tree_all_toggle) {
+            const original = self.ownedTreeOriginal();
+            self.resetOwnedTreeFolds();
+            self.mode = mode;
+            self.direct_tree_filter_active = direct;
+            self.filter();
+            self.restoreOwnedTreeOriginal(original);
+            return;
+        }
         const row = if (self.count > 0) self.matches[self.pos] else 0;
         const strict_before = self.configured_tree or self.direct_tree_filter_active;
         if (direct or self.mode != mode or strict_before != (self.configured_tree or direct)) self.resetProjectedFolds();
@@ -950,6 +998,14 @@ const Menu = struct {
     fn clearTreeQueryForCancel(self: *Menu) bool {
         if (!self.direct_tree_filter_toggles or self.len == 0) return false;
         const nodes = self.tree orelse return false;
+        if (self.owned_tree_all_toggle) {
+            const original = self.ownedTreeOriginal();
+            self.len = 0;
+            self.resetOwnedTreeFolds();
+            self.filter();
+            self.restoreOwnedTreeOriginal(original);
+            return true;
+        }
         const row = if (self.count != 0) self.matches[self.pos] else 0;
         self.len = 0;
         self.resetProjectedFolds();
@@ -1256,6 +1312,15 @@ const Menu = struct {
     }
 
     fn changeQueryLength(self: *Menu, next_len: usize) void {
+        if (self.owned_tree_all_toggle and self.tree != null) {
+            if (next_len == self.len) return;
+            const original = self.ownedTreeOriginal();
+            self.len = next_len;
+            self.resetOwnedTreeFolds();
+            self.filter();
+            self.restoreOwnedTreeOriginal(original);
+            return;
+        }
         const tree_original = self.rememberedTreeQueryOriginal();
         var anchor: ?usize = null;
         if (next_len != self.len) {
@@ -1398,6 +1463,7 @@ const Menu = struct {
         self.show_label_times = false;
         self.by_match = false;
         self.threaded = self.initial_threaded;
+        self.owned_tree_original = null;
         self.filter();
         if (self.configured_tree) {
             // Initial is an original preorder row, not a filtered position.
@@ -1406,6 +1472,10 @@ const Menu = struct {
         } else {
             self.pos = @min(initial, self.count -| 1);
         }
+        // The initial picker and summary-modal reopen keep their existing
+        // selection rules; new filter/query transitions retain this row.
+        if (self.owned_tree_all_toggle and self.tree != null)
+            self.owned_tree_original = if (self.pos < self.count) self.matches[self.pos] else initial;
         var first = true;
         var columns = width;
         var wrapped_footprint: transcript_view.Footprint = .{};
@@ -1676,7 +1746,7 @@ pub const Layout = union(enum) {
 /// reopened tree has no query or folds, so use exactly its configured strict
 /// visibility predicate, then walk parent-before-child links. An invisible
 /// selection falls back to the last visible original if no ancestor survives.
-/// Ordinary picker initial selection, motion, filtering and keys are unchanged.
+/// Keep this reopen anchor distinct from live owned filter/query transitions.
 pub fn summaryReopenInitial(layout: Layout, original: usize) usize {
     const view = switch (layout) {
         .tree_with_filter => |configured| configured,
