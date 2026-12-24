@@ -61,8 +61,8 @@ fn markedPromptComparisonKey(arg: []const u8) []const u8 {
     if (std.mem.startsWith(u8, arg, "././") and configured_files.isPortableRelativePath(arg[4..])) return arg[2..];
     return arg;
 }
-// This key is eligible only for a marked, single-component portable file
-// spelling. It is remembered separately, after the held loader proves a file.
+// This key retains the full portable relative file spelling. It is
+// remembered separately, only after the held loader proves a regular file.
 fn markedPromptRegularFileKey(arg: []const u8) ?[]const u8 {
     const leaf = if (std.mem.startsWith(u8, arg, "././"))
         arg[4..]
@@ -70,7 +70,7 @@ fn markedPromptRegularFileKey(arg: []const u8) ?[]const u8 {
         arg[2..]
     else
         arg;
-    if (!std.mem.endsWith(u8, leaf, ".md") or std.mem.indexOfScalar(u8, leaf, '/') != null or !configured_files.isPortableRelativePath(leaf)) return null;
+    if (!std.mem.endsWith(u8, leaf, ".md") or !configured_files.isPortableRelativePath(leaf)) return null;
     return leaf;
 }
 const ExplicitParts = struct {
@@ -4274,6 +4274,24 @@ test "marked prompt regular file key admits only the three portable single compo
         "././name\\file.md", ".\\name.md", "/name.md", "C:/name.md",
     }) |raw| try t.expect(markedPromptRegularFileKey(raw) == null);
     try t.expect(!eq(markedPromptRegularFileKey("name.md").?, markedPromptRegularFileKey("./other.md").?));
+}
+
+test "marked prompt regular file key retains complete portable nested file identities" {
+    const t = std.testing;
+    for ([_][]const u8{ "sub/name.md", "other/name.md", "sub/deeper/name.md", "a/b/c/d/e/f/g/h.md" }) |suffix| {
+        const first = try std.fmt.allocPrint(t.allocator, "./{s}", .{suffix});
+        defer t.allocator.free(first);
+        const second = try std.fmt.allocPrint(t.allocator, "././{s}", .{suffix});
+        defer t.allocator.free(second);
+        try t.expectEqualStrings(suffix, markedPromptRegularFileKey(suffix).?);
+        try t.expectEqualStrings(suffix, markedPromptRegularFileKey(first).?);
+        try t.expectEqualStrings(suffix, markedPromptRegularFileKey(second).?);
+    }
+    try t.expect(!eq(markedPromptRegularFileKey("sub/name.md").?, markedPromptRegularFileKey("./other/name.md").?));
+    for ([_][]const u8{
+        "./././sub/name.md", "sub/../name.md", "sub//name.md",         "sub/./name.md", "/sub/name.md", "./sub/.hidden.md",
+        "./sub/name.md/",    "sub\\name.md",   "a/b/c/d/e/f/g/h/i.md", "sub/name.MD",   "sub/dir",
+    }) |raw| try t.expect(markedPromptRegularFileKey(raw) == null);
 }
 
 test "repeated exact marked prompt files and directories are admitted once per reload" {
