@@ -1812,6 +1812,78 @@ pub const TreeEditorPages = struct {
     }
 };
 
+test "owned tree Ctrl+B and Ctrl+F page using effective editor actions and retain query anchors" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const schema = "\"$schema\":\"https://pi.dev/schemas/keybindings.schema.json\",";
+    const swapped = try keymap.Bindings.parse(a, "{" ++ schema ++ "\"tui.editor.cursorLeft\":\"ctrl+f\",\"tui.editor.cursorRight\":\"ctrl+b\"}");
+    const unbound = try keymap.Bindings.parse(a, "{" ++ schema ++ "\"tui.editor.cursorLeft\":[],\"tui.editor.cursorRight\":[]}");
+    const displaced = try keymap.Bindings.parse(a, "{" ++ schema ++ "\"tui.editor.cursorLeft\":\"f2\",\"tui.editor.deleteWordBackward\":\"ctrl+f\"}");
+    const legacy = try keymap.Bindings.parse(a, "{\"tui.editor.cursorLeft\":[]}");
+    const labels = [_][]const u8{ "one", "two", "three", "four", "five", "six", "seven", "eight", "nine" };
+    var independent: [labels.len]Node = undefined;
+    for (&independent, 0..) |*node, i| node.* = .{ .parent = null, .end = i + 1 };
+    for ([_]struct { pages: ?TreeEditorPages, keys: []const u8, selected: usize }{
+        .{ .pages = TreeEditorPages.fromBindings(null), .keys = "\x02\rZ", .selected = 1 },
+        .{ .pages = TreeEditorPages.fromBindings(null), .keys = "\x06\rZ", .selected = 7 },
+        .{ .pages = TreeEditorPages.fromBindings(null), .keys = "\x1b[98;5u\rZ", .selected = 1 },
+        .{ .pages = TreeEditorPages.fromBindings(null), .keys = "\x1b[102;5u\rZ", .selected = 7 },
+        .{ .pages = TreeEditorPages.fromBindings(&swapped), .keys = "\x02\rZ", .selected = 7 },
+        .{ .pages = TreeEditorPages.fromBindings(&swapped), .keys = "\x1b[102;5u\rZ", .selected = 1 },
+        .{ .pages = TreeEditorPages.fromBindings(&unbound), .keys = "\x02\x06\x1b[98;5u\x1b[102;5u\rZ", .selected = 4 },
+        .{ .pages = TreeEditorPages.fromBindings(&displaced), .keys = "\x02\x1b[102;5u\x1b[12~\rZ", .selected = 4 },
+        .{ .pages = TreeEditorPages.fromBindings(&legacy), .keys = "\x02\rZ", .selected = 1 },
+        .{ .pages = null, .keys = "\x02\x06\x1b[98;5u\x1b[102;5u\rZ", .selected = 4 },
+    }) |scenario| {
+        var nodes = independent;
+        var rows: [labels.len]usize = undefined;
+        var input = Io.Reader.fixed(scenario.keys);
+        var menu: Menu = .{
+            .labels = &labels,
+            .matches = &rows,
+            .tree = &nodes,
+            .direct_tree_filter_toggles = true,
+            .tree_editor_pages = scenario.pages,
+        };
+        try t.expectEqual(@as(?usize, scenario.selected), try menu.choose(a, &input, null, 80, 4));
+        try t.expectEqual(@as(u8, 'Z'), try input.takeByte());
+    }
+    const query_labels = [_][]const u8{
+        "needle one", "other two", "needle three", "other four", "needle five", "other six", "needle seven", "other eight", "needle nine",
+    };
+    var query_nodes = independent;
+    var query_rows: [labels.len]usize = undefined;
+    var query_input = Io.Reader.fixed("needle\x06" ++ "\x7f" ** 6 ++ "\rZ");
+    var query_menu: Menu = .{
+        .labels = &query_labels,
+        .matches = &query_rows,
+        .tree = &query_nodes,
+        .direct_tree_filter_toggles = true,
+        .tree_editor_pages = TreeEditorPages.fromBindings(null),
+    };
+    // Page within five matches, then erase the query; keep original row 6,
+    // not the same filtered position or the previously active original.
+    try t.expectEqual(@as(?usize, 6), try query_menu.choose(a, &query_input, null, 80, 0));
+    try t.expectEqual(@as(u8, 'Z'), try query_input.takeByte());
+
+    var chain: [labels.len]Node = undefined;
+    for (&chain, 0..) |*node, i| node.* = .{ .parent = if (i == 0) null else i - 1, .end = chain.len };
+    var arrow_rows: [labels.len]usize = undefined;
+    var arrow_input = Io.Reader.fixed("\x1b[D\rZ");
+    var arrow_menu: Menu = .{
+        .labels = &labels,
+        .matches = &arrow_rows,
+        .tree = &chain,
+        .direct_tree_filter_toggles = true,
+        .tree_editor_pages = TreeEditorPages.fromBindings(null),
+    };
+    try t.expectEqual(@as(?usize, 4), try arrow_menu.choose(a, &arrow_input, null, 80, 4));
+    try t.expectEqual(@as(usize, 5), arrow_menu.count);
+    try t.expectEqual(@as(u8, 'Z'), try arrow_input.takeByte());
+}
+
 pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys) !?usize {
     return selectMenuImpl(a, io, reader, title, labels, initial, layout, bindings, null, false, null);
 }

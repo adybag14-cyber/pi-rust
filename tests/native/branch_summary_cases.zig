@@ -104,6 +104,7 @@ pub const cases = .{
     .{ "test_offline_injected_tree_summary_real_terminal_dispatch", realTerminalDispatch },
     .{ "test_offline_injected_tree_summary_restores_configured_filter", restoresConfiguredFilter },
     .{ "test_offline_injected_tree_summary_hidden_selection_restores_ancestor_or_last", restoresHiddenSelection },
+    .{ "test_owned_tree_ctrl_b_f_pages_respect_editor_bindings", treeCtrlBFPages },
 };
 
 fn realTerminalDispatch(ctx: *Case) !void {
@@ -291,6 +292,104 @@ fn restoresHiddenSelection(ctx: *Case) !void {
         } else {
             try Case.absent(result.output, "Branch selected.");
         }
+    }
+}
+
+fn treeCtrlBFPages(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    // This fixture launches the shipped Pi CLI, not the injected summary
+    // host. Only navigation/cancellation is exercised; no callback binding.
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.answers(&.{});
+    const archive = "fixture-tree-editor-pages.jsonl";
+    var source: Io.Writer.Allocating = .init(ctx.a);
+    defer source.deinit();
+    try source.writer.writeAll(try std.json.Stringify.valueAlloc(ctx.a, .{
+        .type = "header",
+        .id = "fictional-tree-editor-pages",
+        .cwd = ".",
+        .tipId = "m30",
+        .next_seq = 31,
+    }, .{}));
+    try source.writer.writeByte('\n');
+    for (1..31) |i| {
+        const id = try std.fmt.allocPrint(ctx.a, "m{d}", .{i});
+        const parent: ?[]const u8 = if (i == 1) null else try std.fmt.allocPrint(ctx.a, "m{d}", .{i - 1});
+        const text = try std.fmt.allocPrint(ctx.a, "{s} fixture row {d}", .{ if (i % 2 == 1) "needle" else "other", i });
+        try source.writer.writeAll(try std.json.Stringify.valueAlloc(ctx.a, .{
+            .type = "message",
+            .id = id,
+            .parentId = parent,
+            .role = if (i == 1) @as([]const u8, "user") else "assistant",
+            .content = text,
+        }, .{}));
+        try source.writer.writeByte('\n');
+    }
+    try ctx.write(archive, source.written());
+    const schema = "\"$schema\":\"https://pi.dev/schemas/keybindings.schema.json\",";
+    const swapped_path = "tree-editor-pages-swapped.json";
+    const unbound_path = "tree-editor-pages-unbound.json";
+    try ctx.write(swapped_path, "{" ++ schema ++ "\"tui.editor.cursorLeft\":\"ctrl+f\",\"tui.editor.cursorRight\":\"ctrl+b\"}");
+    try ctx.write(unbound_path, "{" ++ schema ++ "\"tui.editor.cursorLeft\":[],\"tui.editor.cursorRight\":[]}");
+
+    // The owned 24-row POSIX PTY and 30-row ConPTY both use the native
+    // nine-row page cap. Every key waits for a fresh exact header.
+    const normal = [_]Stage{
+        .{ .keys = "/tree\r" },
+        .{ .wait_for = .{ .saw = "[30/30] default Filter:" }, .keys = "\x02" },
+        .{ .wait_for = .{ .saw = "[21/30] default Filter:" }, .keys = "\x06" },
+        .{ .wait_for = .{ .saw = "[30/30] default Filter:" }, .keys = "\x1b[H" },
+        .{ .wait_for = .{ .saw = "[1/30] default Filter:" }, .keys = "needle" },
+        .{ .wait_for = .{ .saw = "[1/15] default Filter: needle" }, .keys = "\x1b[102;5u" },
+        .{ .wait_for = .{ .saw = "[10/15] default Filter: needle" }, .keys = "\x7f" ** 6 },
+        // Clearing the query keeps the moved original row (m19), not the
+        // filtered index or the original m1. Encoded Ctrl+B pages to m10.
+        .{ .wait_for = .{ .saw = "[19/30] default Filter:" }, .keys = "\x1b[98;5u" },
+        .{ .wait_for = .{ .saw = "[10/30] default Filter:" }, .keys = "\x1b[D" },
+        // Plain left/right still fold/expand the same native hierarchy row.
+        .{ .wait_for = .{ .saw = "[10/10] default Filter:" }, .keys = "\x1b[C" },
+        .{ .wait_for = .{ .saw = "[10/30] default Filter:" }, .keys = "\x03" },
+        .{ .wait_for = .prompt, .keys = "/quit\r" },
+    };
+    const swapped = [_]Stage{
+        .{ .keys = "/tree\r" },
+        .{ .wait_for = .{ .saw = "[30/30] default Filter:" }, .keys = "\x06" },
+        .{ .wait_for = .{ .saw = "[21/30] default Filter:" }, .keys = "\x02" },
+        .{ .wait_for = .{ .saw = "[30/30] default Filter:" }, .keys = "\x1b[102;5u" },
+        .{ .wait_for = .{ .saw = "[21/30] default Filter:" }, .keys = "\x1b[98;5u" },
+        .{ .wait_for = .{ .saw = "[30/30] default Filter:" }, .keys = "\x03" },
+        .{ .wait_for = .prompt, .keys = "/quit\r" },
+    };
+    const unbound = [_]Stage{
+        .{ .keys = "/tree\r" },
+        .{ .wait_for = .{ .saw = "[30/30] default Filter:" }, .keys = "\x1b[H" },
+        .{ .wait_for = .{ .saw = "[1/30] default Filter:" }, .keys = "\x1b[6~" },
+        // Mid-list so both otherwise-active directions would visibly move.
+        .{ .wait_for = .{ .saw = "[10/30] default Filter:" }, .keys = "\x02" },
+        .{ .wait_for = .{ .saw = "[10/30] default Filter:" }, .keys = "\x06" },
+        .{ .wait_for = .{ .saw = "[10/30] default Filter:" }, .keys = "\x1b[98;5u" },
+        .{ .wait_for = .{ .saw = "[10/30] default Filter:" }, .keys = "\x1b[102;5u" },
+        .{ .wait_for = .{ .saw = "[10/30] default Filter:" }, .keys = "\x03" },
+        .{ .wait_for = .prompt, .keys = "/quit\r" },
+    };
+    for ([_]struct { flags: []const []const u8, stages: []const Stage }{
+        .{ .flags = &.{}, .stages = &normal },
+        .{ .flags = &.{ "--keybindings", swapped_path }, .stages = &swapped },
+        .{ .flags = &.{ "--keybindings", unbound_path }, .stages = &unbound },
+    }) |arm| {
+        const result = try terminal.run(ctx, .{
+            .session = archive,
+            .flags = arm.flags,
+            .stages = arm.stages,
+            .timeout_ms = 15_000,
+            .stage_timeout_ms = 5_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        try Case.absent(result.output, "Branch selected.");
+        try Case.absent(result.output, modal);
+        try std.testing.expectEqualStrings(source.written(), try ctx.read(archive));
     }
 }
 
