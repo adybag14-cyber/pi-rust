@@ -6944,6 +6944,455 @@ test "SDK explicit deferred custom FIFO commits owned ordered pairs atomically a
     try t.expectEqual(@as(usize, 0), try foreign.getEntryCount());
 }
 
+test "SDK explicit idle custom trigger refuses staged context and consumes it only by opt-in" {
+    const t = std.testing;
+    const a = t.allocator;
+    const kinds = [_][]const u8{ "one", "two", "three", "four", "five", "six", "seven", "eight" };
+    const contents = [_][]const u8{ "x", "", " \t", "", "", "", "", "z" ** (64 * 1024 - 3) };
+    const large = "T" ** (64 * 1024);
+    const Fixture = struct {
+        owner: *AgentSession = undefined,
+        mock: *ai.mock.MockModel,
+        pairs: usize = 0,
+        user_events: usize = 0,
+        clean: bool = true,
+
+        fn complete(raw: *anyopaque, allocator: Allocator, messages: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.mock.index == 0) {
+                try t.expectEqual(@as(usize, 2), messages.len);
+                try t.expectEqualStrings("user", messages[1].role);
+                try t.expectEqualStrings("", messages[1].content);
+            } else {
+                const tail = messages[messages.len - 9 ..];
+                try t.expectEqualStrings("user", tail[0].role);
+                try t.expectEqualStrings(large, tail[0].content);
+                for (tail[1..], contents) |row, body| {
+                    try t.expectEqualStrings("user", row.role);
+                    try t.expectEqualStrings(body, row.content);
+                }
+            }
+            return self.mock.client().complete(allocator, messages, tools_json);
+        }
+        fn event(raw: ?*anyopaque, value: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (value.kind == .user) self.user_events += 1;
+        }
+        fn receipt(raw: ?*anyopaque, value: CustomCommitEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const i = self.pairs / 2;
+            const expected: @FieldType(CustomCommitEvent, "kind") = if (self.pairs % 2 == 0) .message_start else .message_end;
+            const row = self.owner.store.session.entry(value.entry_id) orelse {
+                self.clean = false;
+                return;
+            };
+            if (i > 9) {
+                self.clean = false;
+                return;
+            }
+            const kind = if (i == 0) "blank" else if (i == 1) "trigger" else kinds[i - 2];
+            const body = if (i == 0) "" else if (i == 1) large else contents[i - 2];
+            const display = i == 1 or (i >= 2 and i % 2 == 0);
+            if (value.kind != expected or !self.owner.reading_archive or self.owner.queue.busy() or !std.mem.eql(u8, row.role, "custom") or
+                !std.mem.eql(u8, value.message.custom_type, kind) or !std.mem.eql(u8, value.message.content, body) or
+                value.message.content.ptr != row.content.ptr or value.message.display != display) self.clean = false;
+            self.pairs += 1;
+            t.expectError(error.AgentBusy, self.owner.promptCustomMessage(value.message, null, .{ .context = self, .receive = receipt })) catch {
+                self.clean = false;
+            };
+            t.expectError(error.TurnAlreadyFinished, self.owner.followUp("not a commit action")) catch {
+                self.clean = false;
+            };
+        }
+    };
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"content":"blank answer"},{"content":"explicit answer"}]
+    );
+    defer mock.deinit(a);
+    var fixture: Fixture = .{ .mock = &mock };
+    const client: ai.ModelClient = .{ .ptr = &fixture, .completeFn = Fixture.complete };
+    var live = try createAgentSession(a, t.io, .{ .client = client, .id = "idle-custom-trigger", .stream = false });
+    defer live.deinit();
+    fixture.owner = &live;
+    const local: Listener = .{ .context = &fixture, .receive = Fixture.event };
+    const commits: CustomCommitListener = .{ .context = &fixture, .receive = Fixture.receipt };
+    var blank = try live.promptCustomMessage(.{ .custom_type = "blank", .content = "", .display = false }, local, commits);
+    defer blank.deinit(a);
+    try t.expectEqualStrings("blank answer", blank.final_text);
+    try t.expectEqual(@as(usize, 2), live.store.session.entries.items.len);
+    try t.expectEqualStrings("custom", live.store.session.entries.items[0].role);
+    try t.expectEqualStrings("", live.store.session.entries.items[0].content);
+    try t.expect(fixture.clean and fixture.pairs == 2 and fixture.user_events == 0);
+
+    for (kinds, contents, 0..) |kind, content, i| try live.stageNextTurnCustomMessage(.{ .custom_type = kind, .content = content, .display = i % 2 == 0 });
+    const staged = &live.next_turn_custom;
+    try t.expectEqual(@as(usize, 8), staged.fifo.count);
+    try t.expectEqual(@as(usize, 64 * 1024), staged.fifo.content_bytes);
+    const old_sequence = live.store.session.next_seq;
+    try t.expectError(error.PendingNextTurnCustomMessages, live.promptCustomMessage(.{ .custom_type = "trigger", .content = large, .display = true }, local, commits));
+    try t.expectEqual(@as(usize, 8), staged.fifo.count);
+    try t.expectEqual(@as(usize, 64 * 1024), staged.fifo.content_bytes);
+    try t.expectEqual(old_sequence, live.store.session.next_seq);
+    try t.expectError(error.CustomMessageTooLarge, live.promptCustomMessageWithNextTurnCustomMessages(.{ .custom_type = "trigger", .content = "T" ** (64 * 1024 + 1), .display = true }, local, commits));
+    try t.expectEqual(@as(usize, 8), staged.fifo.count);
+    try t.expect(mock.index == 1 and fixture.pairs == 2);
+
+    var explicit = try live.promptCustomMessageWithNextTurnCustomMessages(.{ .custom_type = "trigger", .content = large, .display = true }, local, commits);
+    defer explicit.deinit(a);
+    try t.expectEqualStrings("explicit answer", explicit.final_text);
+    try t.expect(fixture.clean and fixture.pairs == 20 and fixture.user_events == 0 and mock.index == 2);
+    try t.expectEqual(@as(usize, 0), staged.fifo.count);
+    const rows = live.store.session.entries.items;
+    try t.expectEqual(@as(usize, 12), rows.len);
+    try t.expectEqualStrings("custom", rows[2].role);
+    try t.expectEqualStrings("trigger", rows[2].custom_type.?);
+    try t.expectEqualStrings(large, rows[2].content);
+    for (rows[3..11], kinds, contents, 0..) |row, kind, content, i| {
+        try t.expectEqualStrings("custom", row.role);
+        try t.expectEqualStrings(kind, row.custom_type.?);
+        try t.expectEqualStrings(content, row.content);
+        try t.expectEqual(i % 2 == 0, row.display);
+        try t.expectEqualStrings(rows[2 + i].id, row.parent_id.?);
+    }
+    try t.expectEqualStrings("assistant", rows[11].role);
+    try live.stageNextTurnCustomMessage(.{ .custom_type = "stale-selection", .content = "not rerouted", .display = false });
+    try live.selectLeaf(rows[0].id);
+    try t.expectError(error.NextTurnCustomOwnerChanged, live.promptCustomMessageWithNextTurnCustomMessages(.{ .custom_type = "new", .content = "", .display = true }, local, commits));
+    try t.expectEqual(@as(usize, 0), staged.fifo.count);
+    try live.stageNextTurnCustomMessage(.{ .custom_type = "stale-owner", .content = "not moved", .display = false });
+    try live.newSession();
+    try t.expectError(error.NextTurnCustomOwnerChanged, live.promptCustomMessageWithNextTurnCustomMessages(.{ .custom_type = "new", .content = "", .display = true }, local, commits));
+    try t.expect(mock.index == 2 and fixture.pairs == 20 and staged.fifo.count == 0);
+}
+
+test "SDK genuine custom trigger refusal and abort restore exact prior history without resending staged rows" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Mode = enum { refused_single, refused_block, canceled_block };
+    const Witness = struct {
+        owner: *AgentSession,
+        cancel: bool,
+        canceled: bool = false,
+        users: usize = 0,
+        pairs: usize = 0,
+
+        fn event(raw: ?*anyopaque, value: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (value.kind == .user) self.users += 1;
+            if (self.cancel and value.kind == .text_delta and !self.canceled) self.canceled = self.owner.abort();
+        }
+        fn receipt(raw: ?*anyopaque, _: CustomCommitEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.pairs += 1;
+        }
+    };
+    for ([_]Mode{ .refused_single, .refused_block, .canceled_block }) |mode| {
+        var mock = try ai.mock.MockModel.loadFromJson(a, switch (mode) {
+            .refused_single =>
+            \\[{"failure":"unavailable","expect":{"roles":["assistant","user"],"last_contains":"custom trigger"}},
+            \\ {"content":"recovered","expect":{"roles":["assistant","user"],"last_contains":"ordinary recovery"}}]
+            ,
+            .refused_block =>
+            \\[{"failure":"unavailable","expect":{"roles":["assistant","user","user","user"],"last_contains":"last staged"}},
+            \\ {"content":"recovered","expect":{"roles":["assistant","user"],"last_contains":"ordinary recovery"}}]
+            ,
+            .canceled_block =>
+            \\[{"chunks":["tentative"],"expect":{"roles":["assistant","user","user","user"],"last_contains":"last staged"}},
+            \\ {"content":"recovered","expect":{"roles":["assistant","user"],"last_contains":"ordinary recovery"}}]
+            ,
+        });
+        defer mock.deinit(a);
+        var faults = t.FailingAllocator.init(a, .{});
+        var live = try createAgentSession(faults.allocator(), t.io, .{ .client = mock.client(), .id = "idle-custom-refusal", .stream = mode == .canceled_block });
+        defer live.deinit();
+        const stored = &live.store.session;
+        const old_tip = try stored.append(.{
+            .id = "",
+            .parent_id = null,
+            .role = "assistant",
+            .content = "prior useful response",
+            .usage = .{ .input = 7, .output = 2 },
+        });
+        var prior_cursor = try stored.originalActiveCursor();
+        prior_cursor.complete = false;
+        stored.retainOriginalActiveCursor(prior_cursor);
+        stored.dirty = false;
+        const prior = try live.originalActiveUsageEvidence();
+        const selected = stored.original_usage.selected;
+        const unbound = stored.original_usage.first_unbound;
+        const anchors = stored.original_usage.anchors.count();
+        const nodes = stored.original_usage.nodes.items.len;
+        const old_next = stored.next_seq;
+        var witness: Witness = .{ .owner = &live, .cancel = mode == .canceled_block };
+        const trigger: CustomMessage = .{ .custom_type = "trigger", .content = "custom trigger", .display = false };
+        const local: Listener = .{ .context = &witness, .receive = Witness.event };
+        const commits: CustomCommitListener = .{ .context = &witness, .receive = Witness.receipt };
+        if (mode != .refused_single) {
+            try live.stageNextTurnCustomMessage(.{ .custom_type = "first", .content = "", .display = true });
+            try live.stageNextTurnCustomMessage(.{ .custom_type = "last", .content = "last staged", .display = false });
+            const saved_failure = faults.fail_index;
+            faults.fail_index = faults.alloc_index;
+            try t.expectError(error.OutOfMemory, live.promptCustomMessageWithNextTurnCustomMessages(trigger, local, commits));
+            faults.fail_index = saved_failure;
+            try t.expectEqual(@as(usize, 2), live.next_turn_custom.fifo.count);
+            try t.expectEqual(old_next, stored.next_seq);
+            try t.expect(mock.index == 0 and witness.pairs == 0 and witness.users == 0 and !witness.canceled);
+        }
+        const result = if (mode == .refused_single)
+            live.promptCustomMessage(trigger, local, commits)
+        else
+            live.promptCustomMessageWithNextTurnCustomMessages(trigger, local, commits);
+        if (mode == .canceled_block) try t.expectError(error.Aborted, result) else try t.expectError(error.ProviderUnavailable, result);
+        try t.expectEqual(mode == .canceled_block, witness.canceled);
+        try t.expect(mock.index == 1 and witness.pairs == 0 and witness.users == 0);
+        try t.expectEqual(@as(usize, 0), live.next_turn_custom.fifo.count);
+        try t.expectEqual(@as(usize, 1), stored.entries.items.len);
+        try t.expectEqualStrings(old_tip, stored.lastEntryId().?);
+        try t.expectEqualStrings("prior useful response", stored.entries.items[0].content);
+        try t.expectEqual(old_next + @as(u64, if (mode == .refused_single) 1 else 3), stored.next_seq);
+        try t.expect(!stored.dirty and !live.running and !live.queue.busy());
+        try t.expectEqualDeep(selected, stored.original_usage.selected);
+        try t.expectEqual(unbound, stored.original_usage.first_unbound);
+        try t.expectEqual(anchors, stored.original_usage.anchors.count());
+        try t.expectEqual(nodes, stored.original_usage.nodes.items.len);
+        try t.expectEqualDeep(prior, try live.originalActiveUsageEvidence());
+        const next_id = stored.next_seq;
+        var recovered = try live.prompt("ordinary recovery", null);
+        defer recovered.deinit(faults.allocator());
+        try t.expectEqualStrings("recovered", recovered.final_text);
+        var id: [32]u8 = undefined;
+        try t.expectEqualStrings(try std.fmt.bufPrint(&id, "m{d}", .{next_id}), stored.entries.items[1].id);
+        try t.expectEqual(@as(usize, 3), stored.entries.items.len);
+        try t.expect(witness.pairs == 0 and live.next_turn_custom.fifo.count == 0);
+    }
+}
+
+test "SDK idle custom receipts follow actual saves and survive a completed tool checkpoint" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Mode = enum { stale_single, stale_block, checkpoint };
+    const Witness = struct {
+        owner: *AgentSession,
+        alternate: ?*AgentSession,
+        winner: bool = false,
+        clean: bool = true,
+        users: usize = 0,
+        pairs: usize = 0,
+
+        fn event(raw: ?*anyopaque, value: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (value.kind == .user) self.users += 1;
+            if (value.kind == .assistant) if (self.alternate) |alternate| {
+                alternate.sendCustomMessage(.{ .custom_type = "winner", .content = "independent saved row", .display = false }) catch {
+                    self.clean = false;
+                    return;
+                };
+                self.winner = true;
+            };
+            if (value.kind == .tool_result) {
+                if (!value.is_error) self.clean = false;
+                self.owner.followUp("retained ordinary draft") catch {
+                    self.clean = false;
+                };
+            }
+        }
+        fn receipt(raw: ?*anyopaque, value: CustomCommitEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const i = self.pairs / 2;
+            const expected: @FieldType(CustomCommitEvent, "kind") = if (self.pairs % 2 == 0) .message_start else .message_end;
+            if (self.alternate != null or i >= 2 or value.kind != expected or
+                !std.mem.eql(u8, value.message.custom_type, if (i == 0) "trigger" else "staged") or
+                !std.mem.eql(u8, value.message.content, if (i == 0) "real custom trigger" else "staged context") or
+                value.message.display != (i == 0) or self.owner.queue.busy() or !self.owner.reading_archive or self.owner.pending() != 1)
+                self.clean = false;
+            self.pairs += 1;
+            if (self.owner.abort() or self.owner.discardPendingLane(.followUp) != 0) self.clean = false;
+            var taken = self.owner.takePendingPlainTextDrafts(a) catch {
+                self.clean = false;
+                return;
+            };
+            defer taken.deinit();
+            if (taken.follow_up.len != 0 or self.owner.pending() != 1) self.clean = false;
+        }
+    };
+    for ([_]Mode{ .stale_single, .stale_block, .checkpoint }) |mode| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const directory = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+        var mock = try ai.mock.MockModel.loadFromJson(a, switch (mode) {
+            .stale_single =>
+            \\[{"content":"unsaved response","expect":{"roles":["user","user"],"last_contains":"real custom trigger"}}]
+            ,
+            .stale_block =>
+            \\[{"content":"unsaved response","expect":{"roles":["user","user","user"],"last_contains":"staged context"}}]
+            ,
+            .checkpoint =>
+            \\[{"content":"tool attempt","tool_calls":[{"id":"excluded","name":"fixture-disabled","arguments":{}}],"expect":{"roles":["user","user","user"],"last_contains":"staged context","tools":[]}},
+            \\ {"failure":"unavailable","expect":{"roles":["user","user","assistant","tool"],"last_tool_call_id":"excluded","tools":[]}}]
+            ,
+        });
+        defer mock.deinit(a);
+        const options: Options = .{ .client = mock.client(), .id = "idle-trigger-checkpoint", .cwd = directory, .directory = directory, .stream = false };
+        var live = try createAgentSession(a, t.io, options);
+        defer live.deinit();
+        try live.sendCustomMessage(.{ .custom_type = "seed", .content = "prior saved row", .display = true });
+        var alternate = try createAgentSession(a, t.io, options);
+        defer alternate.deinit();
+        var witness: Witness = .{ .owner = &live, .alternate = if (mode == .checkpoint) null else &alternate };
+        if (mode != .stale_single) try live.stageNextTurnCustomMessage(.{ .custom_type = "staged", .content = "staged context", .display = false });
+        const trigger: CustomMessage = .{ .custom_type = "trigger", .content = "real custom trigger", .display = true };
+        const local: Listener = .{ .context = &witness, .receive = Witness.event };
+        const commits: CustomCommitListener = .{ .context = &witness, .receive = Witness.receipt };
+        const result = if (mode == .stale_single)
+            live.promptCustomMessage(trigger, local, commits)
+        else
+            live.promptCustomMessageWithNextTurnCustomMessages(trigger, local, commits);
+        if (mode == .checkpoint) {
+            try t.expectError(error.ProviderUnavailable, result);
+            try t.expect(!witness.winner and witness.pairs == 4 and mock.index == 2 and live.pending() == 1);
+            try t.expect(!live.store.session.dirty and live.store.session.entries.items.len == 5);
+            try t.expectEqualStrings("custom", live.store.session.entries.items[1].role);
+            try t.expectEqualStrings("real custom trigger", live.store.session.entries.items[1].content);
+            try t.expectEqualStrings("custom", live.store.session.entries.items[2].role);
+            try t.expectEqualStrings("assistant", live.store.session.entries.items[3].role);
+            try t.expectEqualStrings("tool", live.store.session.entries.items[4].role);
+            const saved = try live.store.session.toJsonl(a);
+            defer a.free(saved);
+            const raw = try Io.Dir.cwd().readFileAlloc(t.io, live.store.path.?, a, .limited(64 * 1024));
+            defer a.free(raw);
+            try t.expectEqualStrings(saved, raw);
+            try live.clearQueue();
+        } else {
+            try t.expectError(error.SessionChanged, result);
+            try t.expect(witness.winner and witness.pairs == 0 and mock.index == 1);
+            try t.expect(live.store.session.dirty and live.store.session.entries.items.len == (if (mode == .stale_single) @as(usize, 3) else 4));
+            try t.expectEqualStrings("custom", live.store.session.entries.items[1].role);
+            try t.expectEqualStrings("real custom trigger", live.store.session.entries.items[1].content);
+            try t.expectEqual(@as(usize, 2), alternate.store.session.entries.items.len);
+            const saved = try alternate.store.session.toJsonl(a);
+            defer a.free(saved);
+            const raw = try Io.Dir.cwd().readFileAlloc(t.io, alternate.store.path.?, a, .limited(64 * 1024));
+            defer a.free(raw);
+            try t.expectEqualStrings(saved, raw);
+        }
+        try t.expect(witness.clean and witness.users == 0 and !live.running and !live.reading_archive and live.next_turn_custom.fifo.count == 0);
+    }
+}
+
+test "SDK genuine custom trigger budgets all staged context and protects its own first-entry projection fence" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Observer = struct {
+        mock: *ai.mock.MockModel,
+        mutable_kind: ?[]u8 = null,
+        mutable_content: ?[]u8 = null,
+        before_input: usize = 0,
+        after_tools: usize = 0,
+        tool_results: usize = 0,
+        user_events: usize = 0,
+        pairs: usize = 0,
+        clean: bool = true,
+
+        fn complete(raw: *anyopaque, allocator: Allocator, messages: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try t.expectEqualStrings("copied trigger", messages[messages.len - 2].content);
+            try t.expectEqualStrings("user", messages[messages.len - 2].role);
+            try t.expectEqualStrings("pending-large-context " ++ "x" ** 3300, messages[messages.len - 1].content);
+            return self.mock.client().complete(allocator, messages, tools_json);
+        }
+        fn event(raw: ?*anyopaque, value: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (value.kind == .user) self.user_events += 1;
+            if (value.kind == .tool_result) self.tool_results += 1;
+            if (value.kind == .compaction_start) {
+                if (self.mutable_kind) |kind| @memset(kind, 'x');
+                if (self.mutable_content) |body| @memset(body, 'x');
+            }
+            if (value.kind == .compaction_end and value.compaction != null and !value.is_error) {
+                if (self.tool_results != 0) self.after_tools += 1 else self.before_input += 1;
+            }
+        }
+        fn receipt(raw: ?*anyopaque, value: CustomCommitEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.mutable_kind != null and self.pairs < 2) {
+                if (!std.mem.eql(u8, value.message.custom_type, "copied-kind") or !std.mem.eql(u8, value.message.content, "copied trigger")) self.clean = false;
+            }
+            self.pairs += 1;
+        }
+    };
+    {
+        const custom_text = "pending-large-context " ++ "x" ** 3300;
+        var mock = try ai.mock.MockModel.loadFromJson(a,
+            \\[{"content":"final","expect":{"roles":["user","user"],"last_contains":"pending-large-context","tools":[]}}]
+        );
+        defer mock.deinit(a);
+        var kind = "copied-kind".*;
+        var content = "copied trigger".*;
+        var observed: Observer = .{ .mock = &mock, .mutable_kind = &kind, .mutable_content = &content };
+        const client: ai.ModelClient = .{ .ptr = &observed, .completeFn = Observer.complete };
+        var live = try createAgentSession(a, t.io, .{
+            .client = client,
+            .system = "fixture",
+            .auto_compact = true,
+            .stream = false,
+            .compaction = .{ .context_window = 1024, .reserve_tokens = 64, .keep_recent_tokens = 8 },
+        });
+        defer live.deinit();
+        const stored = &live.store.session;
+        for (0..6) |i| {
+            _ = try stored.appendMessage(stored.lastEntryId(), if (i % 2 == 0) "user" else "assistant", "older " ++ "y" ** 96, null, null);
+        }
+        const trigger_pending = agent.budget.pendingTokens(&content, 0);
+        try t.expect((try live.forecastAutomaticCompaction(trigger_pending)) == .policy_did_not_select);
+        try t.expect((try live.forecastAutomaticCompaction(trigger_pending +| agent.budget.pendingTokens(custom_text, 0))) == .would_project);
+        try live.stageNextTurnCustomMessage(.{ .custom_type = "budget", .content = custom_text, .display = false });
+        var result = try live.promptCustomMessageWithNextTurnCustomMessages(.{ .custom_type = &kind, .content = &content, .display = true }, .{ .context = &observed, .receive = Observer.event }, .{ .context = &observed, .receive = Observer.receipt });
+        defer result.deinit(a);
+        try t.expectEqualStrings("final", result.final_text);
+        try t.expect(observed.clean and observed.before_input == 1 and observed.user_events == 0 and observed.pairs == 4 and mock.index == 1);
+        try t.expect(!std.mem.eql(u8, &content, "copied trigger"));
+    }
+    {
+        var mock = try ai.mock.MockModel.loadFromJson(a,
+            \\[{"content":"historical answer"},
+            \\ {"content":"tool round","usage":{"input":1100,"output":5},"expect":{"roles":["user","user"],"last_contains":"staged fence context","tools":[]},
+            \\  "tool_calls":[{"id":"denied","name":"fixture-disabled","arguments":{}}]},
+            \\ {"content":"done","usage":{"input":58,"output":4},
+            \\  "expect":{"roles":["user","user","assistant","tool"],"last_tool_call_id":"denied","tools":[]}}]
+        );
+        defer mock.deinit(a);
+        var live = try createAgentSession(a, t.io, .{
+            .client = mock.client(),
+            .system = "fixture",
+            .auto_compact = true,
+            .stream = false,
+            .compaction = .{ .context_window = 1024, .reserve_tokens = 64, .keep_recent_tokens = 8 },
+        });
+        defer live.deinit();
+        var seeded = try live.prompt("historical " ++ "x" ** 1400, null);
+        defer seeded.deinit(a);
+        try live.stageNextTurnCustomMessage(.{ .custom_type = "fence", .content = "staged fence context", .display = true });
+        var observed: Observer = .{ .mock = &mock };
+        var result = try live.promptCustomMessageWithNextTurnCustomMessages(.{ .custom_type = "trigger-fence", .content = "current custom request", .display = false }, .{ .context = &observed, .receive = Observer.event }, .{ .context = &observed, .receive = Observer.receipt });
+        defer result.deinit(a);
+        try t.expectEqualStrings("done", result.final_text);
+        try t.expectEqual(@as(usize, 2), result.turns);
+        try t.expect(observed.before_input == 0 and observed.after_tools == 1 and observed.user_events == 0 and observed.pairs == 4 and mock.index == 3);
+        const active = try live.store.session.branchEntries(a);
+        defer a.free(active);
+        var trigger_at: ?usize = null;
+        var staged_at: ?usize = null;
+        for (active, 0..) |entry, i| {
+            if (!std.mem.eql(u8, entry.role, "custom")) continue;
+            if (std.mem.eql(u8, entry.content, "current custom request")) trigger_at = i;
+            if (std.mem.eql(u8, entry.content, "staged fence context")) staged_at = i;
+        }
+        try t.expect(trigger_at != null and staged_at != null);
+        try t.expectEqual(trigger_at.? + 1, staged_at.?);
+    }
+}
+
 test "SDK typed both-lane queue keeps steering priority after two tools and separates draft observer lanes" {
     const t = std.testing;
     const a = t.allocator;
