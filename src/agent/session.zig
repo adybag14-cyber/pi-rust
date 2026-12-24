@@ -726,6 +726,52 @@ pub const Session = struct {
         return true;
     }
 
+    pub const QueuedInputRow = struct {
+        id: []const u8,
+        custom: bool,
+    };
+
+    /// Exact, run-owned mixed follow-up suffix only. Neither a completed
+    /// response nor a tool checkpoint may be removed. The old starting and
+    /// ordinary all-user rollback rules remain distinct.
+    pub fn discardRejectedQueuedInput(self: *Session, mark: PendingStartingInput, rows: []const QueuedInputRow) bool {
+        const first = mark.pending.count;
+        if (mark.owner != self or first > self.entries.items.len or rows.len > 64) return false;
+        const suffix = self.entries.items[first..];
+        if (suffix.len != rows.len or self.next_seq != mark.next_seq +| @as(u64, @intCast(rows.len)) or
+            !self.original_usage.canDiscardStartingInput(mark.usage)) return false;
+        if (suffix.len == 0) return true;
+        if (mark.prior_tip) |ordinal| {
+            if (ordinal >= first) return false;
+            const prior = suffix[0].parent_id orelse return false;
+            if (!std.mem.eql(u8, prior, self.entries.items[ordinal].id)) return false;
+        } else if (suffix[0].parent_id != null) return false;
+        const tip = self.lastEntryId() orelse return false;
+        if (!std.mem.eql(u8, tip, suffix[suffix.len - 1].id)) return false;
+        for (suffix, rows, 0..) |row, claimed, i| {
+            if (row.kind != .message or !std.mem.eql(u8, row.id, claimed.id)) return false;
+            if (claimed.custom) {
+                if (!std.mem.eql(u8, row.role, "custom") or row.custom_type == null) return false;
+            } else if (!std.mem.eql(u8, row.role, "user")) return false;
+            if (i != 0) {
+                const parent = row.parent_id orelse return false;
+                if (!std.mem.eql(u8, parent, suffix[i - 1].id)) return false;
+            }
+        }
+        if (self.tip_id) |id| self.gpa.free(id);
+        self.tip_id = suffix[0].parent_id;
+        suffix[0].parent_id = null;
+        self.original_usage.discardStartingInput(first, self.entries.items.len, mark.usage);
+        for (suffix) |*row| {
+            const removed = self.index.remove(row.id);
+            std.debug.assert(removed);
+            row.deinit(self.gpa);
+        }
+        self.entries.shrinkRetainingCapacity(first);
+        self.dirty = mark.pending.dirty;
+        return true;
+    }
+
     /// A provider failure must not silently resend an unaccepted prompt
     /// on the next turn. Only remove an all-user suffix. Never erase a
     /// completed model response, a tool call or its result.
