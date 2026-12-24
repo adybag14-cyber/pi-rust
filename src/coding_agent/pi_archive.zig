@@ -614,7 +614,7 @@ const MigrationFile = struct {
         if (before.size > session.Session.max_session_bytes) return error.SessionTooLarge;
         if (source) {
             if (comptime @hasDecl(Io.File.Permissions, "readOnly")) {
-                if (before.permissions.readOnly()) return error.AccessDenied;
+                if (if (comptime @import("builtin").os.tag == .windows) before.permissions.toAttributes().READONLY else before.permissions.readOnly()) return error.AccessDenied;
             }
         }
         var file = try dir.openFile(io, leaf, .{
