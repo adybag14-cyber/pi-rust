@@ -322,7 +322,7 @@ fn generationRows(a: std.mem.Allocator, sess: *const session.Session, target_id:
     var rows: std.ArrayList(generated.Row) = .empty;
     // Conservative raw byte ceiling, not a provider-specific tokenizer or
     // a promise of model capacity. Never partially submit an oversized row.
-    var left = @min(remaining, generated.max_input_bytes);
+    var left: usize = @min(remaining, generated.max_input_bytes);
     if (instructions.len > left or instructions.len > generated.max_instructions_bytes or
         !safeSummaryText(instructions)) return error.InvalidSummaryInput;
     left -= instructions.len;
