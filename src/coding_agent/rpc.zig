@@ -1926,8 +1926,8 @@ pub const Server = struct {
 
     const RpcThinkingChoice = union(enum) { legacy, unavailable, level: []const u8 };
 
-    fn rpcThinkingChoice(arena: Allocator, model: ?Model, current: []const u8) !RpcThinkingChoice {
-        const selected = model orelse return .legacy;
+    fn rpcThinkingChoice(arena: Allocator, held_model: ?Model, current: []const u8) !RpcThinkingChoice {
+        const selected = held_model orelse return .legacy;
         if (!(selected.reasoning orelse return .legacy)) return .unavailable;
         const map = selected.thinkingLevelMap orelse return .legacy;
         if (map != .object) return .legacy;
