@@ -17,5 +17,6 @@ pub const clipboard = @import("clipboard.zig");
 pub const draft_exchange = @import("draft_exchange.zig");
 
 test {
+    _ = @import("terminal.zig");
     std.testing.refAllDecls(@This());
 }

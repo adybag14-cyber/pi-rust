@@ -20,6 +20,8 @@ pub const cases = .{
     .{ "test_explicit_archive_migration_validates_references_before_publishing", migrateReferences },
     .{ "test_archive_migration_report_only_accepts_one_leading_utf8_marker", migrationArchiveMarker },
     .{ "test_archive_migration_json_reports_only_validated_version_and_count", migrationJsonValidation },
+    .{ "test_explicit_in_place_legacy_migration_retains_verified_backup", migrationInPlace },
+    .{ "test_in_place_legacy_migration_refuses_stale_bad_or_occupied_paths", migrationInPlaceRefusals },
     .{ "test_direct_named_leaf_jsonl_export_uses_selected_failure_status_without_changing_other_routes", directNamedLeafFailureStatus },
     .{ "test_selected_pi_archive_export_preserves_legacy_assistant_failure", namedLegacyAssistantFailure },
     .{ "test_pi_v3_export_offline_round_trip_tools_and_unknown_usage", roundtrip },
@@ -227,6 +229,123 @@ fn migrationJsonValidation(ctx: *Case) !void {
     try eql("", mixed.stdout);
     try has(mixed.stderr, "ExpectedMigrationArguments");
     try expect(!(try ctx.exists("blocked.jsonl")));
+    try expect(!(try ctx.exists("sessions")));
+}
+
+fn archiveSha256(bytes: []const u8) [64]u8 {
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &hash, .{});
+    return std.fmt.bytesToHex(hash, .lower);
+}
+
+fn migrationInPlace(ctx: *Case) !void {
+    const v1 =
+        "{\"type\":\"session\",\"version\":1,\"id\":\"private-fixture\",\"cwd\":\"/fictional\"}\r\n" ++
+        "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"fictional private first\"}}\r\n" ++
+        "{\"type\":\"message\",\"message\":{\"role\":\"hookMessage\",\"content\":\"private custom\"}}\r\n" ++
+        "{\"type\":\"compaction\",\"firstKeptEntryIndex\":2,\"summary\":\"private summary\"}\r\n";
+    const v2 =
+        \\{"type":"session","version":2,"id":"private-fixture","cwd":"/fictional"}
+        \\{"type":"message","id":"root","parentId":null,"message":{"role":"user","content":"fictional private first"}}
+        \\{"type":"message","id":"other","parentId":"root","message":{"role":"user","content":"inactive private sibling"}}
+        \\{"type":"message","id":"live","parentId":"root","message":{"role":"hookMessage","content":"private custom"}}
+        \\{"type":"custom","id":"meta","parentId":"live","opaque":{"huge":99999999999999999999999.00123,"role":"hookMessage"}}
+    ;
+    for ([_][]const u8{ v1, v2 }, 1..) |legacy_bytes, version| {
+        const name = try std.fmt.allocPrint(ctx.a, "archive/v{d}.jsonl", .{version});
+        const copied_name = try std.fmt.allocPrint(ctx.a, "copy-{d}.jsonl", .{version});
+        const backup = try std.fmt.allocPrint(ctx.a, "v{d}.bak", .{version});
+        const backup_path = try std.fmt.allocPrint(ctx.a, "archive/{s}", .{backup});
+        const source_arg = if (version == 1) try std.fmt.allocPrint(ctx.a, "./{s}", .{name}) else try ctx.path(name);
+        try ctx.write(name, legacy_bytes);
+        const old_hash = archiveSha256(legacy_bytes);
+        _ = try ctx.pi(&.{ "--migrate-session", name, "--write", copied_name }, .{ .mock = false });
+        try eql(legacy_bytes, try ctx.read(name));
+        try expect(!(try ctx.exists(backup_path)));
+        const copied = try ctx.read(copied_name);
+
+        const done = try ctx.pi(&.{ "--migrate-session", source_arg, "--in-place", backup, "--expect-sha256", &old_hash }, .{ .mock = false });
+        const entries: usize = if (version == 1) 3 else 4;
+        try eql(try std.fmt.allocPrint(ctx.a, "Pi session v{d} -> v3: {d} entries; migrated in place; verified backup retained\n", .{ version, entries }), done.stdout);
+        try eql("", done.stderr);
+        try eql(legacy_bytes, try ctx.read(backup_path));
+        const migrated = try ctx.read(name);
+        try eql(copied, migrated);
+        const rows = try ctx.jsonLines(migrated);
+        try expect(rows.len == entries + 1 and try num(rows[0], "version") == 3);
+        try eql("custom", try text(try field(rows[if (version == 1) 2 else 3], "message"), "role"));
+        if (version == 1) try eql("legacy-2", try text(rows[3], "firstKeptEntryId")) else {
+            try eql("root", try text(rows[2], "parentId"));
+            try eql("root", try text(rows[3], "parentId"));
+            try has(migrated, "99999999999999999999999.00123");
+            try has(migrated, "inactive private sibling");
+        }
+        const current_hash = archiveSha256(migrated);
+        const no_op_leaf = try std.fmt.allocPrint(ctx.a, "unneeded-{d}.bak", .{version});
+        const no_op_path = try std.fmt.allocPrint(ctx.a, "archive/{s}", .{no_op_leaf});
+        const current = try ctx.pi(&.{ "--migrate-session", name, "--in-place", no_op_leaf, "--expect-sha256", &current_hash }, .{ .mock = false });
+        try has(current.stdout, "already current; unchanged");
+        try expect(!(try ctx.exists(no_op_path)));
+        try eql(migrated, try ctx.read(name));
+        try eql(legacy_bytes, try ctx.read(backup_path));
+    }
+    try expect(!(try ctx.exists("sessions")));
+}
+
+fn migrationInPlaceRefusals(ctx: *Case) !void {
+    const old =
+        \\{"type":"session","version":1,"id":"private-fixture","cwd":"."}
+        \\{"type":"message","message":{"role":"user","content":"private OLD"}}
+    ;
+    const changed =
+        \\{"type":"session","version":1,"id":"private-fixture","cwd":"."}
+        \\{"type":"message","message":{"role":"user","content":"private NEW"}}
+    ;
+    const old_hash = archiveSha256(old);
+    const changed_hash = archiveSha256(changed);
+    try expect(old.len == changed.len);
+    try ctx.write("changed.jsonl", changed);
+    const stale = try ctx.pi(&.{ "--migrate-session", "changed.jsonl", "--in-place", "stale.bak", "--expect-sha256", &old_hash }, .{ .mock = false, .success = false });
+    try has(stale.stderr, "MigrationFileChanged");
+    try eql("", stale.stdout);
+    try eql(changed, try ctx.read("changed.jsonl"));
+    try expect(!(try ctx.exists("stale.bak")));
+
+    try ctx.write("occupied.bak", "keep existing backup exactly");
+    const occupied = try ctx.pi(&.{ "--migrate-session", "changed.jsonl", "--in-place", "occupied.bak", "--expect-sha256", &changed_hash }, .{ .mock = false, .success = false });
+    try has(occupied.stderr, "PathAlreadyExists");
+    try eql(changed, try ctx.read("changed.jsonl"));
+    try eql("keep existing backup exactly", try ctx.read("occupied.bak"));
+
+    const malformed = old ++ "\n{";
+    const malformed_hash = archiveSha256(malformed);
+    try ctx.write("malformed.jsonl", malformed);
+    const invalid = try ctx.pi(&.{ "--migrate-session", "malformed.jsonl", "--in-place", "bad.bak", "--expect-sha256", &malformed_hash }, .{ .mock = false, .success = false });
+    try eql("", invalid.stdout);
+    try not(invalid.stderr, "private OLD");
+    try eql(malformed, try ctx.read("malformed.jsonl"));
+    try expect(!(try ctx.exists("bad.bak")));
+
+    for ([_][]const u8{ "changed.jsonl", "other/new.bak", "../escape.bak", "NUL.bak" }) |bad_path| {
+        const rejected = try ctx.pi(&.{ "--migrate-session", "changed.jsonl", "--in-place", bad_path, "--expect-sha256", &changed_hash }, .{ .mock = false, .success = false });
+        try has(rejected.stderr, "InvalidMigrationPath");
+        try eql(changed, try ctx.read("changed.jsonl"));
+    }
+    try expect(!(try ctx.exists("other")));
+    if (comptime @import("builtin").os.tag != .windows) {
+        try ctx.write("real/deep/linked.jsonl", changed);
+        try ctx.makeDir("outer");
+        try ctx.dir.symLink(ctx.io, "../real", "outer/link", .{ .is_directory = true });
+        const nested = try ctx.pi(&.{ "--migrate-session", "outer/link/deep/linked.jsonl", "--in-place", "blocked.bak", "--expect-sha256", &changed_hash }, .{ .mock = false, .success = false });
+        try has(nested.stderr, "InvalidMigrationPath");
+        try eql(changed, try ctx.read("real/deep/linked.jsonl"));
+        try expect(!(try ctx.exists("real/deep/blocked.bak")));
+        try ctx.dir.symLink(ctx.io, "changed.jsonl", "link.jsonl", .{});
+        const direct = try ctx.pi(&.{ "--migrate-session", "link.jsonl", "--in-place", "source-link.bak", "--expect-sha256", &changed_hash }, .{ .mock = false, .success = false });
+        try has(direct.stderr, "ExpectedMigrationFile");
+        try eql(changed, try ctx.read("changed.jsonl"));
+        try expect(!(try ctx.exists("source-link.bak")));
+    }
     try expect(!(try ctx.exists("sessions")));
 }
 

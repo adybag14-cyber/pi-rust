@@ -26,7 +26,7 @@ const cases = [_]Entry{
     named(@import("provider_cases.zig").cases) ++
     named(@import("session_cases.zig").cases) ++
     named(@import("contract_cli_cases.zig").cases) ++
-    named(@import("tree_cases.zig").cases) ++ named(@import("prompt_cases.zig").cases) ++
+    named(@import("tree_cases.zig").cases) ++ named(@import("branch_summary_cases.zig").cases) ++ named(@import("prompt_cases.zig").cases) ++
     named(@import("tool_cases.zig").cases) ++ named(@import("wire_cases.zig").cases) ++ named(@import("compact_cases.zig").cases) ++
     named(@import("policy_cases.zig").cases) ++ named(@import("archive_cases.zig").cases) ++ named(@import("profile_cases.zig").cases) ++ named(@import("search_cases.zig").cases) ++ named(@import("edit_cases.zig").cases) ++ named(@import("read_cases.zig").cases) ++ named(@import("stats_cases.zig").cases) ++ named(@import("export_cases.zig").cases) ++ named(@import("persist_cases.zig").cases) ++ named(@import("stream_cases.zig").cases) ++ named(@import("live_cases.zig").cases) ++ named(@import("rpc_turn_cases.zig").cases) ++ named(@import("model_cases.zig").cases) ++ named(@import("output_cases.zig").cases) ++ named(@import("history_cases.zig").cases) ++ named(@import("mcp_cases.zig").cases) ++ named(@import("custom_cases.zig").cases) ++ named(@import("selector_cases.zig").cases) ++ named(@import("skill_cases.zig").cases) ++ named(@import("catalog_cases.zig").cases) ++ named(@import("wire_stream_cases.zig").cases) ++ named(@import("retries_cases.zig").cases);
 
@@ -49,6 +49,8 @@ fn start(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const io = init.io;
     const raw = try init.minimal.args.toSlice(a);
+    if (raw.len == 10 and Case.eql(raw[8], "--fixture-tree-summary-host"))
+        return @import("branch_summary_cases.zig").host(init, raw);
     if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
         if (raw.len > 4 and Case.eql(raw[1], "--fixture-pty-job-owner"))
             return @import("posix_pty.zig").ownedJobSupervisor(a, io, raw[2..]);

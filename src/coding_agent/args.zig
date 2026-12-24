@@ -71,6 +71,8 @@ pub const Args = struct {
     unprojected_entry: ?[]const u8 = null,
     migrate_source: ?[]const u8 = null,
     migrate_output: ?[]const u8 = null,
+    migrate_backup: ?[]const u8 = null,
+    migrate_expected_sha256: ?[32]u8 = null,
     convert_tree: bool = false,
     no_skills: bool = false,
     skills: std.ArrayList([]const u8) = .empty,
@@ -172,10 +174,17 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Args {
     // forms never fall through to a provider, RPC, or interactive prompt.
     if (i < raw_args.len and std.mem.eql(u8, raw_args[i], "--migrate-session")) {
         const args = raw_args[i + 1 ..];
-        if (args.len != 1 and args.len != 3) return error.ExpectedMigrationArguments;
+        if (args.len != 1 and args.len != 3 and args.len != 5) return error.ExpectedMigrationArguments;
         if (args[0].len == 0 or std.mem.startsWith(u8, args[0], "-")) return error.ExpectedMigrationArguments;
         result.migrate_source = args[0];
-        if (args.len == 3) {
+        if (args.len == 5) {
+            if (!std.mem.eql(u8, args[1], "--in-place") or args[2].len == 0 or args[2][0] == '-' or
+                !std.mem.eql(u8, args[3], "--expect-sha256") or args[4].len != 64) return error.ExpectedMigrationArguments;
+            var digest: [32]u8 = undefined;
+            _ = std.fmt.hexToBytes(&digest, args[4]) catch return error.ExpectedMigrationArguments;
+            result.migrate_backup = args[2];
+            result.migrate_expected_sha256 = digest;
+        } else if (args.len == 3) {
             if (std.mem.eql(u8, args[1], "--mode")) {
                 if (!std.mem.eql(u8, args[2], "json")) return error.ExpectedMigrationArguments;
                 result.mode = .json;
@@ -812,6 +821,8 @@ pub fn printHelp(writer: anytype) !void {
         \\  --convert-tree IN OUT      Convert ALL message branches: native <-> Pi JSONL
         \\  --migrate-session IN [--write NEW | --mode json]
         \\                            Validate Pi JSONL, report validation as JSON, or create a new v3 file
+        \\  --migrate-session IN --in-place BACKUP.bak --expect-sha256 HEX
+        \\                            Upgrade a named private legacy file, retaining a verified new sibling backup
         \\  --export IN [OUT]          Local HTML (default) or Pi v3 (.jsonl)
         \\  -p MSG --export OUT.html   Run a prompt, then export the result
         \\  --session IN --export OUT  Also supports the native spelling
@@ -886,6 +897,25 @@ test "standalone migration JSON validation rejects mixed or write forms" {
     try std.testing.expectError(error.ExpectedMigrationArguments, parseArgs(a, &.{ "pi", "--migrate-session", "archive.jsonl", "--mode", "rpc" }));
     try std.testing.expectError(error.ExpectedMigrationArguments, parseArgs(a, &.{ "pi", "--migrate-session", "archive.jsonl", "--mode", "json", "--write", "copy.jsonl" }));
     try std.testing.expectError(error.ExpectedMigrationArguments, parseArgs(a, &.{ "pi", "--migrate-session", "archive.jsonl", "--mode" }));
+}
+
+test "standalone in-place migration requires explicit backup and full expected digest" {
+    const t = std.testing;
+    const hash = "0123456789ABCDEF" ** 4;
+    const parsed = try parseArgs(t.allocator, &.{ "pi", "--migrate-session", "archive.jsonl", "--in-place", "archive.bak", "--expect-sha256", hash });
+    try t.expectEqual(Mode.text, parsed.mode);
+    try t.expectEqualStrings("archive.jsonl", parsed.migrate_source.?);
+    try t.expectEqualStrings("archive.bak", parsed.migrate_backup.?);
+    try t.expectEqualSlices(u8, &([_]u8{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef } ** 4), &parsed.migrate_expected_sha256.?);
+    try t.expect(parsed.migrate_output == null and parsed.messages.items.len == 0);
+    for ([_][]const []const u8{
+        &.{ "pi", "--migrate-session", "archive.jsonl", "--in-place", "archive.bak" },
+        &.{ "pi", "--migrate-session", "archive.jsonl", "--in-place", "--write", "--expect-sha256", hash },
+        &.{ "pi", "--migrate-session", "archive.jsonl", "--in-place", "archive.bak", "--expect-sha256", "00" },
+        &.{ "pi", "--migrate-session", "archive.jsonl", "--in-place", "archive.bak", "--expect-sha256", "z" ** 64 },
+        &.{ "pi", "--migrate-session", "archive.jsonl", "--write", "archive.jsonl", "--expect-sha256", hash },
+        &.{ "pi", "--migrate-session", "archive.jsonl", "--in-place", "archive.bak", "--expect-sha256", hash, "--mode", "json" },
+    }) |argv| try t.expectError(error.ExpectedMigrationArguments, parseArgs(t.allocator, argv));
 }
 
 test "plain saved session listing refuses an explicit session name without affecting title routes" {

@@ -3530,6 +3530,204 @@ test "typed registered Markdown probes and opens each exact declared member once
     try Probe.expect(.{ 0, 0, 0, 0, 0, 0 }, .{ 0, 0, 0, 0, 0, 0 });
 }
 
+test "held force restoration preserves manifest first winner and final exclusion prevents earlier probes" {
+    const t = std.testing;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const root = "work/.pi/collision-bundle";
+    const first_prompt = "winner-first/review.md";
+    const later_prompt = "winner-later/review.md";
+    const first_skill = "winner-first/shared-skill.md";
+    const later_skill = "winner-later/shared-skill.md";
+    const Fixture = struct {
+        fn write(dir: Io.Dir, sub_path: []const u8, bytes: []const u8) !void {
+            try dir.createDirPath(t.io, std.fs.path.dirname(sub_path) orelse return error.TestUnexpectedResult);
+            try dir.writeFile(t.io, .{ .sub_path = sub_path, .data = bytes });
+        }
+
+        fn policy(alloc: Allocator, dir: Io.Dir, skills_list: []const []const u8, prompts_list: []const []const u8) !void {
+            const raw = try std.json.Stringify.valueAlloc(alloc, .{
+                .packages = [_]struct { source: []const u8, skills: []const []const u8, prompts: []const []const u8 }{.{
+                    .source = "./collision-bundle",
+                    .skills = skills_list,
+                    .prompts = prompts_list,
+                }},
+            }, .{});
+            try write(dir, "work/.pi/settings.json", raw);
+        }
+
+        fn expectWinner(alloc: Allocator, snapshot: *const Snapshot, parent: []const u8, prompt_description: []const u8, prompt_body: []const u8, skill_body: []const u8) !void {
+            try t.expectEqual(@as(usize, 2), snapshot.commands.len);
+            try t.expectEqual(@as(usize, 1), snapshot.found.len);
+            for (snapshot.commands) |command| {
+                try t.expectEqualStrings("project", command.sourceInfo.scope);
+                try t.expectEqualStrings("package", command.sourceInfo.origin);
+                try t.expectEqualStrings(parent, std.fs.path.dirname(command.sourceInfo.path) orelse return error.TestUnexpectedResult);
+                if (eq(command.name, "review")) try t.expectEqualStrings(prompt_description, command.description);
+            }
+            const prompt = (try snapshot.expand(alloc, "/review", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expectEqualStrings(prompt_body, prompt);
+            const skill = (try snapshot.expand(alloc, "/skill:shared-review", "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expect(std.mem.indexOf(u8, skill, skill_body) != null);
+        }
+    };
+
+    const Probe = struct {
+        const Side = enum { first, later, unbound };
+        threadlocal var first_dir: []const u8 = "";
+        threadlocal var later_dir: []const u8 = "";
+        threadlocal var deny_first = false;
+        threadlocal var stats: [3]usize = .{ 0, 0, 0 };
+        threadlocal var opens: [3]usize = .{ 0, 0, 0 };
+
+        fn begin(deny: bool) void {
+            deny_first = deny;
+            stats = .{ 0, 0, 0 };
+            opens = .{ 0, 0, 0 };
+        }
+
+        fn classify(dir: Io.Dir, path: []const u8) ?Side {
+            const leaf = std.fs.path.basename(path);
+            if (eq(leaf, "winner-first")) return .first;
+            if (eq(leaf, "winner-later")) return .later;
+            if (!eq(leaf, "review.md") and !eq(leaf, "shared-skill.md")) return null;
+            var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+            const directory = from_path: {
+                if (std.fs.path.isAbsolute(path)) break :from_path std.fs.path.dirname(path) orelse return .unbound;
+                if (dir.handle == Io.Dir.cwd().handle or !eq(leaf, path)) return .unbound;
+                const used = dir.realPath(t.io, &buffer) catch return .unbound;
+                break :from_path buffer[0..used];
+            };
+            if (eq(directory, first_dir)) return .first;
+            if (eq(directory, later_dir)) return .later;
+            return .unbound;
+        }
+
+        fn refused(which: Side) bool {
+            return which == .unbound or (which == .first and deny_first);
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (classify(dir, path)) |which| {
+                stats[@intFromEnum(which)] += 1;
+                if (refused(which)) return error.AccessDenied;
+            }
+            return t.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (classify(dir, path)) |which| {
+                opens[@intFromEnum(which)] += 1;
+                if (refused(which)) return error.AccessDenied;
+            }
+            return t.io.vtable.dirOpenDir(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (classify(dir, path)) |which| {
+                opens[@intFromEnum(which)] += 1;
+                if (refused(which)) return error.AccessDenied;
+            }
+            var file = try t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+            // Counted native no-follow opens retain their actual mode even
+            // though this test decorator changes the open vtable identity.
+            const target = @import("builtin");
+            if (comptime target.os.tag == .windows and std.mem.eql(u8, target.zig_version_string, "0.16.0")) {
+                const native = Io.Threaded.global_single_threaded.io().vtable;
+                const leaf = std.fs.path.basename(path);
+                if ((eq(leaf, "package.json") or eq(leaf, "review.md") or eq(leaf, "shared-skill.md")) and
+                    opts.mode == .read_only and !opts.allow_directory and !opts.follow_symlinks and
+                    t.io.vtable.dirOpenFile == native.dirOpenFile and t.io.vtable.fileReadPositional == native.fileReadPositional)
+                    file.flags.nonblocking = true;
+            }
+            return file;
+        }
+    };
+
+    const manifest = root ++ "/package.json";
+    try Fixture.write(tmp.dir, manifest, "{\"name\":\"collision-fixture\",\"pi\":{\"skills\":[\"" ++ first_skill ++ "\",\"" ++ later_skill ++ "\"],\"prompts\":[\"" ++ first_prompt ++ "\",\"" ++ later_prompt ++ "\"]}}");
+    try Fixture.write(tmp.dir, root ++ "/" ++ first_prompt, "---\ndescription: First manifest prompt\n---\nfirst fictional review");
+    try Fixture.write(tmp.dir, root ++ "/" ++ later_prompt, "---\ndescription: Later manifest prompt\n---\nlater fictional review");
+    try Fixture.write(tmp.dir, root ++ "/" ++ first_skill, "---\nname: shared-review\n---\nfirst fictional skill");
+    try Fixture.write(tmp.dir, root ++ "/" ++ later_skill, "---\nname: shared-review\n---\nlater fictional skill");
+    try tmp.dir.createDirPath(plain, "profile");
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const pkg_root = try tmp.dir.realPathFileAlloc(plain, root, a);
+    const registration: packages.Package = .{ .name = "collision-fixture", .path = pkg_root };
+    const registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{registration}, .{ .emit_null_optional_fields = false });
+    try Fixture.write(tmp.dir, "work/.pi/packages.json", registry);
+
+    Probe.first_dir = try tmp.dir.realPathFileAlloc(plain, root ++ "/winner-first", a);
+    Probe.later_dir = try tmp.dir.realPathFileAlloc(plain, root ++ "/winner-later", a);
+    defer {
+        Probe.first_dir = "";
+        Probe.later_dir = "";
+        Probe.begin(false);
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenDir = Probe.openDir;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    const opts: Options = .{
+        .trusted = true,
+        .project_package_member_filters = true,
+        .no_context_files = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "fictional first-winner collision",
+    };
+
+    // The policy's restored earlier positive is appended after the
+    // unaffected later member. Manifest traversal still determines the
+    // first same-name skill and prompt, not that selection array order.
+    for ([_]struct { skills_list: []const []const u8, prompts_list: []const []const u8 }{
+        .{ .skills_list = &.{ first_skill, later_skill, "!" ++ first_skill, "+" ++ first_skill }, .prompts_list = &.{ first_prompt, later_prompt, "!" ++ first_prompt, "+" ++ first_prompt } },
+        .{ .skills_list = &.{ "+" ++ first_skill, first_skill, "!" ++ first_skill, later_skill }, .prompts_list = &.{ "+" ++ first_prompt, first_prompt, "!" ++ first_prompt, later_prompt } },
+    }) |setting| {
+        try Fixture.policy(a, tmp.dir, setting.skills_list, setting.prompts_list);
+        Probe.begin(false);
+        var restored = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+        defer restored.deinit();
+        try Fixture.expectWinner(a, &restored, Probe.first_dir, "First manifest prompt", "first fictional review", "first fictional skill");
+        try t.expect(Probe.stats[0] > 0 and Probe.stats[1] > 0 and Probe.opens[0] > 0 and Probe.opens[1] > 0);
+        try t.expectEqual(@as(usize, 0), Probe.stats[2] + Probe.opens[2]);
+    }
+
+    // Reverse the manifest itself without changing the valid restoration.
+    // The later-named directory now really is first in the declaration.
+    try Fixture.write(tmp.dir, manifest, "{\"name\":\"collision-fixture\",\"pi\":{\"skills\":[\"" ++ later_skill ++ "\",\"" ++ first_skill ++ "\"],\"prompts\":[\"" ++ later_prompt ++ "\",\"" ++ first_prompt ++ "\"]}}");
+    Probe.begin(false);
+    {
+        var reordered = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+        defer reordered.deinit();
+        try Fixture.expectWinner(a, &reordered, Probe.later_dir, "Later manifest prompt", "later fictional review", "later fictional skill");
+        try t.expectEqual(@as(usize, 0), Probe.stats[2] + Probe.opens[2]);
+    }
+    try Fixture.write(tmp.dir, manifest, "{\"name\":\"collision-fixture\",\"pi\":{\"skills\":[\"" ++ first_skill ++ "\",\"" ++ later_skill ++ "\"],\"prompts\":[\"" ++ first_prompt ++ "\",\"" ++ later_prompt ++ "\"]}}");
+
+    // Use a separate valid force-exclusion list: no mixed-negative
+    // contradiction is introduced. '+' cannot override final '-', so the
+    // competing earlier declarations cannot even cause a member/parent probe.
+    for ([_]struct { skills_list: []const []const u8, prompts_list: []const []const u8 }{
+        .{ .skills_list = &.{ first_skill, later_skill, "+" ++ first_skill, "-" ++ first_skill }, .prompts_list = &.{ first_prompt, later_prompt, "+" ++ first_prompt, "-" ++ first_prompt } },
+        .{ .skills_list = &.{ "-" ++ first_skill, "+" ++ first_skill, first_skill, later_skill }, .prompts_list = &.{ "-" ++ first_prompt, "+" ++ first_prompt, first_prompt, later_prompt } },
+    }) |setting| {
+        try Fixture.policy(a, tmp.dir, setting.skills_list, setting.prompts_list);
+        Probe.begin(true);
+        var excluded = try Snapshot.load(t.allocator, io, cwd, profile, opts);
+        defer excluded.deinit();
+        try Fixture.expectWinner(a, &excluded, Probe.later_dir, "Later manifest prompt", "later fictional review", "later fictional skill");
+        try t.expectEqual(@as(usize, 0), Probe.stats[0] + Probe.opens[0] + Probe.stats[2] + Probe.opens[2]);
+        try t.expect(Probe.stats[1] > 0 and Probe.opens[1] > 0);
+    }
+    try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, "work/.pi/packages.json", a, .limited(4096)));
+}
 test "trusted autoload-false package delta only subtracts retained typed personal Markdown before probes" {
     const t = std.testing;
     const plain = t.io;

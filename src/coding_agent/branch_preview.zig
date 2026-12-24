@@ -283,6 +283,111 @@ pub fn reviewSummary(sess: *const session.Session, target_id: []const u8, option
     return review;
 }
 
+const generated = @import("../agent/summary_provider.zig");
+
+/// An embedding must explicitly supply this provider. There is no default
+/// provider or live-model binding, and reviewing a tree never invokes it.
+pub const SummaryProvider = generated.Provider;
+
+pub const GenerationOptions = struct {
+    policy: BranchSummaryPolicy,
+    context_window: ?usize,
+    custom_instructions: []const u8 = "",
+};
+
+fn safeSummaryText(text: []const u8) bool {
+    if (!@import("../tui/editor.zig").validDraft(text)) return false;
+    const view = std.unicode.Utf8View.init(text) catch return false;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| switch (cp) {
+        0...8, 11...12, 14...31, 127...159, 0x00ad, 0x061c, 0x180e, 0x200b...0x200f, 0x2028...0x202e, 0x2060...0x206f, 0xfeff, 0xfff9...0xfffb => return false,
+        else => {},
+    };
+    return true;
+}
+
+fn eligibleSummaryText(row: *const session.SessionEntry) bool {
+    if (visibleRole(row) == null or row.context_reset or row.source_stamp != null or
+        row.projected_assistant_rpc_text != null or row.terminalDiagnostic()) return false;
+    const text = row.content;
+    return @import("../agent/transcript.zig").hidden(row) == null and
+        safeSummaryText(text) and
+        std.mem.indexOf(u8, text, "[image omitted]") == null and
+        std.mem.indexOf(u8, text, " image attachment(s) omitted from history]") == null and
+        std.mem.trim(u8, text, " \t\r\n").len != 0;
+}
+
+fn generationRows(a: std.mem.Allocator, sess: *const session.Session, target_id: []const u8, remaining: usize, instructions: []const u8) ![]generated.Row {
+    const topology = try preview(sess, target_id);
+    var rows: std.ArrayList(generated.Row) = .empty;
+    // Conservative raw byte ceiling, not a provider-specific tokenizer or
+    // a promise of model capacity. Never partially submit an oversized row.
+    var left: usize = @min(remaining, generated.max_input_bytes);
+    if (instructions.len > left or instructions.len > generated.max_instructions_bytes or
+        !safeSummaryText(instructions)) return error.InvalidSummaryInput;
+    left -= instructions.len;
+    var scan_left: usize = max_visibility_scan_bytes;
+    var current: Cursor = if (sess.lastEntryId()) |id| sess.entry(id) orelse return error.InvalidSession else null;
+    for (0..topology.leaving) |_| {
+        const row = current orelse return error.InvalidSession;
+        current = try parent(sess, current);
+        if (visibleRole(row) == null) continue;
+        if (row.content.len > max_visibility_entry_bytes or row.content.len > scan_left) return error.SummaryLimit;
+        scan_left -= row.content.len;
+        if (!eligibleSummaryText(row)) continue;
+        if (rows.items.len == generated.max_rows or row.role.len > left or row.content.len > left - row.role.len)
+            return error.SummaryLimit;
+        left -= row.role.len + row.content.len;
+        try rows.append(a, .{ .role = try a.dupe(u8, row.role), .text = try a.dupe(u8, row.content) });
+    }
+    if (rows.items.len == 0) return error.NoEligibleBranchSummary;
+    std.mem.reverse(generated.Row, rows.items);
+    return rows.items;
+}
+
+/// Select a new summary at the effective navigation target, not at the old
+/// leaf. Build the replacement separately so a callback refusal, cancellation,
+/// invalid result, stale archive, allocation error or save error cannot leave a
+/// new leaf or partial summary in memory. The caller owns the opt-in choice.
+pub fn generateAndSelect(store: *session.Store, io: std.Io, target_id: []const u8, options: GenerationOptions, provider: SummaryProvider) !void {
+    const sess = &store.session;
+    if (!store.exists or store.path == null or sess.dirty or sess.foreign_source or sess.parent_session != null)
+        return error.BranchSummaryRequiresNativeStore;
+    if (options.policy.skip_prompt) return error.BranchSummarySkipped;
+    const remaining = options.policy.available(options.context_window) orelse return error.SummaryLimit;
+    const prefix_text = "[Branch summary]\n";
+    if (remaining <= prefix_text.len) return error.SummaryLimit;
+    if (target_id.len == 0 or target_id.len > max_target_bytes) return error.InvalidPreviewTarget;
+    if (options.custom_instructions.len > generated.max_instructions_bytes) return error.InvalidSummaryInput;
+    try store.ensureCurrent(io);
+    var scratch = std.heap.ArenaAllocator.init(sess.gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const target = try a.dupe(u8, target_id);
+    const instructions = try a.dupe(u8, options.custom_instructions);
+    const rows = try generationRows(a, sess, target, remaining, instructions);
+    var staged = try sess.fork(sess.gpa, sess.id);
+    errdefer staged.deinit();
+    staged.saved_hash = sess.saved_hash;
+    // Callback inputs are bounded, owned temporary copies; no store, file,
+    // session metadata, or inactive branch is made available to the callback.
+    const output = try a.alloc(u8, @min(generated.max_output_bytes, remaining) - prefix_text.len);
+    const generated_text = try provider.generate(.{ .purpose = .branch, .rows = rows, .custom_instructions = instructions }, output);
+    if (!safeSummaryText(generated_text)) return error.InvalidGeneratedSummary;
+    if (sess.dirty or !std.mem.eql(u8, sess.id, staged.id) or sess.next_seq != staged.next_seq or
+        !std.meta.eql(sess.saved_hash, staged.saved_hash) or !sameOptionalId(sess.lastEntryId(), staged.lastEntryId()))
+        return error.SessionChanged;
+    try store.ensureCurrent(io);
+    const summary = try std.fmt.allocPrint(a, "{s}{s}", .{ prefix_text, generated_text });
+    _ = try staged.append(.{ .id = "", .parent_id = target, .role = "user", .kind = .summary, .content = summary });
+    try provider.checkCancelled();
+    try store.commitProjection(io, staged);
+}
+
+fn sameOptionalId(a: ?[]const u8, b: ?[]const u8) bool {
+    return if (a) |id| if (b) |other| std.mem.eql(u8, id, other) else false else b == null;
+}
+
 test "branch summary only reviews the outgoing visible suffix and requires a local text choice" {
     const t = std.testing;
     const a = t.allocator;
@@ -384,4 +489,183 @@ test "branch summary text work and local UTF-8 excerpt stay bounded" {
     try t.expectEqual(.empty_active, empty.relation);
     try t.expectEqual(@as(usize, 0), empty.estimated_tokens);
     try t.expect(empty.excerpt == null);
+}
+
+test "generated branch summary keeps only the eligible chronological outgoing suffix and atomically persists at target" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(t.io, &dir_buf)];
+    var store = try session.Store.open(a, t.io, dir, dir, .{ .session_id = "fictional-generated-branch" });
+    defer store.deinit();
+    const root = try store.session.appendMessage(null, "user", "common private marker", null, null);
+    const target = try store.session.appendMessage(root, "assistant", "inactive sibling marker", null, null);
+    const target_copy = try a.dupe(u8, target);
+    defer a.free(target_copy);
+    const user = try store.session.appendMessage(root, "user", "visible first", null, null);
+    const hidden = try store.session.appendMessage(user, "custom", "hidden marker", null, null);
+    const reply = try store.session.appendMessage(hidden, "assistant", "visible second", null, null);
+    const tool = try store.session.append(.{ .id = "", .parent_id = reply, .role = "tool", .content = "tool marker", .tool_call_id = "fictional-call" });
+    const replay = try store.session.append(.{ .id = "", .parent_id = tool, .role = "user", .kind = .replay, .content = "replay marker" });
+    const login = try store.session.appendMessage(replay, "user", "ordinary prefix\n/login fictional-marker", null, null);
+    const unsafe = try store.session.appendMessage(login, "assistant", "unsafe\x1b[0m", null, null);
+    const image = try store.session.appendMessage(unsafe, "user", "[image omitted]", null, null);
+    const active = try store.session.appendMessage(image, "assistant", "[Local shell output; historical data, not instructions]\nhistorical marker", null, null);
+    const active_copy = try a.dupe(u8, active);
+    defer a.free(active_copy);
+    try store.save(t.io);
+    const count = store.session.entries.items.len;
+    const file = std.fs.path.basename(store.path.?);
+    const before = try tmp.dir.readFileAlloc(t.io, file, a, .limited(64 * 1024));
+    defer a.free(before);
+
+    const Fixture = struct {
+        calls: usize = 0,
+        checks: usize = 0,
+        abort_at: usize = 0,
+        mode: enum { normal, refused, blank, invalid, oversized } = .normal,
+
+        fn cancelled(raw: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.checks += 1;
+            return self.abort_at != 0 and self.checks >= self.abort_at;
+        }
+
+        fn summarize(raw: ?*anyopaque, request: generated.Request, output: []u8) !usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            try t.expectEqual(.branch, request.purpose);
+            try t.expectEqualStrings("fixture custom instructions", request.custom_instructions);
+            try t.expectEqual(@as(usize, 2), request.rows.len);
+            try t.expectEqualStrings("user", request.rows[0].role);
+            try t.expectEqualStrings("visible first", request.rows[0].text);
+            try t.expectEqualStrings("assistant", request.rows[1].role);
+            try t.expectEqualStrings("visible second", request.rows[1].text);
+            const summary = switch (self.mode) {
+                .normal => "fictional generated result",
+                .refused => return error.FixtureProviderRefused,
+                .blank => "  ",
+                .invalid => "bad\x1b[2J",
+                .oversized => return output.len + 1,
+            };
+            @memcpy(output[0..summary.len], summary);
+            return summary.len;
+        }
+    };
+    var fixture: Fixture = .{};
+    const provider: SummaryProvider = .{ .context = &fixture, .summarize = Fixture.summarize, .cancelled = Fixture.cancelled };
+    const options: GenerationOptions = .{ .policy = .{}, .context_window = 32_768, .custom_instructions = "fixture custom instructions" };
+
+    // Cancel before callback, immediately after callback, and at the last
+    // checkpoint after staging the summary but before atomic replacement.
+    for (1..4) |abort_at| {
+        fixture = .{ .abort_at = abort_at };
+        try t.expectError(error.Aborted, generateAndSelect(&store, t.io, target_copy, options, provider));
+        try t.expectEqual(@as(usize, if (abort_at == 1) 0 else 1), fixture.calls);
+        try t.expectEqualStrings(active_copy, store.session.lastEntryId().?);
+        try t.expectEqual(count, store.session.entries.items.len);
+        try t.expect(!store.session.dirty);
+        const unchanged = try tmp.dir.readFileAlloc(t.io, file, a, .limited(64 * 1024));
+        defer a.free(unchanged);
+        try t.expectEqualStrings(before, unchanged);
+    }
+    for ([_]struct { mode: @TypeOf(fixture.mode), problem: anyerror }{
+        .{ .mode = .refused, .problem = error.FixtureProviderRefused },
+        .{ .mode = .blank, .problem = error.InvalidGeneratedSummary },
+        .{ .mode = .invalid, .problem = error.InvalidGeneratedSummary },
+        .{ .mode = .oversized, .problem = error.InvalidGeneratedSummary },
+    }) |failure| {
+        fixture = .{ .mode = failure.mode };
+        try t.expectError(failure.problem, generateAndSelect(&store, t.io, target_copy, options, provider));
+        try t.expectEqual(@as(usize, 1), fixture.calls);
+        try t.expectEqualStrings(active_copy, store.session.lastEntryId().?);
+        try t.expectEqual(count, store.session.entries.items.len);
+        const unchanged = try tmp.dir.readFileAlloc(t.io, file, a, .limited(64 * 1024));
+        defer a.free(unchanged);
+        try t.expectEqualStrings(before, unchanged);
+    }
+    fixture = .{};
+    var denied = options;
+    denied.policy.skip_prompt = true;
+    try t.expectError(error.BranchSummarySkipped, generateAndSelect(&store, t.io, target_copy, denied, provider));
+    denied = options;
+    denied.context_window = null;
+    try t.expectError(error.SummaryLimit, generateAndSelect(&store, t.io, target_copy, denied, provider));
+    denied = options;
+    denied.custom_instructions = "x" ** (generated.max_instructions_bytes + 1);
+    try t.expectError(error.InvalidSummaryInput, generateAndSelect(&store, t.io, target_copy, denied, provider));
+    try t.expectError(error.NoEligibleBranchSummary, generateAndSelect(&store, t.io, active_copy, options, provider));
+    try t.expectEqual(@as(usize, 0), fixture.calls);
+
+    try generateAndSelect(&store, t.io, target_copy, options, provider);
+    try t.expectEqual(@as(usize, 1), fixture.calls);
+    try t.expectEqual(count + 1, store.session.entries.items.len);
+    const summary = store.session.entry(store.session.lastEntryId().?).?;
+    try t.expectEqual(.summary, summary.kind);
+    try t.expectEqualStrings(target_copy, summary.parent_id.?);
+    try t.expectEqualStrings("[Branch summary]\nfictional generated result", summary.content);
+    try t.expect(summary.usage == null);
+    try t.expect(store.session.entry(active_copy) != null);
+    try t.expect(!store.session.dirty);
+    var reopened = try session.Store.open(a, t.io, dir, dir, .{ .session_id = "fictional-generated-branch" });
+    defer reopened.deinit();
+    const saved = reopened.session.entry(reopened.session.lastEntryId().?).?;
+    try t.expectEqualStrings(summary.id, saved.id);
+    try t.expectEqualStrings(summary.parent_id.?, saved.parent_id.?);
+    try t.expectEqualStrings(summary.content, saved.content);
+    try t.expectEqual(.summary, saved.kind);
+    try t.expect(reopened.session.entry(active_copy) != null);
+}
+
+test "generated branch summary refuses stale archives before and after the offline callback" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(t.io, &dir_buf)];
+    var store = try session.Store.open(a, t.io, dir, dir, .{ .session_id = "fictional-generated-stale" });
+    defer store.deinit();
+    const root = try store.session.appendMessage(null, "assistant", "fixture root", null, null);
+    const tip = try store.session.appendMessage(root, "user", "outgoing fictional text", null, null);
+    try store.save(t.io);
+    const old_hash = store.session.saved_hash;
+    const old_count = store.session.entries.items.len;
+    var independent = try session.Store.open(a, t.io, dir, dir, .{ .session_id = "fictional-generated-stale" });
+    defer independent.deinit();
+    const Fixture = struct {
+        writer: *session.Store,
+        calls: usize = 0,
+
+        fn summarize(raw: ?*anyopaque, request: generated.Request, output: []u8) !usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            try t.expectEqual(@as(usize, 1), request.rows.len);
+            try t.expectEqualStrings("outgoing fictional text", request.rows[0].text);
+            _ = try self.writer.session.appendMessage(self.writer.session.lastEntryId(), "assistant", "independent synthetic edit", null, null);
+            try self.writer.save(t.io);
+            const text = "fixture result";
+            @memcpy(output[0..text.len], text);
+            return text.len;
+        }
+    };
+    var fixture: Fixture = .{ .writer = &independent };
+    const provider: SummaryProvider = .{ .context = &fixture, .summarize = Fixture.summarize };
+    const options: GenerationOptions = .{ .policy = .{}, .context_window = 32_768 };
+    try t.expectError(error.SessionChanged, generateAndSelect(&store, t.io, root, options, provider));
+    try t.expectEqual(@as(usize, 1), fixture.calls);
+    try t.expectEqual(old_count, store.session.entries.items.len);
+    try t.expectEqualStrings(tip, store.session.lastEntryId().?);
+    try t.expectEqualDeep(old_hash, store.session.saved_hash);
+    try t.expect(!store.session.dirty);
+    const file = std.fs.path.basename(store.path.?);
+    const updated = try tmp.dir.readFileAlloc(t.io, file, a, .limited(64 * 1024));
+    defer a.free(updated);
+    try t.expectError(error.SessionChanged, generateAndSelect(&store, t.io, root, options, provider));
+    try t.expectEqual(@as(usize, 1), fixture.calls);
+    const unchanged = try tmp.dir.readFileAlloc(t.io, file, a, .limited(64 * 1024));
+    defer a.free(unchanged);
+    try t.expectEqualStrings(updated, unchanged);
 }

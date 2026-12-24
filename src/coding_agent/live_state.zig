@@ -4238,3 +4238,479 @@ test "foreground reload skips only wholly denied configured Markdown directory e
     try t.expectEqual(@as(usize, 2), snapshot.commands.len);
     try t.expect((try snapshot.expand(a, "/kept", "offline", "fixture")) == null);
 }
+
+test "held registered package identity aliases keep startup and reload within the selected rows" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const packages = @import("packages.zig");
+
+    const Fixture = struct {
+        fn write(dir: Io.Dir, path: []const u8, bytes: []const u8) !void {
+            try dir.createDirPath(t.io, std.fs.path.dirname(path) orelse return error.TestUnexpectedResult);
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = bytes });
+        }
+
+        fn record(alloc: std.mem.Allocator, source: []const u8, member: []const u8) ![]const u8 {
+            return std.json.Stringify.valueAlloc(alloc, .{
+                .source = source,
+                .prompts = [_][]const u8{member},
+                .skills = [_][]const u8{},
+            }, .{});
+        }
+
+        fn plainSource(alloc: std.mem.Allocator, source: []const u8) ![]const u8 {
+            return std.json.Stringify.valueAlloc(alloc, source, .{});
+        }
+
+        fn writePolicy(alloc: std.mem.Allocator, dir: Io.Dir, entries: []const []const u8) !void {
+            const contents = try std.mem.join(alloc, ",", entries);
+            const raw = try std.fmt.allocPrint(alloc, "{{\"packages\":[{s}]}}", .{contents});
+            try write(dir, "work/.pi/settings.json", raw);
+        }
+
+        fn expectBody(alloc: std.mem.Allocator, snapshot: *const resources.Snapshot, command: []const u8, name: []const u8, body: []const u8) !void {
+            try t.expectEqual(@as(usize, 1), snapshot.commands.len);
+            try t.expectEqualStrings(command, snapshot.commands[0].name);
+            try t.expectEqualStrings("project", snapshot.commands[0].sourceInfo.scope);
+            try t.expectEqualStrings(name, snapshot.commands[0].sourceInfo.source);
+            const slash = try std.fmt.allocPrint(alloc, "/{s}", .{command});
+            const expanded = (try snapshot.expand(alloc, slash, "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expectEqualStrings(body, expanded);
+        }
+    };
+
+    const Probe = struct {
+        threadlocal var refuse_all = false;
+        threadlocal var denied: usize = 0;
+
+        fn refuses(path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            const refuse = std.mem.eql(u8, leaf, "unregistered-alias") or (refuse_all and
+                (std.mem.eql(u8, leaf, "alias-bundle") or std.mem.eql(u8, leaf, "package.json") or
+                    std.mem.eql(u8, leaf, "alias-first.md") or std.mem.eql(u8, leaf, "alias-second.md")));
+            if (refuse) denied += 1;
+            return refuse;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (refuses(path)) return error.AccessDenied;
+            return t.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (refuses(path)) return error.AccessDenied;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (refuses(path)) return error.AccessDenied;
+            var file = try t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+            // Preserve the pinned native no-follow mode after the probe
+            // decorator, without granting any additional member access.
+            const target = @import("builtin");
+            if (comptime target.os.tag == .windows and std.mem.eql(u8, target.zig_version_string, "0.16.0")) {
+                const native = Io.Threaded.global_single_threaded.io().vtable;
+                const leaf = std.fs.path.basename(path);
+                if ((std.mem.eql(u8, leaf, "package.json") or std.mem.eql(u8, leaf, "alias-first.md") or
+                    std.mem.eql(u8, leaf, "alias-second.md")) and
+                    opts.mode == .read_only and !opts.allow_directory and !opts.follow_symlinks and
+                    t.io.vtable.dirOpenFile == native.dirOpenFile and t.io.vtable.fileReadPositional == native.fileReadPositional)
+                    file.flags.nonblocking = true;
+            }
+            return file;
+        }
+    };
+
+    const held_root = "work/.pi/vendor/alias-bundle";
+    const legacy_root = "work/vendor/alias-bundle";
+    const unknown_root = "work/.pi/vendor/unregistered-alias";
+    const first = "prompts/alias-first.md";
+    const second = "prompts/alias-second.md";
+    try Fixture.write(tmp.dir, held_root ++ "/package.json", "{\"name\":\"held-alias-fixture\",\"pi\":{\"prompts\":[\"" ++ first ++ "\",\"" ++ second ++ "\"]}}");
+    try Fixture.write(tmp.dir, held_root ++ "/" ++ first, "Held fictional first.");
+    try Fixture.write(tmp.dir, held_root ++ "/" ++ second, "Held fictional second.");
+    try Fixture.write(tmp.dir, legacy_root ++ "/package.json", "{\"name\":\"legacy-alias-fixture\",\"pi\":{\"prompts\":[\"" ++ first ++ "\",\"" ++ second ++ "\"]}}");
+    try Fixture.write(tmp.dir, legacy_root ++ "/" ++ first, "Legacy fictional first.");
+    try Fixture.write(tmp.dir, legacy_root ++ "/" ++ second, "Legacy fictional second.");
+    try Fixture.write(tmp.dir, unknown_root ++ "/package.json", "Must never be opened.");
+    try tmp.dir.createDirPath(plain, "profile");
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const held = try tmp.dir.realPathFileAlloc(plain, held_root, a);
+    const legacy = try tmp.dir.realPathFileAlloc(plain, legacy_root, a);
+    const unknown = try tmp.dir.realPathFileAlloc(plain, unknown_root, a);
+    const held_row: packages.Package = .{ .name = "held-alias-fixture", .path = held };
+    const legacy_row: packages.Package = .{ .name = "legacy-alias-fixture", .path = legacy };
+    var disabled = legacy_row;
+    disabled.skills_enabled = false;
+    disabled.prompts_enabled = false;
+    const registry = "work/.pi/packages.json";
+    const held_bytes = try std.json.Stringify.valueAlloc(a, [_]packages.Package{held_row}, .{});
+    const legacy_bytes = try std.json.Stringify.valueAlloc(a, [_]packages.Package{legacy_row}, .{});
+    const both_bytes = try std.json.Stringify.valueAlloc(a, [_]packages.Package{ held_row, legacy_row }, .{});
+    const disabled_bytes = try std.json.Stringify.valueAlloc(a, [_]packages.Package{disabled}, .{});
+
+    try Fixture.write(tmp.dir, registry, held_bytes);
+    try Fixture.writePolicy(a, tmp.dir, &.{try Fixture.record(a, held, first)});
+    Probe.refuse_all = false;
+    Probe.denied = 0;
+    defer {
+        Probe.refuse_all = false;
+        Probe.denied = 0;
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenDir = Probe.openDir;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    const opts: resources.Options = .{
+        .trusted = true,
+        .project_package_member_filters = true,
+        .no_context_files = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "fictional registry alias fixture",
+    };
+    var snap = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+    defer snap.deinit();
+    try Fixture.expectBody(a, &snap, "alias-first", held_row.name, "Held fictional first.");
+    const source_path = try a.dupe(u8, snap.commands[0].sourceInfo.path);
+
+    var owned_system: ?[]u8 = try snap.systemPrompt(gpa, null);
+    defer if (owned_system) |bytes| gpa.free(bytes);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snap.context_prompt);
+    defer if (owned_context) |bytes| gpa.free(bytes);
+    var cfg = agent_loop.AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    var live = LiveState{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snap,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+    const nested = "vendor/alias-bundle";
+    const marked = "./" ++ nested;
+    const exact = try std.fmt.allocPrint(a, "path:{s}", .{held});
+    for ([_][]const u8{ nested, marked, exact, held }) |source| {
+        try Fixture.writePolicy(a, tmp.dir, &.{try Fixture.record(a, source, first)});
+        gpa.free(try applyReload(&live));
+        try Fixture.expectBody(a, &snap, "alias-first", held_row.name, "Held fictional first.");
+        try t.expectEqualStrings(source_path, snap.commands[0].sourceInfo.path);
+    }
+    for ([_][]const u8{ nested, held }) |source| {
+        try Fixture.writePolicy(a, tmp.dir, &.{try Fixture.plainSource(a, source)});
+        gpa.free(try applyReload(&live));
+        try t.expectEqual(@as(usize, 2), snap.commands.len);
+    }
+
+    // The relative key keeps its original legacy CWD fallback and never
+    // retargets or rewrites a registration.
+    try Fixture.write(tmp.dir, registry, legacy_bytes);
+    try Fixture.writePolicy(a, tmp.dir, &.{try Fixture.record(a, nested, second)});
+    gpa.free(try applyReload(&live));
+    try Fixture.expectBody(a, &snap, "alias-second", legacy_row.name, "Legacy fictional second.");
+    const last = .{ .commands = snap.commands.ptr, .system = cfg.system_prompt.ptr, .context = cfg.context_prompt.ptr };
+    try Fixture.write(tmp.dir, registry, both_bytes);
+    Probe.refuse_all = true;
+    try t.expectError(error.AmbiguousProjectPackageMemberSource, applyReload(&live));
+    try t.expectEqual(@as(usize, 0), Probe.denied);
+    try t.expect(snap.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context);
+
+    try Fixture.write(tmp.dir, registry, legacy_bytes);
+    const negatives = [_]struct { entries: []const []const u8, failure: anyerror }{
+        .{ .entries = &.{try Fixture.record(a, unknown, first)}, .failure = error.UnregisteredProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.plainSource(a, unknown)}, .failure = error.UnregisteredProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.record(a, "vendor/unregistered-alias", first)}, .failure = error.UnregisteredProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.record(a, "vendor/../alias-bundle", first)}, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .entries = &.{ try Fixture.record(a, legacy, first), try Fixture.record(a, nested, first) }, .failure = error.DuplicateProjectPackageMemberSource },
+        .{ .entries = &.{ try Fixture.record(a, nested, first), try Fixture.plainSource(a, legacy) }, .failure = error.DuplicateProjectPackageMemberSource },
+    };
+    for (negatives) |negative| {
+        try Fixture.writePolicy(a, tmp.dir, negative.entries);
+        try t.expectError(negative.failure, applyReload(&live));
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+        try t.expect(snap.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context);
+        try Fixture.expectBody(a, &snap, "alias-second", legacy_row.name, "Legacy fictional second.");
+    }
+    try t.expectEqualStrings(legacy_bytes, try tmp.dir.readFileAlloc(plain, registry, a, .limited(4096)));
+    Probe.refuse_all = false;
+    try Fixture.writePolicy(a, tmp.dir, &.{try Fixture.record(a, legacy, first)});
+    gpa.free(try applyReload(&live));
+    try Fixture.expectBody(a, &snap, "alias-first", legacy_row.name, "Legacy fictional first.");
+
+    // A disabled stored row still asserts its identity but does not cause
+    // a package/manifest/member access. An untrusted project is never a
+    // source of policy or resources even when its alias is valid.
+    try Fixture.write(tmp.dir, registry, disabled_bytes);
+    try Fixture.writePolicy(a, tmp.dir, &.{try Fixture.plainSource(a, nested)});
+    Probe.refuse_all = true;
+    gpa.free(try applyReload(&live));
+    try t.expectEqual(@as(usize, 0), snap.commands.len);
+    try t.expectEqual(@as(usize, 0), Probe.denied);
+    try t.expectEqualStrings(disabled_bytes, try tmp.dir.readFileAlloc(plain, registry, a, .limited(4096)));
+
+    try Fixture.write(tmp.dir, registry, legacy_bytes);
+    try Fixture.writePolicy(a, tmp.dir, &.{try Fixture.record(a, legacy, first)});
+    var untrusted_opts = opts;
+    untrusted_opts.trusted = false;
+    var untrusted = try resources.Snapshot.load(gpa, io, cwd, profile, untrusted_opts);
+    defer untrusted.deinit();
+    try t.expectEqual(@as(usize, 0), untrusted.commands.len);
+    try t.expectEqual(@as(usize, 0), Probe.denied);
+    Probe.refuse_all = false;
+    var control = opts;
+    control.project_package_member_filters = false;
+    var unfiltered = try resources.Snapshot.load(gpa, io, cwd, profile, control);
+    defer unfiltered.deinit();
+    try t.expectEqual(@as(usize, 2), unfiltered.commands.len);
+    try t.expectEqualStrings(legacy_bytes, try tmp.dir.readFileAlloc(plain, registry, a, .limited(4096)));
+}
+
+test "held project parent migration keeps exact CWD registration across startup and transactional reload" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const packages = @import("packages.zig");
+
+    const cwd_root = "work/vendor/migration-bundle";
+    const held_root = "work/.pi/vendor/migration-bundle";
+    const unknown_root = "work/vendor/unregistered-migration";
+    const first = "prompts/migration-first.md";
+    const second = "prompts/migration-second.md";
+    const settings_path = "work/.pi/settings.json";
+    const registry_path = "work/.pi/packages.json";
+    const Fixture = struct {
+        fn write(dir: Io.Dir, path: []const u8, bytes: []const u8) !void {
+            try dir.createDirPath(t.io, std.fs.path.dirname(path) orelse return error.TestUnexpectedResult);
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = bytes });
+        }
+
+        fn typed(alloc: std.mem.Allocator, source: []const u8, member: []const u8) ![]const u8 {
+            return std.json.Stringify.valueAlloc(alloc, .{
+                .source = source,
+                .skills = [_][]const u8{},
+                .prompts = [_][]const u8{member},
+            }, .{});
+        }
+
+        fn plainSource(alloc: std.mem.Allocator, source: []const u8) ![]const u8 {
+            return std.json.Stringify.valueAlloc(alloc, source, .{});
+        }
+
+        fn policy(alloc: std.mem.Allocator, dir: Io.Dir, entries: []const []const u8) ![]const u8 {
+            const contents = try std.mem.join(alloc, ",", entries);
+            const raw = try std.fmt.allocPrint(alloc, "{{\"packages\":[{s}]}}", .{contents});
+            try write(dir, settings_path, raw);
+            return raw;
+        }
+
+        fn check(alloc: std.mem.Allocator, snap: *const resources.Snapshot, command: []const u8, expected: []const u8, parent: []const u8) !void {
+            try t.expectEqual(@as(usize, 1), snap.commands.len);
+            try t.expectEqualStrings(command, snap.commands[0].name);
+            try t.expectEqualStrings("cwd-migration-fixture", snap.commands[0].sourceInfo.source);
+            try t.expectEqualStrings("project", snap.commands[0].sourceInfo.scope);
+            try t.expectEqualStrings(parent, std.fs.path.dirname(snap.commands[0].sourceInfo.path) orelse return error.TestUnexpectedResult);
+            const slash = try std.fmt.allocPrint(alloc, "/{s}", .{command});
+            const body = (try snap.expand(alloc, slash, "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expectEqualStrings(expected, body);
+        }
+    };
+    const Probe = struct {
+        threadlocal var blocked = false;
+        threadlocal var denied: usize = 0;
+
+        fn reset(block_all: bool) void {
+            blocked = block_all;
+            denied = 0;
+        }
+
+        fn refuses(path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            const reject = std.mem.eql(u8, leaf, "unregistered-migration") or (blocked and
+                (std.mem.eql(u8, leaf, "migration-bundle") or std.mem.eql(u8, leaf, "package.json") or
+                    std.mem.eql(u8, leaf, "migration-first.md") or std.mem.eql(u8, leaf, "migration-second.md")));
+            if (reject) denied += 1;
+            return reject;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (refuses(path)) return error.AccessDenied;
+            return t.io.vtable.dirStatFile(userdata, dir, path, opts);
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (refuses(path)) return error.AccessDenied;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, opts);
+        }
+
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (refuses(path)) return error.AccessDenied;
+            var file = try t.io.vtable.dirOpenFile(userdata, dir, path, opts);
+            // This counting decorator must preserve the verified native
+            // Windows 0.16 Threaded mode on held no-follow fixture reads.
+            const target = @import("builtin");
+            if (comptime target.os.tag == .windows and std.mem.eql(u8, target.zig_version_string, "0.16.0")) {
+                const native = Io.Threaded.global_single_threaded.io().vtable;
+                const leaf = std.fs.path.basename(path);
+                if ((std.mem.eql(u8, leaf, "package.json") or std.mem.eql(u8, leaf, "migration-first.md") or
+                    std.mem.eql(u8, leaf, "migration-second.md")) and
+                    opts.mode == .read_only and !opts.allow_directory and !opts.follow_symlinks and
+                    t.io.vtable.dirOpenFile == native.dirOpenFile and t.io.vtable.fileReadPositional == native.fileReadPositional)
+                    file.flags.nonblocking = true;
+            }
+            return file;
+        }
+    };
+
+    try Fixture.write(tmp.dir, cwd_root ++ "/package.json", "{\"name\":\"cwd-migration-fixture\",\"pi\":{\"prompts\":[\"" ++ first ++ "\",\"" ++ second ++ "\"]}}");
+    try Fixture.write(tmp.dir, cwd_root ++ "/" ++ first, "CWD fictional first.");
+    try Fixture.write(tmp.dir, cwd_root ++ "/" ++ second, "CWD fictional second.");
+    try Fixture.write(tmp.dir, held_root ++ "/package.json", "Wrong registration must not be probed.");
+    try Fixture.write(tmp.dir, unknown_root ++ "/package.json", "Unregistered and must not be probed.");
+    try tmp.dir.createDirPath(plain, "profile");
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const cwd_path = try tmp.dir.realPathFileAlloc(plain, cwd_root, a);
+    const held_path = try tmp.dir.realPathFileAlloc(plain, held_root, a);
+    const prompt_parent = try tmp.dir.realPathFileAlloc(plain, cwd_root ++ "/prompts", a);
+    const cwd_row: packages.Package = .{ .name = "cwd-migration-fixture", .path = cwd_path };
+    const held_row: packages.Package = .{ .name = "held-migration-fixture", .path = held_path };
+    const cwd_registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{cwd_row}, .{ .emit_null_optional_fields = false });
+    const wrong_registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{held_row}, .{ .emit_null_optional_fields = false });
+    const both_registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{ cwd_row, held_row }, .{ .emit_null_optional_fields = false });
+    try Fixture.write(tmp.dir, registry_path, cwd_registry);
+
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenDir = Probe.openDir;
+    table.dirOpenFile = Probe.open;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    const opts: resources.Options = .{
+        .trusted = true,
+        .project_package_member_filters = true,
+        .no_context_files = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "fictional held migration scope",
+    };
+    Probe.reset(false);
+    defer Probe.reset(false);
+    const parent = "../vendor/migration-bundle";
+    const plain_entry = try Fixture.plainSource(a, parent);
+    const plain_bytes = try Fixture.policy(a, tmp.dir, &.{plain_entry});
+    {
+        var plain_snap = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+        defer plain_snap.deinit();
+        try t.expectEqual(@as(usize, 2), plain_snap.commands.len);
+        for (plain_snap.commands) |command| try t.expectEqualStrings(cwd_row.name, command.sourceInfo.source);
+        try t.expectEqualStrings(plain_bytes, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+    }
+    const typed_entry = try Fixture.typed(a, parent, first);
+    const typed_bytes = try Fixture.policy(a, tmp.dir, &.{typed_entry});
+    var snap = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+    defer snap.deinit();
+    try Fixture.check(a, &snap, "migration-first", "CWD fictional first.", prompt_parent);
+    try t.expectEqualStrings(typed_bytes, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+
+    var owned_system: ?[]u8 = try snap.systemPrompt(gpa, null);
+    defer if (owned_system) |bytes| gpa.free(bytes);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snap.context_prompt);
+    defer if (owned_context) |bytes| gpa.free(bytes);
+    var cfg = agent_loop.AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var display: ?[]const u8 = null;
+    var display_owned = false;
+    var live = LiveState{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snap,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &display,
+        .model_display_owned = &display_owned,
+    };
+    _ = try Fixture.policy(a, tmp.dir, &.{plain_entry});
+    gpa.free(try applyReload(&live));
+    try t.expectEqual(@as(usize, 2), snap.commands.len);
+    const selected = try Fixture.policy(a, tmp.dir, &.{try Fixture.typed(a, parent, second)});
+    gpa.free(try applyReload(&live));
+    try Fixture.check(a, &snap, "migration-second", "CWD fictional second.", prompt_parent);
+    try t.expectEqualStrings(selected, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+    const last = .{ .commands = snap.commands.ptr, .system = cfg.system_prompt.ptr, .context = cfg.context_prompt.ptr };
+    Probe.reset(true);
+
+    // Neither a matching name beneath .pi nor a second registration may
+    // turn the explicit parent alias into a fallback to another root.
+    try Fixture.write(tmp.dir, registry_path, wrong_registry);
+    try t.expectError(error.UnregisteredProjectPackageMemberSource, applyReload(&live));
+    try t.expectEqual(@as(usize, 0), Probe.denied);
+    try t.expect(snap.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context);
+    try Fixture.write(tmp.dir, registry_path, both_registry);
+    _ = try Fixture.policy(a, tmp.dir, &.{try Fixture.typed(a, "./vendor/migration-bundle", first)});
+    try t.expectError(error.AmbiguousProjectPackageMemberSource, applyReload(&live));
+    try t.expectEqual(@as(usize, 0), Probe.denied);
+    try t.expect(snap.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context);
+    try Fixture.write(tmp.dir, registry_path, cwd_registry);
+    const exact = try std.fmt.allocPrint(a, "path:{s}", .{cwd_path});
+    const negatives = [_]struct { entries: []const []const u8, failure: anyerror }{
+        .{ .entries = &.{try Fixture.typed(a, "../vendor/unregistered-migration", first)}, .failure = error.UnregisteredProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.plainSource(a, "../vendor/unregistered-migration")}, .failure = error.UnregisteredProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.typed(a, "../../vendor/migration-bundle", first)}, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .entries = &.{try Fixture.plainSource(a, "../vendor/../migration-bundle")}, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .entries = &.{ typed_entry, try Fixture.typed(a, "./vendor/migration-bundle", first) }, .failure = error.DuplicateProjectPackageMemberSource },
+        .{ .entries = &.{ plain_entry, try Fixture.typed(a, exact, first) }, .failure = error.DuplicateProjectPackageMemberSource },
+        .{ .entries = &.{ typed_entry, try Fixture.plainSource(a, cwd_path) }, .failure = error.DuplicateProjectPackageMemberSource },
+    };
+    for (negatives) |negative| {
+        const bytes = try Fixture.policy(a, tmp.dir, negative.entries);
+        try t.expectError(negative.failure, applyReload(&live));
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+        try t.expect(snap.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context);
+        try Fixture.check(a, &snap, "migration-second", "CWD fictional second.", prompt_parent);
+        try t.expectEqualStrings(bytes, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+        try t.expectEqualStrings(cwd_registry, try tmp.dir.readFileAlloc(plain, registry_path, a, .limited(4096)));
+    }
+
+    Probe.reset(false);
+    try Fixture.write(tmp.dir, cwd_root ++ "/" ++ first, "Recovered CWD fictional first.");
+    const recovered = try Fixture.policy(a, tmp.dir, &.{typed_entry});
+    gpa.free(try applyReload(&live));
+    try Fixture.check(a, &snap, "migration-first", "Recovered CWD fictional first.", prompt_parent);
+    try t.expectEqualStrings(recovered, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+    try t.expectEqualStrings(cwd_registry, try tmp.dir.readFileAlloc(plain, registry_path, a, .limited(4096)));
+
+    var untrusted_opts = opts;
+    untrusted_opts.trusted = false;
+    Probe.reset(true);
+    var untrusted = try resources.Snapshot.load(gpa, io, cwd, profile, untrusted_opts);
+    defer untrusted.deinit();
+    try t.expectEqual(@as(usize, 0), untrusted.commands.len);
+    try t.expectEqual(@as(usize, 0), Probe.denied);
+    var control_opts = opts;
+    control_opts.project_package_member_filters = false;
+    Probe.reset(false);
+    var control = try resources.Snapshot.load(gpa, io, cwd, profile, control_opts);
+    defer control.deinit();
+    try t.expectEqual(@as(usize, 2), control.commands.len);
+    try t.expectEqualStrings(recovered, try tmp.dir.readFileAlloc(plain, settings_path, a, .limited(4096)));
+}

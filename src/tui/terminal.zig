@@ -78,7 +78,8 @@ pub fn waitEscapeByte(reader: *Io.Reader, io: Io, ms: u16) !bool {
     return Keyboard.escapeReady(io, ms);
 }
 
-pub const PosixEscapeReadiness = enum { readable, expired, closed_or_unavailable };
+pub const OwnedEscapeReadiness = enum { readable, expired, closed_or_unavailable };
+pub const PosixEscapeReadiness = OwnedEscapeReadiness;
 
 /// Only for the already-owned composer using its explicitly enabled wait.
 /// Keep the same bounded poll and never take an input byte here.
@@ -86,6 +87,21 @@ pub fn waitPosixEscapeByte(reader: *Io.Reader, io: Io, ms: u16) !PosixEscapeRead
     if (reader.bufferedLen() != 0) return .readable;
     if (comptime supported_posix) return Posix.escapeReadiness(io, ms);
     return .closed_or_unavailable;
+}
+
+/// Only the ordinary owned fork picker may use the conservative Windows
+/// probe. Never consume an event or reinterpret an inconclusive snapshot as
+/// an elapsed standalone Escape. The earlier POSIX route is unchanged.
+pub fn waitOwnedForkEscapeByte(reader: *Io.Reader, io: Io, ms: u16) !OwnedEscapeReadiness {
+    if (comptime os == .windows) {
+        if (reader.bufferedLen() != 0) return .readable;
+        if (reader.vtable.stream != &Windows.consoleStream) return .closed_or_unavailable;
+        // A full wide read can split a translated console burst. Its
+        // continuation need not appear as another input record yet.
+        if (reader.end >= Windows.console_read_units) return .closed_or_unavailable;
+        return Windows.forkEscapeReadiness(io, ms);
+    }
+    return waitPosixEscapeByte(reader, io, ms);
 }
 
 /// Read the editor's own terminal dimensions; never switch mode, install
@@ -291,9 +307,11 @@ const Windows = struct {
 
     // The line reader and editor consume bytes one scalar at a time. Retain
     // the rest of a console burst across consecutive interactive prompts.
+    const console_read_units = 1024;
+
     fn consoleStream(reader: *Io.Reader, _: *Io.Writer, _: Io.Limit) Io.Reader.StreamError!usize {
         if (reader.bufferedLen() != 0 or reader.buffer.len < 4096) return error.ReadFailed;
-        var chars: [1025]u16 = undefined;
+        var chars: [console_read_units + 1]u16 = undefined;
         var n: u32 = 0;
         const handle = Io.File.stdin().handle;
         if (ReadConsoleW(handle, &chars, chars.len - 1, &n, null) == 0) return error.ReadFailed;
@@ -513,6 +531,59 @@ const Windows = struct {
         }
     }
 
+    const ForkEscapeSnapshot = enum { readable, no_input, inconclusive };
+
+    // An incomplete peek may hide a producing event, and an unfamiliar
+    // key-down is not proof of no input. Known modifier presses, releases
+    // and non-key records do not feed the wide reader.
+    fn classifyForkEscapeSnapshot(events: []const ConsoleEvent, complete: bool) ForkEscapeSnapshot {
+        var inconclusive = !complete;
+        for (events) |event| {
+            switch (event.kind) {
+                1 => {
+                    const key = event.key.vkey;
+                    if (event.key.down == 0) {
+                        // Alt+numpad may emit a character on Alt release.
+                        if (event.key.unit != 0 and (key == 0x12 or key == 0xa4 or key == 0xa5)) inconclusive = true;
+                        continue;
+                    }
+                    if (event.key.unit != 0) return .readable;
+                    if ((key >= 0x21 and key <= 0x28) or key == 0x2d or key == 0x2e or
+                        (key >= 0x70 and key <= 0x87)) return .readable;
+                    if ((key >= 0x10 and key <= 0x12) or (key >= 0xa0 and key <= 0xa5)) continue;
+                    inconclusive = true;
+                },
+                2, 4, 8, 16 => {},
+                else => inconclusive = true,
+            }
+        }
+        return if (inconclusive) .inconclusive else .no_input;
+    }
+
+    fn forkEscapeReadiness(io: Io, ms: u16) !OwnedEscapeReadiness {
+        comptime std.debug.assert(@sizeOf(ConsoleEvent) == 20 and @offsetOf(ConsoleEvent, "key") == 4);
+        const handle = Io.File.stdin().handle;
+        const duration: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
+        const end = duration.toDeadline(io);
+        while (true) {
+            var mode: u32 = 0;
+            if (GetConsoleMode(handle, &mode) == 0 or mode & 7 != 0 or mode & 0x0200 == 0)
+                return .closed_or_unavailable;
+            var events: [32]ConsoleEvent = undefined;
+            var count: u32 = 0;
+            if (PeekConsoleInputW(handle, &events, events.len, &count) == 0 or count > events.len)
+                return .closed_or_unavailable;
+            switch (classifyForkEscapeSnapshot(events[0..count], count < events.len)) {
+                .readable => return .readable,
+                .inconclusive => return .closed_or_unavailable,
+                .no_input => {},
+            }
+            if (end.deadline.durationFromNow(io).raw.toNanoseconds() <= 0) return .expired;
+            const tick: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(2), .clock = .awake } };
+            try tick.sleep(io);
+        }
+    }
+
     fn isInput(event: ConsoleEvent) bool {
         if (event.kind != 1 or event.key.down == 0) return false;
         return event.key.vkey < 0x10 or event.key.vkey > 0x12 or event.key.unit != 0;
@@ -614,6 +685,37 @@ test "owned POSIX escape readiness distinguishes elapsed polls, closure and byte
     var reader = Io.Reader.fixed("suffix");
     try t.expectEqual(PosixEscapeReadiness.readable, try waitPosixEscapeByte(&reader, t.io, 35));
     try t.expectEqual(@as(u8, 's'), try reader.takeByte());
+}
+
+test "Windows fork readiness refuses partial queues and uncertain records without losing buffered suffixes" {
+    const t = std.testing;
+    const classify = Windows.classifyForkEscapeSnapshot;
+    const Snapshot = Windows.ForkEscapeSnapshot;
+    const event = struct {
+        fn key(down: i32, vkey: u16, unit: u16) Windows.ConsoleEvent {
+            return .{ .kind = 1, .key = .{ .down = down, .repeat = 1, .vkey = vkey, .scan = 0, .unit = unit, .flags = 0 } };
+        }
+    }.key;
+    var non_key = std.mem.zeroes(Windows.ConsoleEvent);
+    non_key.kind = 4;
+    const modifier = event(1, 0x10, 0);
+    const release = event(0, 'A', 'a');
+    const unknown = event(1, 0x90, 0);
+    try t.expectEqual(Snapshot.no_input, classify(&.{}, true));
+    try t.expectEqual(Snapshot.no_input, classify(&.{ modifier, release, non_key }, true));
+    try t.expectEqual(Snapshot.inconclusive, classify(&.{ modifier, release }, false));
+    try t.expectEqual(Snapshot.inconclusive, classify(&.{unknown}, true));
+    try t.expectEqual(Snapshot.inconclusive, classify(&.{event(0, 0x12, 'a')}, true));
+    try t.expectEqual(Snapshot.readable, classify(&.{ modifier, event(1, 0x26, 0) }, true));
+    try t.expectEqual(Snapshot.readable, classify(&.{ unknown, event(1, 'B', 'b') }, false));
+    try t.expectEqual(Snapshot.readable, classify(&.{event(1, 0x1b, 0x1b)}, true));
+
+    var suffix = Io.Reader.fixed("[A");
+    try t.expectEqual(OwnedEscapeReadiness.readable, try waitOwnedForkEscapeByte(&suffix, t.io, 35));
+    try t.expectEqual(@as(u8, '['), try suffix.takeByte());
+    try t.expectEqual(@as(u8, 'A'), try suffix.takeByte());
+    if (comptime os == .windows)
+        try t.expectEqual(OwnedEscapeReadiness.closed_or_unavailable, try waitOwnedForkEscapeByte(&suffix, t.io, 35));
 }
 
 /// No global signal handler and no background keyboard reader. While waiting

@@ -66,20 +66,36 @@ fn send(io: Io, data: anytype) !void {
     try Io.File.stdout().writeStreamingAll(io, out.written());
 }
 
+// A root test can inspect exact typed request frames without writing into the
+// test runner's stdout. Production builds have no alternate request writer.
+const TestRequestOutput = if (@import("builtin").is_test) ?*Io.Writer else void;
+const no_test_request_output: TestRequestOutput = if (@import("builtin").is_test) null else {};
+
 const Request = struct {
     io: Io,
     id: ?Value,
     command: []const u8,
+    test_output: TestRequestOutput = no_test_request_output,
+
+    fn emit(self: Request, data: anytype) !void {
+        if (@import("builtin").is_test) {
+            if (self.test_output) |writer| {
+                try std.json.Stringify.value(data, options, writer);
+                return writer.writeByte('\n');
+            }
+        }
+        return send(self.io, data);
+    }
 
     fn ok(self: Request, data: anytype) !void {
         if (@TypeOf(data) == void) {
-            return send(self.io, .{ .id = self.id, .type = "response", .command = self.command, .success = true });
+            return self.emit(.{ .id = self.id, .type = "response", .command = self.command, .success = true });
         }
-        return send(self.io, .{ .id = self.id, .type = "response", .command = self.command, .success = true, .data = data });
+        return self.emit(.{ .id = self.id, .type = "response", .command = self.command, .success = true, .data = data });
     }
 
     fn fail(self: Request, why: []const u8) !void {
-        return send(self.io, .{ .id = self.id, .type = "response", .command = self.command, .success = false, .@"error" = why });
+        return self.emit(.{ .id = self.id, .type = "response", .command = self.command, .success = false, .@"error" = why });
     }
 };
 
@@ -714,11 +730,38 @@ const RetryObservation = struct {
     }
 };
 
+const ManualCompactionMode = enum {
+    local,
+    provider,
+
+    fn parse(obj: Value) !ManualCompactionMode {
+        const item = obj.object.get("summaryStrategy") orelse return .local;
+        if (item != .string) return error.InvalidSummaryStrategy;
+        return std.meta.stringToEnum(ManualCompactionMode, item.string) orelse error.InvalidSummaryStrategy;
+    }
+};
+
+fn manualCompactionProvider(obj: Value, host: ?agent.compaction.summary_provider.Provider) !?agent.compaction.summary_provider.Provider {
+    return switch (try ManualCompactionMode.parse(obj)) {
+        .local => null,
+        .provider => host orelse return error.SummaryProviderUnavailable,
+    };
+}
+
+fn applyManualCompaction(store: *session.Store, io: Io, focus: []const u8, before: u64, summarizer: ?agent.compaction.summary_provider.Provider) !?agent.compaction.Result {
+    if (summarizer) |callback| return agent.compaction.compactGeneratedStored(store, io, .{ .focus = focus }, before, callback);
+    return agent.compaction.compactStored(store, io, .{ .focus = focus }, before);
+}
+
 pub const Server = struct {
     live: *live_state.LiveState,
     store: *session.Store,
     client: ai.ModelClient,
     provider: []const u8,
+    // Explicit embedding-only callback. Neither JSONL nor the default native
+    // executable can install one or use the main prompt's model implicitly.
+    compaction_summary_provider: ?agent.compaction.summary_provider.Provider = null,
+    test_request_output: TestRequestOutput = no_test_request_output,
 
     queue: agent.inbox.Inbox,
     entry_page_generation: u32 = 0,
@@ -1030,7 +1073,7 @@ pub const Server = struct {
         defer scratch.deinit();
         const arena = scratch.allocator();
         const io = self.live.io;
-        var req = Request{ .io = io, .id = null, .command = "unknown" };
+        var req = Request{ .io = io, .id = null, .command = "unknown", .test_output = self.test_request_output };
         const obj = std.json.parseFromSliceLeaky(Value, arena, text, .{}) catch {
             try req.fail("invalid JSON");
             return true;
@@ -1534,6 +1577,7 @@ pub const Server = struct {
         if (eq(cmd, "clone")) return self.sessionChange(arena, req, obj, .clone);
         if (eq(cmd, "fork")) return self.sessionChange(arena, req, obj, .fork);
         if (eq(cmd, "get_compaction_preview")) {
+            if (try ManualCompactionMode.parse(obj) != .local) return error.GeneratedSummaryPreviewUnsupported;
             const focus = if (obj.object.get("customInstructions")) |item| switch (item) {
                 .string => item.string,
                 else => return error.ExpectedString,
@@ -1543,6 +1587,9 @@ pub const Server = struct {
             return req.ok(.{ .replaced = plan.replaced, .retained = plan.retained, .summaryBytes = plan.summary_bytes });
         }
         if (eq(cmd, "compact")) {
+            // A valid explicit strategy and a trusted host callback are both
+            // required; never silently fall back after a requested summary fails.
+            const summarizer = try manualCompactionProvider(obj, self.compaction_summary_provider);
             const focus = if (obj.object.get("customInstructions")) |item| switch (item) {
                 .string => item.string,
                 else => return error.ExpectedString,
@@ -1550,21 +1597,21 @@ pub const Server = struct {
             const before = try sess.branchEntries(arena);
             if (before.len <= 7) return error.SessionTooShort;
             const usage = try self.live.agent_cfg.contextUsage(arena, sess);
-            try send(io, .{ .type = "compaction_start", .reason = "manual" });
+            try req.emit(.{ .type = "compaction_start", .reason = "manual" });
             const result = blk: {
-                errdefer |err| send(io, .{
+                errdefer |err| req.emit(.{
                     .type = "compaction_end",
                     .reason = "manual",
-                    .aborted = false,
+                    .aborted = summarizer != null and err == error.Aborted,
                     .willRetry = false,
                     .errorMessage = @errorName(err),
                 }) catch {};
-                const applied = try agent.compaction.compactStored(self.store, io, .{ .focus = focus }, usage.tokens) orelse return error.NoSafeCompactionBoundary;
-                break :blk applied;
+                const applied = try applyManualCompaction(self.store, io, focus, usage.tokens, summarizer);
+                break :blk applied orelse return error.NoSafeCompactionBoundary;
             };
             self.stable_entry_resume = null;
             self.fork_target_resume = null;
-            try send(io, .{ .type = "compaction_end", .reason = "manual", .aborted = false, .willRetry = false, .result = result });
+            try req.emit(.{ .type = "compaction_end", .reason = "manual", .aborted = false, .willRetry = false, .result = result });
             return req.ok(result);
         }
         if (eq(cmd, "set_auto_retry")) {
@@ -2701,4 +2748,268 @@ test "paged active-visible fork targets allocate only requested rows and keep fu
         _ = try hidden.appendMessage(hidden.lastEntryId(), "user", "x", null, null);
         try testing.expectError(error.VisibleForkProjectionTooLarge, visibleForkCandidateRows(&hidden, &storage));
     }
+}
+
+test "typed RPC manual compaction requires an opt-in and an injected host before applying a summary" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const Witness = struct {
+        calls: usize = 0,
+        fn call(ctx: ?*anyopaque, request: agent.compaction.summary_provider.Request, output: []u8) !usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            try t.expectEqual(agent.compaction.summary_provider.Purpose.compaction, request.purpose);
+            try t.expectEqualStrings("fictional custom instructions", request.custom_instructions);
+            try t.expectEqual(@as(usize, 4), request.rows.len);
+            for (request.rows) |row| try t.expectEqualStrings("fictional retained source", row.text);
+            const text = "fixture-generated summary";
+            @memcpy(output[0..text.len], text);
+            return text.len;
+        }
+    };
+    var witness: Witness = .{};
+    const provider: agent.compaction.summary_provider.Provider = .{ .context = &witness, .summarize = Witness.call };
+    var omitted = try std.json.parseFromSlice(Value, a, "{\"type\":\"compact\"}", .{});
+    defer omitted.deinit();
+    var opt_in = try std.json.parseFromSlice(Value, a, "{\"type\":\"compact\",\"summaryStrategy\":\"provider\"}", .{});
+    defer opt_in.deinit();
+    var local = try std.json.parseFromSlice(Value, a, "{\"type\":\"compact\",\"summaryStrategy\":\"local\"}", .{});
+    defer local.deinit();
+    try t.expect((try manualCompactionProvider(omitted.value, provider)) == null);
+    try t.expect((try manualCompactionProvider(local.value, provider)) == null);
+    try t.expectError(error.SummaryProviderUnavailable, manualCompactionProvider(opt_in.value, null));
+    for ([_][]const u8{ "null", "true", "\"unexpected\"" }) |bad| {
+        const raw = try std.fmt.allocPrint(a, "{{\"type\":\"compact\",\"summaryStrategy\":{s}}}", .{bad});
+        defer a.free(raw);
+        var parsed = try std.json.parseFromSlice(Value, a, raw, .{});
+        defer parsed.deinit();
+        try t.expectError(error.InvalidSummaryStrategy, manualCompactionProvider(parsed.value, provider));
+    }
+    try t.expectEqual(@as(usize, 0), witness.calls);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var store = try session.Store.open(a, io, dir, dir, .{});
+    defer store.deinit();
+    for (0..10) |_| _ = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional retained source", null, null);
+    try store.save(io);
+    const selected = try manualCompactionProvider(opt_in.value, provider);
+    const result = (try applyManualCompaction(&store, io, "fictional custom instructions", 40, selected)).?;
+    try t.expectEqualStrings("injected-summary", result.strategy);
+    try t.expect(std.mem.endsWith(u8, result.summary, "fixture-generated summary"));
+    try t.expectEqual(@as(usize, 1), witness.calls);
+    try t.expectEqual(@as(usize, 7), result.activeMessages);
+}
+
+test "typed RPC line executes an injected fictional summary with exact success and cancellation frames" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const Witness = struct {
+        mode: enum { ok, abort_after_summary, fail } = .ok,
+        stopped: bool = false,
+        summary_calls: usize = 0,
+        ordinary_model_calls: usize = 0,
+
+        fn summarize(ctx: ?*anyopaque, request: agent.compaction.summary_provider.Request, output: []u8) !usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.summary_calls += 1;
+            try t.expectEqual(agent.compaction.summary_provider.Purpose.compaction, request.purpose);
+            try t.expectEqualStrings("fictional handler instructions", request.custom_instructions);
+            try t.expectEqual(@as(usize, 4), request.rows.len);
+            for (request.rows, 0..) |row, i| {
+                try t.expectEqualStrings(if (i % 2 == 0) "user" else "assistant", row.role);
+                try t.expectEqualStrings(if (i % 2 == 0) "fictional question" else "fictional answer", row.text);
+            }
+            if (self.mode == .fail) return error.FictionalSummaryFailure;
+            const text = "fictional handler-generated summary";
+            @memcpy(output[0..text.len], text);
+            self.stopped = self.mode == .abort_after_summary;
+            return text.len;
+        }
+
+        fn cancelled(ctx: ?*anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            return self.stopped;
+        }
+
+        fn unexpectedModelCall(ctx: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.ordinary_model_calls += 1;
+            return error.UnexpectedOrdinaryModelCall;
+        }
+    };
+    const Frames = struct {
+        fn parse(alloc: Allocator, bytes: []const u8, expected: usize) ![]Value {
+            const result = try alloc.alloc(Value, expected);
+            var lines = std.mem.splitScalar(u8, bytes, '\n');
+            var count: usize = 0;
+            while (lines.next()) |line_text| {
+                if (line_text.len == 0) continue;
+                if (count == expected) return error.UnexpectedTypedFrame;
+                result[count] = try std.json.parseFromSliceLeaky(Value, alloc, line_text, .{});
+                count += 1;
+            }
+            try t.expectEqual(expected, count);
+            return result;
+        }
+
+        fn failed(row: Value, id: []const u8, command: []const u8, why: []const u8) !void {
+            try t.expectEqualStrings("response", try str(row, "type"));
+            try t.expectEqualStrings(id, try str(row, "id"));
+            try t.expectEqualStrings(command, try str(row, "command"));
+            try t.expect(!(try field(row, "success")).bool);
+            try t.expectEqualStrings(why, try str(row, "error"));
+            try t.expect(!row.object.contains("data"));
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var store = try session.Store.open(a, io, dir, dir, .{});
+    defer store.deinit();
+    for (0..5) |_| {
+        const question = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional question", null, null);
+        _ = try store.session.append(.{ .id = "", .parent_id = question, .role = "assistant", .content = "fictional answer", .usage = .{ .input = 3, .output = 2 } });
+    }
+    try store.save(io);
+    const path = try a.dupe(u8, store.path.?);
+    defer a.free(path);
+    const raw_before = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(raw_before);
+    const memory_before = try store.session.toJsonl(a);
+    defer a.free(memory_before);
+    const original_usage = store.session.usageTotals();
+    var cfg = loop.AgentConfig{ .system_prompt = "", .tool_filter = .{ .no_tools = true } };
+    const expected_usage = try cfg.contextUsage(a, &store.session);
+    var owned_system: ?[]u8 = null;
+    var owned_context: ?[]u8 = null;
+    var model: ?[]const u8 = null;
+    var model_owned = false;
+    var live: live_state.LiveState = .{
+        .gpa = a,
+        .io = io,
+        .cwd = dir,
+        .agent_dir = null,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &model,
+        .model_display_owned = &model_owned,
+    };
+    var witness: Witness = .{};
+    const provider: agent.compaction.summary_provider.Provider = .{ .context = &witness, .summarize = Witness.summarize, .cancelled = Witness.cancelled };
+    var captured: Io.Writer.Allocating = .init(a);
+    defer captured.deinit();
+    const prior_page: StableEntryResume = .{ .after_index = 0, .leaf_index = 9, .entry_count = 10, .format = .native };
+    const prior_fork: ForkTargetResume = .{ .generation = 0, .leaf_index = 9, .entry_count = 10, .next_sequence = 11, .next_row = 1, .previous_index = 0 };
+    var server: Server = .{
+        .live = &live,
+        .store = &store,
+        .client = .{ .ptr = &witness, .completeFn = Witness.unexpectedModelCall },
+        .provider = "fictional-provider-disabled",
+        .compaction_summary_provider = provider,
+        .test_request_output = &captured.writer,
+        .queue = .{ .gpa = a, .io = io },
+        .stable_entry_resume = prior_page,
+        .fork_target_resume = prior_fork,
+    };
+    defer server.deinit();
+    var parsed = std.heap.ArenaAllocator.init(a);
+    defer parsed.deinit();
+    const pa = parsed.allocator();
+
+    // Even an installed callback cannot run from either kind of preview.
+    try t.expect(try server.line("{\"id\":\"preview\",\"type\":\"get_compaction_preview\"}"));
+    const preview_frames = try Frames.parse(pa, captured.written(), 1);
+    try t.expect((try field(preview_frames[0], "success")).bool);
+    const plan = try field(preview_frames[0], "data");
+    try t.expectEqual(@as(i64, 4), (try field(plan, "replaced")).integer);
+    try t.expect(!plan.object.contains("summary"));
+    captured.clearRetainingCapacity();
+    try t.expect(try server.line("{\"id\":\"preview-provider\",\"type\":\"get_compaction_preview\",\"summaryStrategy\":\"provider\"}"));
+    try Frames.failed((try Frames.parse(pa, captured.written(), 1))[0], "preview-provider", "get_compaction_preview", "GeneratedSummaryPreviewUnsupported");
+    captured.clearRetainingCapacity();
+    server.compaction_summary_provider = null;
+    try t.expect(try server.line("{\"id\":\"missing-host\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}"));
+    try Frames.failed((try Frames.parse(pa, captured.written(), 1))[0], "missing-host", "compact", "SummaryProviderUnavailable");
+    try t.expectEqual(@as(usize, 0), witness.summary_calls);
+    server.compaction_summary_provider = provider;
+
+    const command = "{\"id\":\"manual\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"fictional handler instructions\"}";
+    const rejected = [_]struct { mode: @FieldType(Witness, "mode"), cause: []const u8, aborted: bool }{
+        .{ .mode = .abort_after_summary, .cause = "Aborted", .aborted = true },
+        .{ .mode = .fail, .cause = "FictionalSummaryFailure", .aborted = false },
+    };
+    for (rejected) |item| {
+        captured.clearRetainingCapacity();
+        witness.mode = item.mode;
+        witness.stopped = false;
+        try t.expect(try server.line(command));
+        const frames = try Frames.parse(pa, captured.written(), 3);
+        try t.expectEqualStrings("compaction_start", try str(frames[0], "type"));
+        try t.expectEqualStrings("manual", try str(frames[0], "reason"));
+        try t.expectEqualStrings("compaction_end", try str(frames[1], "type"));
+        try t.expectEqualStrings("manual", try str(frames[1], "reason"));
+        try t.expectEqual(item.aborted, (try field(frames[1], "aborted")).bool);
+        try t.expect(!(try field(frames[1], "willRetry")).bool);
+        try t.expectEqualStrings(item.cause, try str(frames[1], "errorMessage"));
+        try t.expect(!frames[1].object.contains("result"));
+        try Frames.failed(frames[2], "manual", "compact", item.cause);
+        const unchanged = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+        defer a.free(unchanged);
+        try t.expectEqualStrings(raw_before, unchanged);
+        const memory_after = try store.session.toJsonl(a);
+        defer a.free(memory_after);
+        try t.expectEqualStrings(memory_before, memory_after);
+        try t.expectEqualStrings("m10", store.session.lastEntryId().?);
+        try t.expectEqual(@as(usize, 10), store.session.entries.items.len);
+        try t.expect(!store.session.dirty);
+        try t.expect(std.meta.eql(prior_page, server.stable_entry_resume.?));
+        try t.expect(std.meta.eql(prior_fork, server.fork_target_resume.?));
+    }
+    try t.expectEqual(@as(usize, 2), witness.summary_calls);
+
+    captured.clearRetainingCapacity();
+    witness.mode = .ok;
+    witness.stopped = false;
+    try t.expect(try server.line(command));
+    const frames = try Frames.parse(pa, captured.written(), 3);
+    try t.expectEqualStrings("compaction_start", try str(frames[0], "type"));
+    try t.expectEqualStrings("manual", try str(frames[0], "reason"));
+    try t.expectEqualStrings("compaction_end", try str(frames[1], "type"));
+    try t.expectEqualStrings("manual", try str(frames[1], "reason"));
+    try t.expect(!(try field(frames[1], "aborted")).bool);
+    try t.expect(!(try field(frames[1], "willRetry")).bool);
+    try t.expect(!frames[1].object.contains("errorMessage"));
+    try t.expectEqualStrings("response", try str(frames[2], "type"));
+    try t.expectEqualStrings("manual", try str(frames[2], "id"));
+    try t.expectEqualStrings("compact", try str(frames[2], "command"));
+    try t.expect((try field(frames[2], "success")).bool);
+    const result = try field(frames[2], "data");
+    const emitted = try std.json.Stringify.valueAlloc(pa, try field(frames[1], "result"), .{});
+    const replied = try std.json.Stringify.valueAlloc(pa, result, .{});
+    try t.expectEqualStrings(emitted, replied);
+    try t.expectEqualStrings("injected-summary", try str(result, "strategy"));
+    try t.expectEqual(@as(i64, @intCast(expected_usage.tokens)), (try field(result, "tokensBefore")).integer);
+    try t.expectEqual(@as(i64, 7), (try field(result, "activeMessages")).integer);
+    try t.expect((try field(result, "estimatedTokensAfter")).integer > 0);
+    try t.expect(std.mem.endsWith(u8, try str(result, "summary"), "fictional handler-generated summary"));
+    try t.expect(server.stable_entry_resume == null and server.fork_target_resume == null);
+    try t.expectEqual(@as(usize, 3), witness.summary_calls);
+    try t.expectEqual(@as(usize, 0), witness.ordinary_model_calls);
+
+    var reopened = try session.Session.load(a, io, path);
+    defer reopened.deinit();
+    const active = try reopened.branchEntries(a);
+    defer a.free(active);
+    try t.expectEqual(@as(usize, 7), active.len);
+    try t.expectEqualStrings(try str(result, "summary"), active[0].content);
+    try t.expectEqualStrings(try str(result, "firstKeptEntryId"), active[1].id);
+    try t.expectEqualStrings(store.session.lastEntryId().?, reopened.lastEntryId().?);
+    try t.expectEqual(@as(usize, 17), reopened.entries.items.len);
+    try t.expect(std.meta.eql(original_usage, reopened.usageTotals()));
 }

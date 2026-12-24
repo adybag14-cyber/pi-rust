@@ -1,5 +1,6 @@
-//! Pi v3 exchange (active branch by default, whole tree only on request). This is a new archive, never an in-place
-//! rewrite of the source. No provider-private continuations are serialized.
+//! Pi v3 exchange (active branch by default, whole tree only on request).
+//! Ordinary exports and imports do not replace the source. Explicit schema
+//! migration is separate from a transcript projection or provider context.
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -469,12 +470,535 @@ fn migrateNamed(gpa: Allocator, io: Io, input: []const u8, output: ?[]const u8, 
     return .{ .original_version = copy.original_version, .entries = copy.entries };
 }
 
+const migration_chunk = 32 * 1024;
+const migration_separators = if (@import("builtin").os.tag == .windows) "/\\" else "/";
+const max_migration_parents = 64;
+
+fn migrationComponent(name: []const u8) bool {
+    if (name.len == 0 or name.len > 255 or !std.unicode.utf8ValidateSlice(name) or
+        eq(name, ".") or eq(name, "..") or name[name.len - 1] == '.' or name[name.len - 1] == ' ') return false;
+    for (name) |ch| if (ch < 0x20 or ch == 0x7f or std.mem.indexOfScalar(u8, "/\\:<>\"|?*", ch) != null) return false;
+    const stem = std.mem.trimEnd(u8, name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len], " ");
+    for ([_][]const u8{ "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$" }) |reserved| {
+        if (std.ascii.eqlIgnoreCase(stem, reserved)) return false;
+    }
+    if (stem.len == 4 and std.ascii.isDigit(stem[3]) and
+        (std.ascii.eqlIgnoreCase(stem[0..3], "COM") or std.ascii.eqlIgnoreCase(stem[0..3], "LPT"))) return false;
+    return true;
+}
+
+fn migrationLeaf(name: []const u8, suffix: []const u8) bool {
+    return name.len > suffix.len and std.ascii.endsWithIgnoreCase(name, suffix) and migrationComponent(name);
+}
+
+const MigrationPath = struct { root: []const u8, rest: []const u8, leaf: []const u8 };
+
+fn localMigrationPath(path: []const u8) !MigrationPath {
+    if (path.len == 0 or !std.unicode.utf8ValidateSlice(path) or
+        path.len > 4096 or std.mem.startsWith(u8, path, "\\\\") or std.mem.startsWith(u8, path, "//")) return error.InvalidMigrationPath;
+    var root: []const u8 = ".";
+    var start: usize = 0;
+    if (comptime @import("builtin").os.tag == .windows) {
+        if (std.mem.indexOfScalar(u8, migration_separators, path[0]) != null) return error.InvalidMigrationPath;
+        if (std.mem.indexOfScalar(u8, path, ':')) |colon| {
+            if (colon != 1 or !std.ascii.isAlphabetic(path[0]) or path.len < 3 or
+                std.mem.indexOfScalar(u8, migration_separators, path[2]) == null or
+                std.mem.indexOfScalar(u8, path[2..], ':') != null) return error.InvalidMigrationPath;
+            start = 3;
+            root = path[0..start];
+        }
+    } else if (path[0] == '/') {
+        start = 1;
+        root = path[0..start];
+    }
+    if (start == 0 and path.len >= 2 and path[0] == '.' and std.mem.indexOfScalar(u8, migration_separators, path[1]) != null) start = 2;
+    const rest = path[start..];
+    var parts = std.mem.splitAny(u8, rest, migration_separators);
+    var count: usize = 0;
+    var leaf: []const u8 = "";
+    while (parts.next()) |part| {
+        if (!migrationComponent(part) or count > max_migration_parents) return error.InvalidMigrationPath;
+        count += 1;
+        leaf = part;
+    }
+    if (!migrationLeaf(leaf, ".jsonl")) return error.InvalidMigrationPath;
+    return .{ .root = root, .rest = rest, .leaf = leaf };
+}
+
+fn ordinaryMigrationDirectory(meta: Io.File.Stat) bool {
+    // The pinned Windows backend classifies surrogate reparse points as
+    // sym_link and any other reparse point as unknown, not directory.
+    return meta.kind == .directory and meta.inode != 0;
+}
+
+fn sameMigrationDirectory(held: Io.File.Stat, named: Io.File.Stat) bool {
+    return ordinaryMigrationDirectory(held) and ordinaryMigrationDirectory(named) and held.inode == named.inode;
+}
+
+const MigrationParents = struct {
+    base: Io.Dir,
+    root: []const u8,
+    directories: [max_migration_parents + 1]Io.Dir = undefined,
+    names: [max_migration_parents][]const u8 = undefined,
+    count: usize = 0,
+
+    fn open(io: Io, base: Io.Dir, path: MigrationPath) !MigrationParents {
+        var result: MigrationParents = .{ .base = base, .root = path.root };
+        errdefer result.close(io);
+        const root_before = try base.statFile(io, path.root, .{ .follow_symlinks = false });
+        if (!ordinaryMigrationDirectory(root_before)) return error.InvalidMigrationPath;
+        result.directories[0] = try base.openDir(io, path.root, .{ .follow_symlinks = false });
+        result.count = 1;
+        if (!sameMigrationDirectory(root_before, try result.directory().stat(io))) return error.MigrationFileChanged;
+        var rest = path.rest;
+        while (std.mem.indexOfAny(u8, rest, migration_separators)) |cut| {
+            const component = rest[0..cut];
+            if (!migrationComponent(component) or result.count >= result.directories.len) return error.InvalidMigrationPath;
+            const parent = result.directory();
+            const before = try parent.statFile(io, component, .{ .follow_symlinks = false });
+            if (!ordinaryMigrationDirectory(before)) return error.InvalidMigrationPath;
+            result.names[result.count - 1] = component;
+            result.directories[result.count] = try parent.openDir(io, component, .{ .follow_symlinks = false });
+            result.count += 1;
+            if (!sameMigrationDirectory(before, try result.directory().stat(io))) return error.MigrationFileChanged;
+            rest = rest[cut + 1 ..];
+        }
+        if (!eq(rest, path.leaf)) return error.InvalidMigrationPath;
+        try result.verify(io);
+        return result;
+    }
+
+    fn directory(self: *const MigrationParents) Io.Dir {
+        return self.directories[self.count - 1];
+    }
+
+    fn close(self: *MigrationParents, io: Io) void {
+        while (self.count != 0) {
+            self.count -= 1;
+            self.directories[self.count].close(io);
+        }
+    }
+
+    fn verify(self: *const MigrationParents, io: Io) !void {
+        // Retain and revalidate every named ancestor through its held parent.
+        // A whole-path no-follow stat would still traverse changed ancestors.
+        const named_root = try self.base.statFile(io, self.root, .{ .follow_symlinks = false });
+        if (!sameMigrationDirectory(try self.directories[0].stat(io), named_root)) return error.MigrationFileChanged;
+        for (1..self.count) |i| {
+            const named = self.directories[i - 1].statFile(io, self.names[i - 1], .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound, error.IsDir, error.SymLinkLoop => return error.MigrationFileChanged,
+                else => return err,
+            };
+            if (!sameMigrationDirectory(try self.directories[i].stat(io), named)) return error.MigrationFileChanged;
+        }
+    }
+};
+
+fn migrationRegular(meta: Io.File.Stat) bool {
+    return meta.kind == .file and meta.inode != 0 and meta.nlink == 1;
+}
+
+fn sameMigrationFile(before: Io.File.Stat, after: Io.File.Stat) bool {
+    return migrationRegular(before) and migrationRegular(after) and before.inode == after.inode and
+        before.size == after.size and before.permissions == after.permissions and
+        before.mtime.nanoseconds == after.mtime.nanoseconds and before.ctime.nanoseconds == after.ctime.nanoseconds;
+}
+
+const MigrationFile = struct {
+    file: Io.File,
+    before: Io.File.Stat,
+
+    fn open(io: Io, dir: Io.Dir, leaf: []const u8, source: bool) !MigrationFile {
+        const before = try dir.statFile(io, leaf, .{ .follow_symlinks = false });
+        if (!migrationRegular(before)) return error.ExpectedMigrationFile;
+        if (before.size > session.Session.max_session_bytes) return error.SessionTooLarge;
+        if (source) {
+            if (comptime @hasDecl(Io.File.Permissions, "readOnly")) {
+                if (if (comptime @import("builtin").os.tag == .windows) before.permissions.toAttributes().READONLY else before.permissions.readOnly()) return error.AccessDenied;
+            }
+        }
+        var file = try dir.openFile(io, leaf, .{
+            .mode = if (source) .read_write else .read_only,
+            .allow_directory = false,
+            .follow_symlinks = false,
+            .resolve_beneath = true,
+            .lock = if (source) .exclusive else .shared,
+            .lock_nonblocking = true,
+        });
+        errdefer file.close(io);
+        // The pinned Windows Threaded no-follow open is asynchronous, even
+        // though 0.16.0 reports a synchronous file flag. Same-handle reads only.
+        const target = @import("builtin");
+        if (comptime target.os.tag == .windows and std.mem.eql(u8, target.zig_version_string, "0.16.0")) {
+            const threaded = Io.Threaded.global_single_threaded.io().vtable;
+            if (io.vtable.dirOpenFile == threaded.dirOpenFile and io.vtable.fileReadPositional == threaded.fileReadPositional)
+                file.flags.nonblocking = true;
+        }
+        if (!sameMigrationFile(before, try file.stat(io))) return error.MigrationFileChanged;
+        return .{ .file = file, .before = before };
+    }
+
+    fn named(self: MigrationFile, io: Io, dir: Io.Dir, leaf: []const u8) !void {
+        const current = dir.statFile(io, leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound, error.IsDir, error.SymLinkLoop => return error.MigrationFileChanged,
+            else => return err,
+        };
+        if (!sameMigrationFile(self.before, current) or !sameMigrationFile(self.before, try self.file.stat(io)))
+            return error.MigrationFileChanged;
+    }
+
+    fn eof(self: MigrationFile, io: Io) !void {
+        var extra: [1]u8 = undefined;
+        if (try self.file.readPositionalAll(io, &extra, self.before.size) != 0) return error.MigrationFileChanged;
+    }
+
+    fn snapshot(self: MigrationFile, gpa: Allocator, io: Io, dir: Io.Dir, leaf: []const u8) ![]u8 {
+        const bytes = try gpa.alloc(u8, @intCast(self.before.size));
+        errdefer {
+            std.crypto.secureZero(u8, bytes);
+            gpa.free(bytes);
+        }
+        var offset: usize = 0;
+        while (offset < bytes.len) {
+            const part = bytes[offset..][0..@min(migration_chunk, bytes.len - offset)];
+            if (try self.file.readPositionalAll(io, part, @intCast(offset)) != part.len or
+                !sameMigrationFile(self.before, try self.file.stat(io))) return error.MigrationFileChanged;
+            offset += part.len;
+        }
+        try self.eof(io);
+        try self.named(io, dir, leaf);
+        return bytes;
+    }
+
+    fn verify(self: MigrationFile, io: Io, dir: Io.Dir, leaf: []const u8, expected: []const u8) !void {
+        if (self.before.size != expected.len) return error.MigrationFileChanged;
+        try self.named(io, dir, leaf);
+        var buffer: [migration_chunk]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buffer);
+        var offset: usize = 0;
+        while (offset < expected.len) {
+            const part = buffer[0..@min(buffer.len, expected.len - offset)];
+            if (try self.file.readPositionalAll(io, part, @intCast(offset)) != part.len or
+                !eq(part, expected[offset..][0..part.len])) return error.MigrationFileChanged;
+            if (!sameMigrationFile(self.before, try self.file.stat(io))) return error.MigrationFileChanged;
+            offset += part.len;
+        }
+        try self.eof(io);
+        try self.named(io, dir, leaf);
+    }
+};
+
+fn migrationBackupIdentity(io: Io, file: Io.File) !Io.File.INode {
+    const target = @import("builtin");
+    // Pinned Windows Atomic creates a synchronous write-only file. Its
+    // FileAllInformation stat requires broader access than the identity
+    // query. Query the same held native handle; do not reopen it, grant
+    // read access, or change its link/name or sharing mode.
+    if (comptime target.os.tag == .windows and std.mem.eql(u8, target.zig_version_string, "0.16.0")) {
+        const threaded = Io.Threaded.global_single_threaded.io().vtable;
+        if (io.vtable.fileStat == threaded.fileStat and !file.flags.nonblocking) {
+            const w = std.os.windows;
+            var iosb: w.IO_STATUS_BLOCK = undefined;
+            var info: w.FILE.INTERNAL_INFORMATION = undefined;
+            // Native Atomic's dirCreateFileWindows uses SYNCHRONOUS_NONALERT.
+            // The handle identity operation needs no FILE_READ_DATA.
+            switch (w.ntdll.NtQueryInformationFile(file.handle, &iosb, &info, @sizeOf(w.FILE.INTERNAL_INFORMATION), .Internal)) {
+                .SUCCESS => {
+                    if (iosb.Information != @sizeOf(w.FILE.INTERNAL_INFORMATION)) return error.MigrationFileChanged;
+                    return info.IndexNumber;
+                },
+                .ACCESS_DENIED => return error.AccessDenied,
+                .CANCELLED => return error.Canceled,
+                else => |err| return w.unexpectedStatus(err),
+            }
+        }
+    }
+    return (try file.stat(io)).inode;
+}
+
+fn migrationDigest(bytes: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return digest;
+}
+
+/// The sole in-place route: the caller names a local, quiescent legacy file,
+/// a NEW .bak sibling and the exact SHA-256 reviewed by that caller. A verified
+/// copy of every original byte survives an unsuccessful replacement attempt.
+/// No implicit upgrade, directory search, following recorded paths, or model IO.
+pub fn migrateInPlace(gpa: Allocator, io: Io, input: []const u8, backup: []const u8, expected: [32]u8) !MigrationInfo {
+    if (!migrationLeaf(backup, ".bak")) return error.InvalidMigrationPath;
+    const path = try localMigrationPath(input);
+    var parents = try MigrationParents.open(io, .cwd(), path);
+    defer parents.close(io);
+    return migrateInPlaceAt(gpa, io, parents.directory(), &parents, path.leaf, backup, expected);
+}
+
+fn migrateInPlaceAt(gpa: Allocator, io: Io, dir: Io.Dir, parents: ?*const MigrationParents, leaf: []const u8, backup: []const u8, expected: [32]u8) !MigrationInfo {
+    if (!migrationLeaf(leaf, ".jsonl") or !migrationLeaf(backup, ".bak")) return error.InvalidMigrationPath;
+    if (parents) |held| try held.verify(io);
+    const source = try MigrationFile.open(io, dir, leaf, true);
+    defer source.file.close(io);
+    const raw = try source.snapshot(gpa, io, dir, leaf);
+    defer {
+        std.crypto.secureZero(u8, raw);
+        gpa.free(raw);
+    }
+    const reviewed = migrationDigest(raw);
+    if (!eq(&reviewed, &expected)) return error.MigrationFileChanged;
+    const migration = @import("../agent/session_migration.zig");
+    var copy = try migration.migrate(gpa, raw);
+    defer copy.deinit();
+    const info: MigrationInfo = .{ .original_version = copy.original_version, .entries = copy.entries };
+    if (info.original_version == 3) return info; // already current: no backup or source writes
+    const verified = try migration.validate(gpa, copy.bytes);
+    if (verified.original_version != 3 or verified.entries != info.entries or verified.output_bytes != copy.bytes.len)
+        return error.InvalidSession;
+
+    // Make the backup durable at the file level, with private mode where
+    // supported. Publish without replacement, then reopen and verify bytes
+    // and identity. Never remove a published backup on an error or retry.
+    var original = try dir.createFileAtomic(io, backup, .{
+        .replace = false,
+        .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600),
+    });
+    defer original.deinit(io);
+    try original.file.writePositionalAll(io, raw, 0);
+    try original.file.sync(io);
+    const backup_inode = try migrationBackupIdentity(io, original.file);
+    try source.verify(io, dir, leaf, raw);
+    if (parents) |held| try held.verify(io);
+    try original.link(io);
+    const saved = try MigrationFile.open(io, dir, backup, false);
+    defer saved.file.close(io);
+    if (saved.before.inode != backup_inode) return error.MigrationFileChanged;
+    try saved.verify(io, dir, backup, raw);
+
+    var replacement = try dir.createFileAtomic(io, leaf, .{ .replace = true, .permissions = source.before.permissions });
+    defer replacement.deinit(io);
+    try replacement.file.writePositionalAll(io, copy.bytes, 0);
+    try replacement.file.sync(io);
+    try saved.verify(io, dir, backup, raw);
+    try source.verify(io, dir, leaf, raw);
+    try saved.named(io, dir, backup);
+    if (parents) |held| try held.verify(io);
+    // The nonblocking exclusive source lock coordinates cooperating writers.
+    // A portable rename has no conditional compare-and-swap against an
+    // arbitrary noncooperating filesystem actor; do not use on a live file.
+    // This single atomic replacement is the commit point; no fallible
+    // transaction work follows. Recovery uses the verified, retained backup.
+    try replacement.replace(io);
+    return info;
+}
+
 fn publish(io: Io, path: []const u8, bytes: []const u8) !void {
     var file = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = false, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
     defer file.deinit(io);
     try file.file.writePositionalAll(io, bytes, 0);
     try file.file.sync(io);
     try file.link(io);
+}
+
+test "held backup identity matches its verified linked copy and Windows refuses an actual readonly source" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const fixture =
+        \\{"type":"session","version":1,"id":"fictional-identity","cwd":"."}
+        \\{"type":"message","message":{"role":"user","content":"fictional backup witness"}}
+    ;
+    var original = try tmp.dir.createFileAtomic(t.io, "identity.bak", .{
+        .replace = false,
+        .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600),
+    });
+    defer original.deinit(t.io);
+    try original.file.writePositionalAll(t.io, fixture, 0);
+    try original.file.sync(t.io);
+    const inode = try migrationBackupIdentity(t.io, original.file);
+    try original.link(t.io);
+    const saved = try MigrationFile.open(t.io, tmp.dir, "identity.bak", false);
+    defer saved.file.close(t.io);
+    try t.expectEqual(inode, saved.before.inode);
+    try t.expect(migrationRegular(saved.before));
+    try saved.verify(t.io, tmp.dir, "identity.bak", fixture);
+
+    if (comptime @import("builtin").os.tag == .windows) {
+        // The pinned Windows stat reports default_file permissions. Force
+        // a real readonly attribute on this throwaway file only, so the
+        // actual read-write open refusal, rather than a mocked stat, proves
+        // that no backup or migration can be created for it.
+        const Native = struct {
+            extern "kernel32" fn GetFileAttributesW(path: [*:0]const u16) callconv(.winapi) u32;
+            extern "kernel32" fn SetFileAttributesW(path: [*:0]const u16, attributes: u32) callconv(.winapi) i32;
+        };
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "readonly.jsonl", .data = fixture });
+        const abs = try tmp.dir.realPathFileAlloc(t.io, "readonly.jsonl", t.allocator);
+        defer t.allocator.free(abs);
+        const wide = try std.unicode.utf8ToUtf16LeAllocZ(t.allocator, abs);
+        defer t.allocator.free(wide);
+        const readonly: u32 = @bitCast(std.os.windows.FILE.ATTRIBUTE{ .READONLY = true });
+        const original_attributes = Native.GetFileAttributesW(wide.ptr);
+        if (original_attributes == 0xffffffff) return error.TestUnexpectedResult;
+        if (Native.SetFileAttributesW(wide.ptr, original_attributes | readonly) == 0) return error.TestUnexpectedResult;
+        var restore_attributes = true;
+        defer if (restore_attributes) {
+            _ = Native.SetFileAttributesW(wide.ptr, original_attributes);
+        };
+        const observed_attributes = Native.GetFileAttributesW(wide.ptr);
+        try t.expect(observed_attributes != 0xffffffff and observed_attributes & readonly != 0);
+        try t.expectError(error.AccessDenied, migrateInPlaceAt(t.allocator, t.io, tmp.dir, null, "readonly.jsonl", "readonly.bak", migrationDigest(fixture)));
+        const same = try tmp.dir.readFileAlloc(t.io, "readonly.jsonl", t.allocator, .limited(4096));
+        defer t.allocator.free(same);
+        try t.expectEqualStrings(fixture, same);
+        try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "readonly.bak", .{ .follow_symlinks = false }));
+        try t.expect(Native.SetFileAttributesW(wide.ptr, original_attributes) != 0);
+        restore_attributes = false;
+    }
+}
+
+test "explicit legacy migration preserves predecessor bytes across prepare and replace refusals" {
+    const t = std.testing;
+    const fixture =
+        \\{"type":"session","version":1,"id":"private-fixture","cwd":"."}
+        \\{"type":"message","message":{"role":"hookMessage","content":"private fictional message"}}
+    ;
+    const Probe = struct {
+        const Stage = enum { linked_source, backup_denied, canceled, stale_source, stale_backup, replace_denied };
+        threadlocal var stage: Stage = .backup_denied;
+        threadlocal var directory: Io.Dir = undefined;
+        threadlocal var staged: bool = false;
+        threadlocal var denied_replace: bool = false;
+
+        fn create(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.CreateFileAtomicOptions) Io.Dir.CreateFileAtomicError!Io.File.Atomic {
+            if (dir.handle == directory.handle) {
+                if (eq(path, "source.bak") and stage == .backup_denied) return error.AccessDenied;
+                if (eq(path, "source.jsonl") and options.replace) {
+                    if (stage == .canceled) return error.Canceled;
+                    staged = true;
+                }
+            }
+            return t.io.vtable.dirCreateFileAtomic(userdata, dir, path, options);
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            var meta = try t.io.vtable.dirStatFile(userdata, dir, path, options);
+            if (dir.handle == directory.handle) {
+                if (stage == .linked_source and eq(path, "source.jsonl")) meta.nlink = 2;
+                if (staged and ((stage == .stale_backup and eq(path, "source.bak")) or
+                    (stage == .stale_source and eq(path, "source.jsonl")))) meta.inode +%= 1;
+            }
+            return meta;
+        }
+
+        fn rename(userdata: ?*anyopaque, old_dir: Io.Dir, old: []const u8, new_dir: Io.Dir, new: []const u8) Io.Dir.RenameError!void {
+            if (stage == .replace_denied and new_dir.handle == directory.handle and eq(new, "source.jsonl")) {
+                denied_replace = true;
+                return error.AccessDenied;
+            }
+            return t.io.vtable.dirRename(userdata, old_dir, old, new_dir, new);
+        }
+    };
+    var vtable = t.io.vtable.*;
+    vtable.dirCreateFileAtomic = Probe.create;
+    vtable.dirStatFile = Probe.stat;
+    vtable.dirRename = Probe.rename;
+    const fault_io: Io = .{ .userdata = t.io.userdata, .vtable = &vtable };
+    for ([_]Probe.Stage{ .linked_source, .backup_denied, .canceled, .stale_source, .stale_backup, .replace_denied }) |stage| {
+        var tmp = t.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        Probe.stage = stage;
+        Probe.directory = tmp.dir;
+        Probe.staged = false;
+        Probe.denied_replace = false;
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "source.jsonl", .data = fixture });
+        const failure: anyerror = switch (stage) {
+            .linked_source => error.ExpectedMigrationFile,
+            .backup_denied, .replace_denied => error.AccessDenied,
+            .canceled => error.Canceled,
+            .stale_source, .stale_backup => error.MigrationFileChanged,
+        };
+        try t.expectError(failure, migrateInPlaceAt(t.allocator, fault_io, tmp.dir, null, "source.jsonl", "source.bak", migrationDigest(fixture)));
+        const source = try tmp.dir.readFileAlloc(t.io, "source.jsonl", t.allocator, .limited(4096));
+        defer t.allocator.free(source);
+        try t.expectEqualStrings(fixture, source);
+        const retained = stage != .linked_source and stage != .backup_denied;
+        if (retained) {
+            const backup = try tmp.dir.readFileAlloc(t.io, "source.bak", t.allocator, .limited(4096));
+            defer t.allocator.free(backup);
+            try t.expectEqualStrings(fixture, backup);
+        } else try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "source.bak", .{ .follow_symlinks = false }));
+        try t.expectEqual(stage == .replace_denied, Probe.denied_replace);
+        // No uncommitted temporary file remains after these returned errors.
+        var iter = tmp.dir.iterate();
+        var count: usize = 0;
+        while (try iter.next(t.io)) |entry| {
+            try t.expect(eq(entry.name, "source.jsonl") or (retained and eq(entry.name, "source.bak")));
+            count += 1;
+        }
+        try t.expectEqual(@as(usize, if (retained) 2 else 1), count);
+    }
+}
+
+test "explicit in-place migration does not traverse a reparse component or lose backup on parent identity change" {
+    const t = std.testing;
+    const fixture =
+        \\{"type":"session","version":2,"id":"fictional","cwd":"."}
+        \\{"type":"message","id":"start","parentId":null,"message":{"role":"hookMessage","content":"fictional"}}
+    ;
+    const Probe = struct {
+        threadlocal var reparse: bool = false;
+        threadlocal var replaced_parent: bool = false;
+        threadlocal var child_opens: usize = 0;
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (eq(path, "outer")) child_opens += 1;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, options);
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            var meta = try t.io.vtable.dirStatFile(userdata, dir, path, options);
+            if (eq(path, "outer")) {
+                // A pinned Windows non-surrogate reparse point is .unknown.
+                if (reparse) meta.kind = .unknown;
+                if (replaced_parent) meta.inode +%= 1;
+            }
+            return meta;
+        }
+
+        fn create(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.CreateFileAtomicOptions) Io.Dir.CreateFileAtomicError!Io.File.Atomic {
+            if (options.replace and eq(path, "source.jsonl")) replaced_parent = true;
+            return t.io.vtable.dirCreateFileAtomic(userdata, dir, path, options);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "outer/inner");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "outer/inner/source.jsonl", .data = fixture });
+    var vtable = t.io.vtable.*;
+    vtable.dirOpenDir = Probe.openDir;
+    vtable.dirStatFile = Probe.stat;
+    vtable.dirCreateFileAtomic = Probe.create;
+    const fault_io: Io = .{ .userdata = t.io.userdata, .vtable = &vtable };
+    const path = try localMigrationPath("outer/inner/source.jsonl");
+    Probe.reparse = true;
+    Probe.replaced_parent = false;
+    Probe.child_opens = 0;
+    try t.expectError(error.InvalidMigrationPath, MigrationParents.open(fault_io, tmp.dir, path));
+    try t.expectEqual(@as(usize, 0), Probe.child_opens);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "outer/inner/source.bak", .{ .follow_symlinks = false }));
+
+    Probe.reparse = false;
+    var parents = try MigrationParents.open(fault_io, tmp.dir, path);
+    defer parents.close(fault_io);
+    try t.expectEqual(@as(usize, 1), Probe.child_opens);
+    try t.expectError(error.MigrationFileChanged, migrateInPlaceAt(t.allocator, fault_io, parents.directory(), &parents, path.leaf, "source.bak", migrationDigest(fixture)));
+    try t.expect(Probe.replaced_parent);
+    const source = try tmp.dir.readFileAlloc(t.io, "outer/inner/source.jsonl", t.allocator, .limited(4096));
+    defer t.allocator.free(source);
+    const backup = try tmp.dir.readFileAlloc(t.io, "outer/inner/source.bak", t.allocator, .limited(4096));
+    defer t.allocator.free(backup);
+    try t.expectEqualStrings(fixture, source);
+    try t.expectEqualStrings(fixture, backup);
 }
 
 test "archive active branch, model metadata, millisecond timestamps and unknown costs" {

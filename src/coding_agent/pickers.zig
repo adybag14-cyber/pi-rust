@@ -677,7 +677,7 @@ test "transcript browse paint caps graphemes without losing old search labels or
     try t.expectEqual(flattened_label.len, browsePreviewPaintEnd(flattened_join, flattened_label));
 }
 
-fn takeOwnedTreeUserDraft(store: *session.Store, io: Io, gpa: Allocator, sess: *const session.Session, chosen: *const session.SessionEntry) !?[]u8 {
+fn ownedTreeUserParent(store: *const session.Store, sess: *const session.Session, chosen: *const session.SessionEntry) ?[]const u8 {
     if (sess != &store.session or !store.exists or store.path == null or sess.dirty or sess.foreign_source or sess.parent_session != null or
         chosen.kind != .message or !eq(chosen.role, "user") or chosen.hiddenCustom() or chosen.context_reset or chosen.is_error or
         chosen.custom_type != null or chosen.projected_assistant_rpc_text != null or chosen.source_stamp != null) return null;
@@ -687,8 +687,13 @@ fn takeOwnedTreeUserDraft(store: *session.Store, io: Io, gpa: Allocator, sess: *
     const body = chosen.content;
     if (!editor.validDraft(body) or std.mem.indexOf(u8, body, "[image omitted]") != null or
         std.mem.indexOf(u8, body, " image attachment(s) omitted from history]") != null) return null;
+    return parent;
+}
 
-    const draft = try gpa.dupe(u8, body);
+fn takeOwnedTreeUserDraft(store: *session.Store, io: Io, gpa: Allocator, sess: *const session.Session, chosen: *const session.SessionEntry) !?[]u8 {
+    const parent = ownedTreeUserParent(store, sess, chosen) orelse return null;
+
+    const draft = try gpa.dupe(u8, chosen.content);
     errdefer gpa.free(draft);
     try store.ensureCurrent(io);
     if (sess.lastEntryId()) |tip| {
@@ -704,6 +709,222 @@ fn keepCurrentAssistantTreeTip(store: *const session.Store, io: Io, sess: *const
     if (!eq(tip, chosen.id)) return false;
     try store.ensureCurrent(io);
     return true;
+}
+
+const BranchSummaryChoice = union(enum) {
+    closed,
+    back,
+    plain,
+    generate: []const u8,
+};
+
+const BranchSummarySelection = enum { closed, back, plain, generate, custom };
+const BranchSummaryInstructions = union(enum) { closed, retry, value: []const u8 };
+
+fn readBranchSummaryInstructions(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize) !BranchSummaryInstructions {
+    const field = @import("../tui/label_field.zig");
+    const answer = field.read(a, reader, io, width, "") catch |err| switch (err) {
+        error.EndOfStream => return .closed,
+        else => return err,
+    };
+    return switch (answer) {
+        .cancelled, .rejected, .unchanged => .retry,
+        .value => |text| .{ .value = text },
+    };
+}
+
+// Separately model the prompt transition: cancelling custom instructions
+// returns to the summary selector, not to the tree or a provider call.
+fn chooseBranchSummary(ui: anytype) !BranchSummaryChoice {
+    while (true) switch (try ui.choose()) {
+        .closed => return .closed,
+        .back => return .back,
+        .plain => return .plain,
+        .generate => return .{ .generate = "" },
+        .custom => switch (try ui.custom()) {
+            .closed => return .closed,
+            .retry => continue,
+            .value => |text| return .{ .generate = text },
+        },
+    };
+}
+
+const BranchSummaryUI = struct {
+    ctx: slash.SlashContext,
+    reader: *Io.Reader,
+    a: Allocator,
+
+    fn choose(self: BranchSummaryUI) !BranchSummarySelection {
+        var cancelled = false;
+        const selected = try selectFlatTracked(self.ctx, self.reader, "Summarize branch? (configured callback)", &.{
+            "No summary", "Summarize", "Summarize with custom prompt",
+        }, 0, .blocked_question, &cancelled);
+        if (cancelled) return .back;
+        return switch (selected orelse return .closed) {
+            0 => .plain,
+            1 => .generate,
+            2 => .custom,
+            else => unreachable,
+        };
+    }
+
+    fn custom(self: BranchSummaryUI) !BranchSummaryInstructions {
+        // Reuse a literal, bounded picker field; no prompt history, slash
+        // dispatch, external editor, clipboard or hidden paste admission.
+        const keyboard = @import("../tui/terminal.zig").Keyboard.enter(self.ctx.io) orelse return error.PickerUnavailable;
+        var restore = true;
+        defer if (restore) keyboard.restore() catch {};
+        try render.printLine(self.ctx.io, "Custom summarization instructions (256 bytes max; Ctrl+C cancels)");
+        const answer = try readBranchSummaryInstructions(self.a, self.reader, self.ctx.io, keyboard.columns);
+        keyboard.restore() catch return error.TerminalRestoreFailed;
+        restore = false;
+        return answer;
+    }
+};
+
+const BranchSummaryContext = struct {
+    provider: @import("branch_preview.zig").SummaryProvider,
+    options: @import("branch_preview.zig").GenerationOptions,
+};
+
+fn branchSummaryContext(ctx: slash.SlashContext, store: *const session.Store, target: []const u8) ?BranchSummaryContext {
+    const provider = ctx.branch_summary_provider orelse return null;
+    if (!ctx.local_fullscreen or !ctx.local_transcript_viewport or ctx.sess != &store.session or !store.exists or store.path == null or
+        ctx.sess.dirty or ctx.sess.foreign_source or ctx.sess.parent_session != null or
+        !(Io.File.stdin().isTty(ctx.io) catch false) or !(Io.File.stdout().isTty(ctx.io) catch false)) return null;
+    const live = ctx.live orelse return null;
+    const policy = (live.settings orelse return null).branch_summary;
+    if (policy.skip_prompt) return null;
+    const topology = @import("branch_preview.zig").preview(ctx.sess, target) catch return null;
+    if (topology.leaving == 0) return null;
+    return .{ .provider = provider, .options = .{ .policy = policy, .context_window = live.agent_cfg.compaction.window() } };
+}
+
+fn selectGeneratedTree(store: *session.Store, io: Io, a: Allocator, sess: *const session.Session, chosen: *const session.SessionEntry, config: BranchSummaryContext) !Result {
+    if (sess != &store.session or (sess.entry(chosen.id) orelse return error.InvalidSession) != chosen) return error.InvalidSession;
+    const parent = ownedTreeUserParent(store, sess, chosen);
+    const draft = if (parent != null) try a.dupe(u8, chosen.content) else null;
+    errdefer if (draft) |text| a.free(text);
+    try @import("branch_preview.zig").generateAndSelect(store, io, parent orelse chosen.id, config.options, config.provider);
+    return .{ .switched = draft };
+}
+
+test "tree branch summary prompt distinguishes no summary cancellation and custom prompt retry" {
+    const t = std.testing;
+    const Fixture = struct {
+        selections: []const BranchSummarySelection,
+        instructions: []const BranchSummaryInstructions = &.{},
+        chosen: usize = 0,
+        edited: usize = 0,
+
+        fn choose(self: *@This()) !BranchSummarySelection {
+            if (self.chosen == self.selections.len) return error.UnexpectedFixtureChoice;
+            defer self.chosen += 1;
+            return self.selections[self.chosen];
+        }
+
+        fn custom(self: *@This()) !BranchSummaryInstructions {
+            if (self.edited == self.instructions.len) return error.UnexpectedFixtureEdit;
+            defer self.edited += 1;
+            return self.instructions[self.edited];
+        }
+    };
+    var no_summary: Fixture = .{ .selections = &.{ .custom, .plain }, .instructions = &.{.retry} };
+    try t.expect((try chooseBranchSummary(&no_summary)) == .plain);
+    try t.expectEqual(@as(usize, 2), no_summary.chosen);
+    try t.expectEqual(@as(usize, 1), no_summary.edited);
+    var back: Fixture = .{ .selections = &.{ .custom, .back }, .instructions = &.{.retry} };
+    try t.expect((try chooseBranchSummary(&back)) == .back);
+    try t.expectEqual(@as(usize, 1), back.edited);
+    var custom: Fixture = .{ .selections = &.{ .custom, .custom }, .instructions = &.{ .retry, .{ .value = "fixture focus" } } };
+    const value = try chooseBranchSummary(&custom);
+    try t.expect(value == .generate);
+    try t.expectEqualStrings("fixture focus", value.generate);
+    try t.expectEqual(@as(usize, 2), custom.edited);
+    var normal: Fixture = .{ .selections = &.{.generate} };
+    try t.expectEqualStrings("", (try chooseBranchSummary(&normal)).generate);
+    var closed: Fixture = .{ .selections = &.{.custom}, .instructions = &.{.closed} };
+    try t.expect((try chooseBranchSummary(&closed)) == .closed);
+}
+
+test "tree custom summary field remains literal bounded and preserves the next input" {
+    const t = std.testing;
+    const a = t.allocator;
+    var input = Io.Reader.fixed("/quit literal summary focus\rZ");
+    const instructions = try readBranchSummaryInstructions(a, &input, null, 80);
+    try t.expect(instructions == .value);
+    defer a.free(instructions.value);
+    try t.expectEqualStrings("/quit literal summary focus", instructions.value);
+    try t.expectEqual(@as(u8, 'Z'), try input.takeByte());
+    for ([_][]const u8{
+        "discarded\x03Z",
+        "/login fictional-marker\rZ",
+        "x" ** 257 ++ "\rZ",
+        "\x1b[200~fictional pasted text\r\x1b[201~\rZ",
+        "\rZ",
+    }) |keys| {
+        var refused = Io.Reader.fixed(keys);
+        try t.expect((try readBranchSummaryInstructions(a, &refused, null, 80)) == .retry);
+        try t.expectEqual(@as(u8, 'Z'), try refused.takeByte());
+    }
+    var eof = Io.Reader.fixed("");
+    try t.expect((try readBranchSummaryInstructions(a, &eof, null, 80)) == .closed);
+}
+
+test "tree generated summary navigates before a selected native user draft and preserves literal text" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(t.io, &dir_buf)];
+    var store = try session.Store.open(a, t.io, dir, dir, .{ .session_id = "fictional-tree-summary-draft" });
+    defer store.deinit();
+    const root = try store.session.appendMessage(null, "user", "fictional root", null, null);
+    const parent_id = try store.session.appendMessage(root, "assistant", "fictional parent", null, null);
+    const parent_copy = try a.dupe(u8, parent_id);
+    defer a.free(parent_copy);
+    const chosen_id = try store.session.appendMessage(parent_id, "user", "/quit literal fictional draft", null, null);
+    const chosen_copy = try a.dupe(u8, chosen_id);
+    defer a.free(chosen_copy);
+    const active = try store.session.appendMessage(chosen_id, "assistant", "fictional outgoing response", null, null);
+    const active_copy = try a.dupe(u8, active);
+    defer a.free(active_copy);
+    try store.save(t.io);
+    const generated = @import("../agent/summary_provider.zig");
+    const Fixture = struct {
+        calls: usize = 0,
+
+        fn summarize(raw: ?*anyopaque, request: generated.Request, output: []u8) !usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            try t.expectEqual(.branch, request.purpose);
+            try t.expectEqualStrings("fixture focus", request.custom_instructions);
+            try t.expectEqual(@as(usize, 2), request.rows.len);
+            try t.expectEqualStrings("/quit literal fictional draft", request.rows[0].text);
+            try t.expectEqualStrings("fictional outgoing response", request.rows[1].text);
+            const result = "fictional summary result";
+            @memcpy(output[0..result.len], result);
+            return result.len;
+        }
+    };
+    var fixture: Fixture = .{};
+    const result = try selectGeneratedTree(&store, t.io, a, &store.session, store.session.entry(chosen_copy).?, .{
+        .provider = .{ .context = &fixture, .summarize = Fixture.summarize },
+        .options = .{ .policy = .{}, .context_window = 32_768, .custom_instructions = "fixture focus" },
+    });
+    try t.expect(result == .switched);
+    const draft = result.switched orelse return error.ExpectedFixtureDraft;
+    defer a.free(draft);
+    try t.expectEqualStrings("/quit literal fictional draft", draft);
+    try t.expectEqual(@as(usize, 1), fixture.calls);
+    const summary = store.session.entry(store.session.lastEntryId().?).?;
+    try t.expectEqual(.summary, summary.kind);
+    try t.expectEqualStrings(parent_copy, summary.parent_id.?);
+    try t.expectEqualStrings("[Branch summary]\nfictional summary result", summary.content);
+    try t.expectEqualStrings(draft, store.session.entry(chosen_copy).?.content);
+    try t.expect(store.session.entry(active_copy) != null);
+    try t.expect(!store.session.dirty);
 }
 
 fn treeRowText(a: std.mem.Allocator, row: tree_project.Row, e: session.SessionEntry, row_index: usize, selected: usize, label: ?[]const u8) ![]u8 {
@@ -1281,43 +1502,87 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             if (ctx.bindings) |bindings| .{ .bindings = bindings, .selected = &copy_requested } else null
         else
             null;
-        const chosen = try selectTracked(ctx, reader, "Select branch tip", labels, view.selected, layout, .{
-            .tree = tree_keys,
-            .direct_tree_filter_toggles = true,
-            .owned_tree_all_toggle = cancelled == null and ctx.local_fullscreen and ctx.local_transcript_viewport and ctx.sess == &store.session,
-            .moves = profileMoves(ctx),
-            .tree_copy = copy,
-            .editable_tree = if (edit_enabled) .{
-                .context = &label_state,
-                .rows = labels,
-                .current = TreeLabelState.current,
-                .apply = TreeLabelState.apply,
-            } else null,
-        }, cancelled) orelse return .handled;
-        const chosen_entry = &entries[view.rows[chosen].index];
-        if (copy_requested) {
-            const visible_message = chosen_entry.kind == .message and !chosen_entry.hiddenCustom() and
-                !chosen_entry.context_reset and !chosen_entry.is_error and
-                (eq(chosen_entry.role, "user") or eq(chosen_entry.role, "assistant"));
-            try slash.requestTerminalCopy(ctx, if (visible_message) chosen_entry.content else "");
-            return .handled;
-        }
-        if (cancelled == null and ctx.local_fullscreen and ctx.local_transcript_viewport) {
-            if (try takeOwnedTreeUserDraft(store, ctx.io, ctx.gpa, ctx.sess, chosen_entry)) |draft| {
-                errdefer ctx.gpa.free(draft);
-                try render.printLine(ctx.io, "Branch selected. Edit the literal draft; Enter sends, Ctrl+C discards.");
-                return .{ .switched = draft };
+        var initial = view.selected;
+        var active_layout = layout;
+        while (true) {
+            copy_requested = false;
+            const chosen = try selectTracked(ctx, reader, "Select branch tip", labels, initial, active_layout, .{
+                .tree = tree_keys,
+                .direct_tree_filter_toggles = true,
+                .owned_tree_all_toggle = cancelled == null and ctx.local_fullscreen and ctx.local_transcript_viewport and ctx.sess == &store.session,
+                .moves = profileMoves(ctx),
+                .tree_copy = copy,
+                .editable_tree = if (edit_enabled) .{
+                    .context = &label_state,
+                    .rows = labels,
+                    .current = TreeLabelState.current,
+                    .apply = TreeLabelState.apply,
+                } else null,
+            }, cancelled) orelse return .handled;
+            const chosen_entry = &entries[view.rows[chosen].index];
+            if (copy_requested) {
+                const visible_message = chosen_entry.kind == .message and !chosen_entry.hiddenCustom() and
+                    !chosen_entry.context_reset and !chosen_entry.is_error and
+                    (eq(chosen_entry.role, "user") or eq(chosen_entry.role, "assistant"));
+                try slash.requestTerminalCopy(ctx, if (visible_message) chosen_entry.content else "");
+                return .handled;
             }
+            if (cancelled == null and ctx.local_fullscreen and ctx.local_transcript_viewport) {
+                const target = ownedTreeUserParent(store, ctx.sess, chosen_entry) orelse chosen_entry.id;
+                if (branchSummaryContext(ctx, store, target)) |configured_summary| {
+                    // A modal cancellation restores this exact original row in
+                    // an unfiltered view; no leaf or draft has yet been taken.
+                    initial = chosen;
+                    active_layout = .{ .tree = nodes };
+                    switch (try chooseBranchSummary(BranchSummaryUI{ .ctx = ctx, .reader = reader, .a = a })) {
+                        .closed => return .handled,
+                        .back => continue,
+                        .plain => {},
+                        .generate => |instructions| {
+                            var config = configured_summary;
+                            config.options.custom_instructions = instructions;
+                            const navigated = selectGeneratedTree(store, ctx.io, ctx.gpa, ctx.sess, chosen_entry, config) catch |err| switch (err) {
+                                error.Aborted => {
+                                    try render.printLine(ctx.io, "Branch summarization cancelled.");
+                                    continue;
+                                },
+                                error.NoEligibleBranchSummary, error.SummaryLimit, error.InvalidSummaryInput => {
+                                    try render.printLine(ctx.io, "No eligible bounded branch summary. Nothing changed.");
+                                    continue;
+                                },
+                                else => {
+                                    // No callback-controlled text or error
+                                    // payload is echoed to the terminal.
+                                    try render.printLine(ctx.io, "Branch summary not saved. Navigation cancelled.");
+                                    return .handled;
+                                },
+                            };
+                            // The atomic save has already committed. A failed
+                            // status paint must not turn that into a refusal.
+                            render.printLine(ctx.io, if (navigated.switched != null)
+                                "Branch summary saved. Edit the literal draft; Enter sends, Ctrl+C discards."
+                            else
+                                "Branch selected with a saved summary.") catch {};
+                            return navigated;
+                        },
+                    }
+                }
+                if (try takeOwnedTreeUserDraft(store, ctx.io, ctx.gpa, ctx.sess, chosen_entry)) |draft| {
+                    errdefer ctx.gpa.free(draft);
+                    try render.printLine(ctx.io, "Branch selected. Edit the literal draft; Enter sends, Ctrl+C discards.");
+                    return .{ .switched = draft };
+                }
+            }
+            if (cancelled == null and ctx.local_fullscreen and ctx.local_transcript_viewport and
+                try keepCurrentAssistantTreeTip(store, ctx.io, ctx.sess, chosen_entry))
+            {
+                try render.printLine(ctx.io, "Already at this point");
+            } else {
+                try store.selectLeaf(ctx.io, chosen_entry.id);
+                try render.printLine(ctx.io, "Branch selected.");
+            }
+            return .{ .switched = null };
         }
-        if (cancelled == null and ctx.local_fullscreen and ctx.local_transcript_viewport and
-            try keepCurrentAssistantTreeTip(store, ctx.io, ctx.sess, chosen_entry))
-        {
-            try render.printLine(ctx.io, "Already at this point");
-        } else {
-            try store.selectLeaf(ctx.io, chosen_entry.id);
-            try render.printLine(ctx.io, "Branch selected.");
-        }
-        return .{ .switched = null };
     }
 
     var labels: std.ArrayList([]const u8) = .empty;

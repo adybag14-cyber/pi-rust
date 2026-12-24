@@ -1512,7 +1512,7 @@ const Menu = struct {
                 8, 127 => self.changeQueryLength(@import("grapheme.zig").previous(self.query[0..self.len], self.len)),
                 0x1b, '\t', 0x10, 0x0e => {
                     if (b == 0x1b) if (self.fork_escape_timeout_ms) |timeout_ms| {
-                        if (io) |channel| switch (try tty.waitPosixEscapeByte(reader, channel, timeout_ms)) {
+                        if (io) |channel| switch (try tty.waitOwnedForkEscapeByte(reader, channel, timeout_ms)) {
                             .expired => return self.reportCancellation(),
                             // Keep buffered or readable sequences, and the old decoder's EOF/read error.
                             .readable, .closed_or_unavailable => {},

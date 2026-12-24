@@ -735,6 +735,9 @@ pub fn run(ctx: *Case, options: Options) !Result {
 
 fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
     if (options.mapped_thinking_fixture != null and proof != null) return error.InvalidMappedThinkingFixture;
+    const fork_escape = options.windows_fork_escape;
+    if (fork_escape and (proof != null or !driving.isWindowsForkEscapeFixture(options)))
+        return error.InvalidWindowsForkEscapeFixture;
     const transcript_motion = proof == null and driving.isTranscriptMotionFixture(options);
     if (transcript_motion) try driving.checkTranscriptMotionReadinessControls(ctx.io, options);
     const mapped_thinking_runtime = options.mapped_thinking_fixture == .runtime;
@@ -796,6 +799,18 @@ fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
                 if (proc.expired(ctx.io, drive.deadline) or proc.expired(ctx.io, deadline)) return error.PtyStepTimeout;
                 std.debug.print("ConPTY transcript returned composer: cursor={d} captured={d}\n", .{ drive.cursor, capture.items.len });
             }
+            if (fork_escape and drive.index == 6) {
+                if (!std.mem.eql(u8, keys, "/session\r") or drive.cursor > capture.items.len)
+                    return error.InvalidWindowsForkEscapeFixture;
+                // Nothing follows the lone Escape until the actual fresh
+                // empty raw composer is independently observed on its
+                // exclusive ConPTY, not just inferred from a text marker.
+                const observer_deadline = if (drive.deadline.raw.nanoseconds < deadline.raw.nanoseconds) drive.deadline else deadline;
+                if (proc.expired(ctx.io, observer_deadline)) return error.PtyStepTimeout;
+                _ = try waitComposerObserver(ctx, console, output.read.?, &capture, observer_deadline, .mapped_thinking_empty, child.pid);
+                if (proc.expired(ctx.io, drive.deadline) or proc.expired(ctx.io, deadline)) return error.PtyStepTimeout;
+                std.debug.print("ConPTY fork lone Escape returned empty composer before later keys: cursor={d} captured={d}\n", .{ drive.cursor, capture.items.len });
+            }
             if (mapped_thinking_runtime and drive.index == 10) {
                 if (!driving.mappedThinkingMediumReady(drive, capture.items) or !std.mem.eql(u8, keys, "\x1b[18~"))
                     return error.FixtureMissingFreshMappedThinkingMedium;
@@ -850,7 +865,35 @@ fn runMode(ctx: *Case, options: Options, proof: ?IdleComposerProof) !Result {
                     (proc.expired(ctx.io, drive.deadline) or proc.expired(ctx.io, deadline))) return error.PtyStepTimeout;
                 if (mapped_thinking_runtime and drive.index == 10 and
                     (proc.expired(ctx.io, drive.deadline) or proc.expired(ctx.io, deadline))) return error.PtyStepTimeout;
-                const count = if (proof != null and drive.index == 1) split: {
+                const count = if (fork_escape and drive.index == 1) split_fork: {
+                    if (!std.mem.eql(u8, keys, "\x1b[A") or drive.offset != 0)
+                        return error.InvalidWindowsForkEscapeFixture;
+                    const cursor = capture.items.len;
+                    // The private transport gets an incomplete CSI prefix
+                    // alone for longer than either admitted Escape timeout.
+                    // Do not infer the host's internal console read boundary.
+                    const first = try writeComposerKeys(input.write.?, keys[0..2]);
+                    if (first != 2) return error.InvalidWindowsForkEscapeFixture;
+                    const started = Io.Timestamp.now(ctx.io, .awake).toMilliseconds();
+                    const held = proc.now(ctx.io, 75);
+                    while (!proc.expired(ctx.io, held)) {
+                        _ = try drain(ctx, output.read.?, &capture, false);
+                        if (std.mem.indexOf(u8, capture.items[cursor..], "session entries") != null or
+                            std.mem.indexOf(u8, capture.items[cursor..], "[1/2] Filter:") != null or
+                            std.mem.indexOf(u8, capture.items[cursor..], "Forked. Edit the literal draft") != null)
+                            return error.FixtureIncompleteForkSequenceChangedView;
+                        try Io.sleep(ctx.io, .fromMilliseconds(2), .awake);
+                    }
+                    if (WaitForSingleObject(child.process, 0) != wait_timeout or
+                        proc.expired(ctx.io, drive.deadline) or proc.expired(ctx.io, deadline))
+                        return error.PtyStepTimeout;
+                    const elapsed = Io.Timestamp.now(ctx.io, .awake).toMilliseconds() - started;
+                    if (elapsed < 75) return error.FixtureIncompleteForkSequenceChangedView;
+                    const second = try writeComposerKeys(input.write.?, keys[2..]);
+                    if (second != 1) return error.InvalidWindowsForkEscapeFixture;
+                    std.debug.print("ConPTY fork split CSI prefix held {d}ms before remainder\n", .{elapsed});
+                    break :split_fork first + second;
+                } else if (proof != null and drive.index == 1) split: {
                     // Two real host writes, not a claim about whether the
                     // console host returns two UTF-16 reads to the app.
                     const first = try writeComposerKeys(input.write.?, keys[0..idle_split_at]);
