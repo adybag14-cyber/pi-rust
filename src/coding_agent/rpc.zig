@@ -3396,7 +3396,7 @@ test "successive explicit manual RPC factory attempts each own a new request and
         failed_opens: usize = 0,
         fail_next: bool = true,
         ordinary_calls: std.atomic.Value(usize) = .init(0),
-        reports: [3]Report = .{ .{}, .{}, .{} },
+        reports: [4]Report = .{ .{}, .{}, .{}, .{} },
 
         fn forbidden(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
             const self: *Owner = @ptrCast(@alignCast(raw));
@@ -3435,14 +3435,15 @@ test "successive explicit manual RPC factory attempts each own a new request and
             const report = &lease.owner.reports[lease.index];
             _ = report.calls.fetchAdd(1, .release);
             defer _ = report.exits.fetchAdd(1, .release);
+            if (lease.index == 0) return error.ClientAdmittedAfterFailedStartFrame;
             try t.expectEqualStrings("[]", tools);
             try t.expectEqual(@as(usize, 2), messages.len);
             const wire = try std.json.parseFromSlice(Value, alloc, messages[1].content, .{});
             defer wire.deinit();
             try t.expectEqualStrings("compaction", try str(wire.value, "purpose"));
-            const focus = [_][]const u8{ "first fictional focus", "second fictional focus", "third fictional focus" };
+            const focus = [_][]const u8{ "failed start focus", "first fictional focus", "second fictional focus", "third fictional focus" };
             try t.expectEqualStrings(focus[lease.index], try str(wire.value, "customInstructions"));
-            if (lease.index == 1) {
+            if (lease.index == 2) {
                 report.blocked.wait(lease.io) catch |err| {
                     if (err != error.Canceled) return err;
                     report.cancelled.store(true, .release);
@@ -3452,12 +3453,12 @@ test "successive explicit manual RPC factory attempts each own a new request and
             // First response reports real test usage but fails text
             // validation; second reports usage while losing cancellation;
             // third must independently commit with another usage value.
-            const content = try alloc.dupe(u8, if (lease.index == 0) " " else "fictional independent summary");
+            const content = try alloc.dupe(u8, if (lease.index == 1) " " else "fictional independent summary");
             errdefer alloc.free(content);
             return .{
                 .content = content,
                 .tool_calls = try alloc.alloc(ai.ToolCall, 0),
-                .usage = .{ .input = @as(u64, @intCast(lease.index + 1)) * 11, .output = 3 },
+                .usage = .{ .input = @as(u64, @intCast(lease.index)) * 11, .output = 3 },
             };
         }
 
@@ -3471,7 +3472,8 @@ test "successive explicit manual RPC factory attempts each own a new request and
         fn close(raw: ?*anyopaque, alloc: Allocator) void {
             const lease: *Lease = @ptrCast(@alignCast(raw.?));
             const report = &lease.owner.reports[lease.index];
-            report.joined_and_observed_at_close = report.calls.load(.acquire) == 1 and report.exits.load(.acquire) == 1 and report.observations == 1;
+            const expected_calls: usize = if (lease.index == 0) 0 else 1;
+            report.joined_and_observed_at_close = report.calls.load(.acquire) == expected_calls and report.exits.load(.acquire) == expected_calls and report.observations == 1;
             report.close_decision = lease.control.requestCancel();
             lease.owner.closed += 1;
             alloc.destroy(lease);
@@ -3487,8 +3489,8 @@ test "successive explicit manual RPC factory attempts each own a new request and
 
         fn waitBlocked(self: *Owner, worker_io: Io) !void {
             for (0..1000) |_| {
-                if (@atomicLoad(Io.Event, &self.reports[1].blocked, .acquire) == .waiting) return;
-                if (self.reports[1].exits.load(.acquire) != 0) return error.FictionalClientDidNotBlock;
+                if (@atomicLoad(Io.Event, &self.reports[2].blocked, .acquire) == .waiting) return;
+                if (self.reports[2].exits.load(.acquire) != 0) return error.FictionalClientDidNotBlock;
                 try worker_io.sleep(.fromMilliseconds(5), .awake);
             }
             return error.FictionalClientWaitTimeout;
@@ -3561,10 +3563,36 @@ test "successive explicit manual RPC factory attempts each own a new request and
     try t.expectEqual(@as(usize, 0), fake.closed);
     try t.expect(server.worker == null and server.current == null);
 
+    // Force an actual output failure on the start frame after a fresh
+    // factory lease and outer worker exist. The ready gate must never
+    // admit the client; its owner finalizes not_invoked and the input
+    // owner joins/releases exactly once even though output is unavailable.
+    var failed_start_writer: Io.Writer = .failing;
+    server.test_request_output = &failed_start_writer;
+    try t.expectError(error.WriteFailed, server.line("{\"id\":\"start-frame-failed\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"failed start focus\"}"));
+    server.test_request_output = &output.writer;
+    try t.expect(server.worker == null and server.current == null);
+    try t.expect(!server.queue.busy() and !server.queue.compacting.load(.acquire) and !server.queue.aborted());
+    try t.expectEqual(@as(usize, 1), fake.opened);
+    try t.expectEqual(@as(usize, 1), fake.closed);
+    try t.expect(fake.reports[0].joined_and_observed_at_close);
+    try t.expectEqual(@as(usize, 0), fake.reports[0].calls.load(.acquire));
+    try t.expectEqual(@as(usize, 0), fake.reports[0].exits.load(.acquire));
+    try t.expectEqual(@as(usize, 1), fake.reports[0].observations);
+    try t.expect(fake.reports[0].receipt == .not_invoked);
+    try t.expectEqual(.finished, fake.reports[0].close_decision.?);
+    try server.join();
+    try t.expectEqual(@as(usize, 1), fake.closed);
+    try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+    try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+    const after_failed_start = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(after_failed_start);
+    try t.expectEqualStrings(raw_before, after_failed_start);
+
     try t.expect(try server.line("{\"id\":\"first-owned-id\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"first fictional focus\"}"));
     try Fixture.waitIdle(&server);
-    try t.expectEqual(@as(usize, 1), fake.opened);
-    try t.expectEqual(@as(usize, 0), fake.closed);
+    try t.expectEqual(@as(usize, 2), fake.opened);
+    try t.expectEqual(@as(usize, 1), fake.closed);
     const after_refusal = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
     defer a.free(after_refusal);
     try t.expectEqualStrings(raw_before, after_refusal);
@@ -3573,14 +3601,14 @@ test "successive explicit manual RPC factory attempts each own a new request and
     // closes the prior lease before opening the next factory attempt.
     try t.expect(try server.line("{\"id\":902,\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"second fictional focus\"}"));
     try fake.waitBlocked(io);
-    try t.expectEqual(@as(usize, 2), fake.opened);
-    try t.expectEqual(@as(usize, 1), fake.closed);
-    try t.expect(fake.reports[0].joined_and_observed_at_close);
+    try t.expectEqual(@as(usize, 3), fake.opened);
+    try t.expectEqual(@as(usize, 2), fake.closed);
+    try t.expect(fake.reports[1].joined_and_observed_at_close);
     try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
     try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
     try t.expect(try server.line("{\"id\":\"cancel-second\",\"type\":\"abort\"}"));
     try Fixture.waitIdle(&server);
-    try t.expectEqual(@as(usize, 1), fake.closed);
+    try t.expectEqual(@as(usize, 2), fake.closed);
     const after_cancel = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
     defer a.free(after_cancel);
     try t.expectEqualStrings(raw_before, after_cancel);
@@ -3589,10 +3617,11 @@ test "successive explicit manual RPC factory attempts each own a new request and
     // receipt, without resetting or reusing the old adapter/decoder state.
     try t.expect(try server.line("{\"id\":\"third-owned-id\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"third fictional focus\"}"));
     try Fixture.waitIdle(&server);
-    try t.expectEqual(@as(usize, 3), fake.opened);
-    try t.expectEqual(@as(usize, 2), fake.closed);
-    try server.join();
+    try t.expectEqual(@as(usize, 4), fake.opened);
     try t.expectEqual(@as(usize, 3), fake.closed);
+    try server.join();
+    try server.join();
+    try t.expectEqual(@as(usize, 4), fake.closed);
     try t.expect(server.worker == null and server.current == null and !server.queue.busy() and !server.queue.aborted());
     try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
     try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
@@ -3600,11 +3629,15 @@ test "successive explicit manual RPC factory attempts each own a new request and
     for (&fake.reports, 0..) |*report, i| {
         try t.expect(report.joined_and_observed_at_close);
         try t.expectEqual(@as(usize, 1), report.observations);
-        try t.expectEqual(i == 1, report.cancelled.load(.acquire));
-        try t.expect(report.receipt == .response_observed);
-        try t.expectEqual(@as(u64, @intCast(i + 1)) * 11, report.receipt.response_observed.usage.?.input);
-        try t.expectEqual(@as(u64, 3), report.receipt.response_observed.usage.?.output);
-        try t.expectEqual(if (i == 2) ManualSummaryControl.CancelResult.commitment_begun else .finished, report.close_decision.?);
+        try t.expectEqual(i == 2, report.cancelled.load(.acquire));
+        if (i == 0) {
+            try t.expect(report.receipt == .not_invoked);
+        } else {
+            try t.expect(report.receipt == .response_observed);
+            try t.expectEqual(@as(u64, @intCast(i)) * 11, report.receipt.response_observed.usage.?.input);
+            try t.expectEqual(@as(u64, 3), report.receipt.response_observed.usage.?.output);
+        }
+        try t.expectEqual(if (i == 3) ManualSummaryControl.CancelResult.commitment_begun else .finished, report.close_decision.?);
     }
     try t.expect(std.meta.eql(totals, store.session.usageTotals()));
     var reopened = try session.Session.load(a, io, path);
