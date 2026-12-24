@@ -2338,6 +2338,193 @@ test "conventional skill negative basenames deny bodies and keep the last snapsh
     }
 }
 
+test "configured skill directory children apply negative basename rules before probes" {
+    const t = std.testing;
+    const plain = t.io;
+    const Probe = struct {
+        threadlocal var review_dirs: usize = 0;
+        threadlocal var other_dirs: usize = 0;
+        threadlocal var flat_stats: usize = 0;
+        threadlocal var example_probes: usize = 0;
+        threadlocal var block_review = false;
+        threadlocal var block_other = false;
+        threadlocal var block_flat = false;
+
+        fn reset(review: bool, other: bool, flat: bool) void {
+            review_dirs = 0;
+            other_dirs = 0;
+            flat_stats = 0;
+            example_probes = 0;
+            block_review = review;
+            block_other = other;
+            block_flat = flat;
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            const leaf = std.fs.path.basename(path);
+            if (eq(leaf, "review")) {
+                review_dirs += 1;
+                if (block_review) return error.AccessDenied;
+            }
+            if (eq(leaf, "other-marker")) {
+                other_dirs += 1;
+                if (block_other) return error.AccessDenied;
+            }
+            if (eq(leaf, "nested-example")) example_probes += 1;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, flags);
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            const leaf = std.fs.path.basename(path);
+            if (eq(leaf, "review")) {
+                review_dirs += 1;
+                if (block_review) return error.AccessDenied;
+            }
+            if (eq(leaf, "other-marker")) {
+                other_dirs += 1;
+                if (block_other) return error.AccessDenied;
+            }
+            if (eq(leaf, "flat-denied.md")) {
+                flat_stats += 1;
+                if (block_flat) return error.AccessDenied;
+            }
+            if (eq(leaf, "side-example.md")) example_probes += 1;
+            return t.io.vtable.dirStatFile(userdata, dir, path, flags);
+        }
+
+        fn hasBody(snap: *const Snapshot, command: []const u8, expected: []const u8) !void {
+            const body = (try snap.expand(t.allocator, command, "fixture", "fixture")) orelse return error.TestUnexpectedResult;
+            defer t.allocator.free(body);
+            try t.expect(std.mem.indexOf(u8, body, expected) != null);
+        }
+
+        fn noSkill(snap: *const Snapshot, command: []const u8) !void {
+            try t.expectError(error.UnknownSkill, snap.expand(t.allocator, command, "fixture", "fixture"));
+            for (snap.commands) |item| try t.expect(!eq(item.name, command[1..]));
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const scopes = [_]struct { dir: []const u8, prefix: []const u8 }{
+        .{ .dir = "profile", .prefix = "owner" },
+        .{ .dir = "work/.pi", .prefix = "project" },
+    };
+    for (scopes) |scope| {
+        for ([_][]const u8{ "review", "review-extra", "other-marker" }) |name| {
+            const directory = try std.fmt.allocPrint(a, "{s}/training/{s}", .{ scope.dir, name });
+            try tmp.dir.createDirPath(plain, directory);
+            try tmp.dir.writeFile(plain, .{
+                .sub_path = try std.fmt.allocPrint(a, "{s}/SKILL.md", .{directory}),
+                .data = try std.fmt.allocPrint(a, "---\nname: {s}-{s}\ndescription: Fictional marker\n---\nFictional {s}-{s} body", .{ scope.prefix, name, scope.prefix, name }),
+            });
+        }
+        for ([_][]const u8{ "flat-denied", "flat-keep", "ordinary" }) |name| {
+            try tmp.dir.writeFile(plain, .{
+                .sub_path = try std.fmt.allocPrint(a, "{s}/training/{s}.md", .{ scope.dir, name }),
+                .data = try std.fmt.allocPrint(a, "---\nname: {s}-{s}\ndescription: Fictional flat skill\n---\nFictional {s}-{s} body", .{ scope.prefix, name, scope.prefix, name }),
+            });
+        }
+        const example = try std.fmt.allocPrint(a, "{s}/training/review/nested-example", .{scope.dir});
+        try tmp.dir.createDirPath(plain, example);
+        try tmp.dir.writeFile(plain, .{
+            .sub_path = try std.fmt.allocPrint(a, "{s}/SKILL.md", .{example}),
+            .data = try std.fmt.allocPrint(a, "---\nname: {s}-nested-example\n---\nFictional nested example", .{scope.prefix}),
+        });
+        try tmp.dir.writeFile(plain, .{
+            .sub_path = try std.fmt.allocPrint(a, "{s}/training/review/side-example.md", .{scope.dir}),
+            .data = try std.fmt.allocPrint(a, "---\nname: {s}-side-example\n---\nFictional side example", .{scope.prefix}),
+        });
+        try tmp.dir.createDirPath(plain, try std.fmt.allocPrint(a, "{s}/explicit/isolated", .{scope.dir}));
+        try tmp.dir.writeFile(plain, .{
+            .sub_path = try std.fmt.allocPrint(a, "{s}/explicit/isolated/SKILL.md", .{scope.dir}),
+            .data = try std.fmt.allocPrint(a, "---\nname: {s}-explicit\n---\nFictional {s} named FILE body", .{ scope.prefix, scope.prefix }),
+        });
+    }
+    try tmp.dir.createDirPath(plain, "work/manual-cli");
+    try tmp.dir.writeFile(plain, .{ .sub_path = "work/manual-cli/SKILL.md", .data = "---\nname: explicit-cli\n---\nFictional CLI body" });
+    const owner_setting = "profile/settings.json";
+    const project_setting = "work/.pi/settings.json";
+    const initial_policy = "{\"skills\":[\"training\",\"explicit/isolated/SKILL.md\"]}";
+    try tmp.dir.writeFile(plain, .{ .sub_path = owner_setting, .data = initial_policy });
+    try tmp.dir.writeFile(plain, .{ .sub_path = project_setting, .data = initial_policy });
+    const owner = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenDir = Probe.openDir;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    defer Probe.reset(false, false, false);
+    const opts: Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .no_prompt_templates = true,
+        .no_default_append_system_prompt = true,
+        .system_prompt = "Fictional instructions.",
+        .skill_args = &.{"./manual-cli"},
+    };
+    Probe.reset(false, false, false);
+    var initial = try Snapshot.load(t.allocator, io, cwd, owner, opts);
+    defer initial.deinit();
+    try t.expect(Probe.review_dirs >= 2 and Probe.other_dirs >= 2 and Probe.flat_stats >= 2);
+    try t.expectEqual(@as(usize, 0), Probe.example_probes);
+    try Probe.hasBody(&initial, "/skill:owner-review", "Fictional owner-review body");
+    try Probe.hasBody(&initial, "/skill:project-flat-denied", "Fictional project-flat-denied body");
+    const policies = [_][]const u8{
+        "{\"skills\":[\"training\",\"explicit/isolated/SKILL.md\",\"!review\",\"!flat-denied.md\",\"!flat-keep.md\",\"+training/flat-keep.md\"]}",
+        "{\"skills\":[\"training\",\"explicit/isolated/SKILL.md\",\"!SKILL.md\",\"+training/review-extra/SKILL.md\",\"!flat-denied.md\"]}",
+        "{\"skills\":[\"training\",\"explicit/isolated/SKILL.md\",\"!flat-denied.md\",\"+training/review-extra/SKILL.md\",\"!SKILL.md\"]}",
+    };
+    for (policies, 0..) |policy, index| {
+        try tmp.dir.writeFile(plain, .{ .sub_path = owner_setting, .data = policy });
+        try tmp.dir.writeFile(plain, .{ .sub_path = project_setting, .data = policy });
+        Probe.reset(true, index != 0, true);
+        var current = try Snapshot.load(t.allocator, io, cwd, owner, opts);
+        defer current.deinit();
+        try t.expectEqual(@as(usize, 0), Probe.review_dirs + Probe.flat_stats + Probe.example_probes);
+        if (index == 0) {
+            try t.expect(Probe.other_dirs >= 2);
+        } else try t.expectEqual(@as(usize, 0), Probe.other_dirs);
+        for (scopes) |scope| {
+            for ([_][]const u8{ "review", "flat-denied", "nested-example", "side-example" }) |name| {
+                try Probe.noSkill(&current, try std.fmt.allocPrint(a, "/skill:{s}-{s}", .{ scope.prefix, name }));
+            }
+            for ([_][]const u8{ "review-extra", "ordinary", "flat-keep" }) |name| {
+                try Probe.hasBody(&current, try std.fmt.allocPrint(a, "/skill:{s}-{s}", .{ scope.prefix, name }), try std.fmt.allocPrint(a, "Fictional {s}-{s} body", .{ scope.prefix, name }));
+            }
+            const other = try std.fmt.allocPrint(a, "/skill:{s}-other-marker", .{scope.prefix});
+            if (index == 0) {
+                try Probe.hasBody(&current, other, try std.fmt.allocPrint(a, "Fictional {s}-other-marker body", .{scope.prefix}));
+            } else try Probe.noSkill(&current, other);
+            // Direct configured FILE declarations do not acquire the
+            // enumerated directory child's additional negative keys.
+            try Probe.hasBody(&current, try std.fmt.allocPrint(a, "/skill:{s}-explicit", .{scope.prefix}), try std.fmt.allocPrint(a, "Fictional {s} named FILE body", .{scope.prefix}));
+        }
+        try Probe.hasBody(&current, "/skill:explicit-cli", "Fictional CLI body");
+        try t.expectEqual(@as(usize, 0), Probe.review_dirs + Probe.flat_stats + Probe.example_probes);
+        if (index != 0) try t.expectEqual(@as(usize, 0), Probe.other_dirs);
+        if (index == policies.len - 1) {
+            var untrusted = opts;
+            untrusted.trusted = false;
+            Probe.reset(true, true, true);
+            var personal_only = try Snapshot.load(t.allocator, io, cwd, owner, untrusted);
+            defer personal_only.deinit();
+            try Probe.hasBody(&personal_only, "/skill:owner-review-extra", "Fictional owner-review-extra body");
+            try Probe.noSkill(&personal_only, "/skill:project-review-extra");
+            try t.expectEqual(@as(usize, 0), Probe.review_dirs + Probe.other_dirs + Probe.flat_stats + Probe.example_probes);
+            try tmp.dir.writeFile(plain, .{ .sub_path = project_setting, .data = "{\"skills\":[\"training\",false]}" });
+            Probe.reset(true, true, true);
+            try t.expectError(error.InvalidConfiguredSkillPath, Snapshot.load(t.allocator, io, cwd, owner, opts));
+            try t.expectEqual(@as(usize, 0), Probe.review_dirs + Probe.other_dirs + Probe.flat_stats + Probe.example_probes);
+            try Probe.hasBody(&current, "/skill:project-review-extra", "Fictional project-review-extra body");
+            try Probe.hasBody(&current, "/skill:project-explicit", "Fictional project named FILE body");
+            try Probe.noSkill(&current, "/skill:project-review");
+        }
+    }
+}
+
 test "profile skill members intersect literal declarations before member I/O" {
     const t = std.testing;
     const plain = t.io;
