@@ -1678,6 +1678,8 @@ fn start(init: std.process.Init) !void {
             if (fullscreen) {
                 const picker_result = if (resume_picker and status_resume_previous != null)
                     coding.pickers.dispatchWithNativeResumeOrigin(slash_ctx, prompt_reader, trimmed, &native_resume_origin)
+                else if (fork_picker and posix and slash_ctx.local_transcript_viewport and escape_timeout != null)
+                    coding.pickers.dispatchOwnedForkWithEscapeTimeout(slash_ctx, prompt_reader, escape_timeout.?)
                 else
                     coding.pickers.dispatch(slash_ctx, prompt_reader, trimmed);
                 const result = picker_result catch |err| switch (err) {

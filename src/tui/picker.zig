@@ -205,6 +205,7 @@ const Menu = struct {
     startup_save: ?StartupSaveGesture = null,
     owned_tree_all_toggle: bool = false,
     owned_cancelled: ?*bool = null,
+    fork_escape_timeout_ms: ?u16 = null,
     tree_copy: ?TreeCopyGesture = null,
     picker_moves: keymap.PickerMoveBindings = .{},
     transcript_moves: ?keymap.TranscriptBindings = null,
@@ -1508,6 +1509,13 @@ const Menu = struct {
                 0x15 => self.changeQueryLength(0),
                 8, 127 => self.changeQueryLength(@import("grapheme.zig").previous(self.query[0..self.len], self.len)),
                 0x1b, '\t', 0x10, 0x0e => {
+                    if (b == 0x1b) if (self.fork_escape_timeout_ms) |timeout_ms| {
+                        if (io) |channel| switch (try tty.waitPosixEscapeByte(reader, channel, timeout_ms)) {
+                            .expired => return self.reportCancellation(),
+                            // Keep buffered or readable sequences, and the old decoder's EOF/read error.
+                            .readable, .closed_or_unavailable => {},
+                        };
+                    };
                     var shortcut: ?Key = null;
                     var motion: ?@import("wheel.zig").Motion = null;
                     const action: editor.Action = switch (b) {
@@ -1698,7 +1706,11 @@ pub const PickerKeys = struct {
 };
 
 pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys) !?usize {
-    return selectMenuImpl(a, io, reader, title, labels, initial, layout, bindings, null);
+    return selectMenuImpl(a, io, reader, title, labels, initial, layout, bindings, null, null);
+}
+
+pub fn selectForkMenuWithEscapeTimeout(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, moves: keymap.PickerMoveBindings, timeout_ms: u16) !?usize {
+    return selectMenuImpl(a, io, reader, title, labels, initial, .flat, .{ .moves = moves }, null, timeout_ms);
 }
 
 pub const OwnedPickerExit = union(enum) {
@@ -1717,12 +1729,12 @@ pub fn selectMenuWithOwnedCancel(a: Allocator, io: Io, reader: *Io.Reader, title
     if (bindings.transcript != null or bindings.startup_save != null or bindings.editable_saved != null)
         return error.InvalidPickerSelection;
     var cancelled = false;
-    if (try selectMenuImpl(a, io, reader, title, labels, initial, layout, bindings, &cancelled)) |choice|
+    if (try selectMenuImpl(a, io, reader, title, labels, initial, layout, bindings, &cancelled, null)) |choice|
         return .{ .selected = choice };
     return if (cancelled) .cancelled else .closed;
 }
 
-fn selectMenuImpl(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys, cancelled: ?*bool) !?usize {
+fn selectMenuImpl(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys, cancelled: ?*bool, fork_escape_timeout_ms: ?u16) !?usize {
     if (bindings.startup_save) |save| {
         const expected: keymap.StartupSave = switch (layout) {
             .model_select, .models => .@"app.models.save",
@@ -1845,6 +1857,7 @@ fn selectMenuImpl(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
         .model_scope_keys = if (layout == .models) layout.models.keys else .{},
         .startup_save = bindings.startup_save,
         .owned_cancelled = cancelled,
+        .fork_escape_timeout_ms = fork_escape_timeout_ms,
         .tree_copy = bindings.tree_copy,
         .can_thread = layout == .saved and layout.saved.can_thread,
         .initial_threaded = layout == .saved and layout.saved.can_thread,

@@ -64,9 +64,17 @@ fn selectFlatWithStatus(ctx: slash.SlashContext, reader: *Io.Reader, title: []co
 }
 
 fn selectFlatTracked(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, state: @import("../tui/capabilities.zig").ProgramState, cancelled: ?*bool) !?usize {
+    return selectFlatTrackedWithForkEscapeTimeout(ctx, reader, title, labels, initial, state, cancelled, null);
+}
+
+fn selectFlatTrackedWithForkEscapeTimeout(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, state: @import("../tui/capabilities.zig").ProgramState, cancelled: ?*bool, fork_escape_timeout_ms: ?u16) !?usize {
     const status = if (labels.len != 0) ctx.program_status else null;
     if (status) |active| active.report(state);
     defer if (status) |active| active.restoreSettled();
+    if (fork_escape_timeout_ms) |timeout_ms| {
+        std.debug.assert(cancelled == null);
+        return picker.selectForkMenuWithEscapeTimeout(ctx.gpa, ctx.io, reader, title, labels, initial, profileMoves(ctx), timeout_ms);
+    }
     return selectTracked(ctx, reader, title, labels, initial, .flat, .{ .moves = profileMoves(ctx) }, cancelled);
 }
 
@@ -1022,7 +1030,7 @@ pub fn dispatchOwnedChooser(ctx: slash.SlashContext, reader: *Io.Reader, action:
         .tree => "/tree",
         .fork => "/fork",
     };
-    const result = try dispatchImpl(ctx, reader, command, &cancelled, null);
+    const result = try dispatchImpl(ctx, reader, command, &cancelled, null, null);
     if (cancelled) {
         std.debug.assert(result == .handled);
         return .cancelled;
@@ -1031,15 +1039,19 @@ pub fn dispatchOwnedChooser(ctx: slash.SlashContext, reader: *Io.Reader, action:
 }
 
 pub fn dispatch(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8) !Result {
-    return dispatchImpl(ctx, reader, command, null, null);
+    return dispatchImpl(ctx, reader, command, null, null, null);
+}
+
+pub fn dispatchOwnedForkWithEscapeTimeout(ctx: slash.SlashContext, reader: *Io.Reader, timeout_ms: u16) !Result {
+    return dispatchImpl(ctx, reader, "/fork", null, null, if (ctx.local_fullscreen and ctx.local_transcript_viewport) timeout_ms else null);
 }
 
 pub fn dispatchWithNativeResumeOrigin(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8, native_origin: *bool) !Result {
     native_origin.* = false;
-    return dispatchImpl(ctx, reader, command, null, native_origin);
+    return dispatchImpl(ctx, reader, command, null, native_origin, null);
 }
 
-fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8, cancelled: ?*bool, native_origin: ?*bool) !Result {
+fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8, cancelled: ?*bool, native_origin: ?*bool, fork_escape_timeout_ms: ?u16) !Result {
     if (slash.treeReviewCommand(command)) |request| {
         if (request.kind == .summary) {
             if (eq(command, "/tree-summary")) return showBareLocalBranchSummary(ctx, reader);
@@ -1321,7 +1333,7 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
         }));
         try indices.append(a, remaining);
     }
-    const chosen = try selectFlatTracked(ctx, reader, "Fork before a user turn and edit its text", labels.items, 0, .blocked_question, cancelled) orelse return .handled;
+    const chosen = try selectFlatTrackedWithForkEscapeTimeout(ctx, reader, "Fork before a user turn and edit its text", labels.items, 0, .blocked_question, cancelled, fork_escape_timeout_ms) orelse return .handled;
     const entry = entries[indices.items[chosen]];
     if (!editor.validDraft(entry.content)) return error.InvalidDraft;
     const authored = try ownedImportedForkDraft(ctx.gpa, &entry);
