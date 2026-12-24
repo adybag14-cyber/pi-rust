@@ -79,6 +79,66 @@ pub fn mappedThinkingStages(mode: MappedThinkingFixture) []const Stage {
     };
 }
 
+// Only the pre-existing synthetic mapped-thinking runtime tape may require
+// the additional Windows owned-composer receipt. The saved tape is unchanged.
+pub fn isMappedThinkingRuntimeFixture(options: Options) bool {
+    const tape = mappedThinkingStages(.runtime);
+    return options.mapped_thinking_fixture == .runtime and
+        options.stages.len == tape.len and options.stages.ptr == tape.ptr and
+        !options.resume_mode and !options.force_stream and options.fixture_url == null and
+        options.keys.len == 0 and options.no_session and
+        std.mem.eql(u8, options.session, "windows.jsonl") and options.flags.len == 0 and
+        options.timeout_ms == 20000 and options.stage_timeout_ms == 5000 and options.report_timeout_state;
+}
+
+pub fn mappedThinkingMediumReady(drive: Drive, output: []const u8) bool {
+    return drive.index == 10 and drive.started and drive.offset == 0 and
+        isMappedThinkingRuntimeFixture(drive.options) and drive.cursor <= output.len and
+        std.mem.indexOf(u8, output[drive.cursor..], "Thinking (prompt guidance): medium") != null;
+}
+
+// Exercise the real Drive predicates on this exact runtime fixture before
+// launching the child. These controls do not send input or attest a screen.
+pub fn checkMappedThinkingReadinessControls(io: Io, options: Options) !void {
+    const testing = std.testing;
+    try testing.expect(isMappedThinkingRuntimeFixture(options));
+    var other = options;
+    other.mapped_thinking_fixture = .saved;
+    try testing.expect(!isMappedThinkingRuntimeFixture(other));
+    other = options;
+    other.stages = mappedThinkingStages(.saved);
+    try testing.expect(!isMappedThinkingRuntimeFixture(other));
+
+    const medium = "Thinking (prompt guidance): medium";
+    const high = "Thinking (prompt guidance): high";
+    const stale = medium ++ " " ++ high;
+    const capture = stale ++ medium;
+    var drive = try Drive.init(io, options);
+    drive.index = 10;
+    drive.cursor = stale.len;
+    for (0..medium.len) |end| {
+        const partial = capture[0 .. stale.len + end];
+        try testing.expect((try drive.next(io, partial, true, true)) == null);
+        try testing.expect(!mappedThinkingMediumReady(drive, partial));
+        try testing.expect(!drive.started);
+    }
+    try testing.expect(!mappedThinkingMediumReady(drive, capture));
+    try testing.expectEqualStrings("\x1b[18~", (try drive.next(io, capture, true, true)).?);
+    try testing.expect(mappedThinkingMediumReady(drive, capture));
+
+    // The actual Windows observer is a separate pass/fail receipt before the
+    // original F7 write. Advance only the in-memory Drive here.
+    try drive.written(io, 5, capture.len);
+    try testing.expect(!mappedThinkingMediumReady(drive, capture));
+    const next = capture ++ high;
+    for (0..high.len) |end| {
+        try testing.expect((try drive.next(io, next[0 .. capture.len + end], true, true)) == null);
+        try testing.expect(!drive.started);
+    }
+    try testing.expectEqualStrings("/thinking next\r", (try drive.next(io, next, true, true)).?);
+    std.debug.print("ConPTY mapped thinking readiness controls: stale and partial medium/high refused\n", .{});
+}
+
 // This test-only launch is not a general way to bypass mock mode. The
 // exact two local command/picker tapes and one owned catalogue are fixed.
 pub fn mappedThinkingArgs(ctx: *const @import("case.zig"), options: Options) !?[]const []const u8 {
