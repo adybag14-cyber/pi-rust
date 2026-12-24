@@ -34,5 +34,6 @@ test {
     _ = @import("summary_model.zig");
     _ = @import("summary_decode.zig");
     _ = @import("summary_receipt.zig");
+    _ = @import("summary_attempt_factory.zig");
     std.testing.refAllDecls(@This());
 }
