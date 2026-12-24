@@ -1295,7 +1295,7 @@ pub const Session = struct {
     };
 
     fn usageAncestry(self: *const Session, start: ?[]const u8) !UsageAncestry {
-        if (self.entries.items.len > usage_evidence.max_entries) return error.UsageEvidenceTooManyEntries;
+        if (start != null and self.entries.items.len > usage_evidence.max_entries) return error.UsageEvidenceTooManyEntries;
         return .{ .session = self, .upper_bound = self.entries.items.len, .current_id = start };
     }
 

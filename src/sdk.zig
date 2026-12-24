@@ -16257,6 +16257,149 @@ test "SDK groups original model usage on an explicit branch without switching or
     try t.expectError(error.UsageEvidenceTooManyEntries, live.branchModelStats(a, .{ .entry = leaf }));
 }
 
+test "SDK recorded usage and model groups honor explicit empty roots at the physical ancestry bound" {
+    const t = std.testing;
+    const a = t.allocator;
+    const limit = usage_evidence.max_entries;
+    try t.expectEqual(@as(usize, 4096), limit);
+
+    const EmptySelectionWitness = struct {
+        fn verifyEmpty(recorded: SessionUsageEvidence) !void {
+            try t.expectEqual(@as(usize, 0), recorded.eligible_entries);
+            try t.expectEqual(@as(usize, 0), recorded.usage_entries);
+            inline for (.{ "input", "output", "cache_read", "cache_write", "reasoning", "image_output", "cache_write_1h" }) |field| {
+                const metric = @field(recorded, field);
+                try t.expectEqualDeep(UsageEvidenceReading{ .source = .unavailable, .tokens = null }, metric.subtotal);
+                try t.expectEqual(@as(usize, 0), metric.observed_entries);
+                try t.expectEqual(@as(usize, 0), metric.ambiguous_zero_entries);
+                try t.expectEqual(@as(usize, 0), metric.invalid_subset_entries);
+                try t.expect(!metric.complete);
+            }
+        }
+
+        fn verifyExplicitEmpty(owner: *const AgentSession) !void {
+            try verifyEmpty(try owner.branchUsageEvidence(.empty_root));
+            var groups = try owner.branchModelStats(a, .empty_root);
+            defer groups.deinit();
+            try t.expectEqual(@as(usize, 0), groups.groups.len);
+        }
+
+        fn verifyReceipt(recorded: SessionUsageEvidence) !void {
+            try t.expectEqual(@as(usize, 1), recorded.eligible_entries);
+            try t.expectEqual(@as(usize, 1), recorded.usage_entries);
+            try t.expectEqualDeep(UsageEvidenceReading{ .source = .observed, .tokens = 2 }, recorded.input.subtotal);
+            try t.expectEqualDeep(UsageEvidenceReading{ .source = .observed, .tokens = 3 }, recorded.output.subtotal);
+            try t.expect(recorded.input.complete and recorded.output.complete);
+        }
+
+        fn verifyNonempty(owner: *const AgentSession, entry_id: []const u8, within_limit: bool) !void {
+            const selected: UsageBranchAnchor = .{ .entry = entry_id };
+            if (!within_limit) {
+                try t.expectError(error.UsageEvidenceTooManyEntries, owner.branchUsageEvidence(selected));
+                try t.expectError(error.UsageEvidenceTooManyEntries, owner.branchModelStats(a, selected));
+                return;
+            }
+            try verifyReceipt(try owner.branchUsageEvidence(selected));
+            var groups = try owner.branchModelStats(a, selected);
+            defer groups.deinit();
+            try t.expectEqual(@as(usize, 1), groups.groups.len);
+            try t.expectEqualStrings("fictional-model", groups.groups[0].model.?);
+            try t.expect(groups.groups[0].totals.usageComplete);
+            try t.expectEqual(@as(usize, 1), groups.groups[0].totals.usageRecords);
+            try t.expectEqual(@as(u64, 2), groups.groups[0].totals.tokens.input);
+            try t.expectEqual(@as(u64, 3), groups.groups[0].totals.tokens.output);
+        }
+
+        fn verifyActiveAndWhole(owner: *const AgentSession, within_limit: bool) !void {
+            if (within_limit) {
+                try verifyReceipt(try owner.activeUsageEvidence());
+                try verifyReceipt(try owner.usageEvidence());
+            } else {
+                try t.expectError(error.UsageEvidenceTooManyEntries, owner.activeUsageEvidence());
+                try t.expectError(error.UsageEvidenceTooManyEntries, owner.usageEvidence());
+            }
+        }
+
+        fn verifyRefusals(owner: *AgentSession) !void {
+            for ([_][]const u8{ "", "missing-fictional-usage-id" }) |unknown| {
+                try t.expectError(error.UnknownEntry, owner.branchUsageEvidence(.{ .entry = unknown }));
+                try t.expectError(error.UnknownEntry, owner.branchModelStats(a, .{ .entry = unknown }));
+            }
+            owner.running = true;
+            defer owner.running = false;
+            try t.expectError(error.AgentBusy, owner.activeUsageEvidence());
+            try t.expectError(error.AgentBusy, owner.branchUsageEvidence(.empty_root));
+            try t.expectError(error.AgentBusy, owner.branchModelStats(a, .empty_root));
+            try t.expectError(error.AgentBusy, owner.branchUsageEvidence(.{ .entry = "missing-fictional-usage-id" }));
+            try t.expectError(error.AgentBusy, owner.branchModelStats(a, .{ .entry = "missing-fictional-usage-id" }));
+        }
+    };
+
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "empty-usage-bound-fixture" });
+    defer live.deinit();
+    const stored = &live.store.session;
+    const first = try stored.append(.{
+        .id = "",
+        .parent_id = null,
+        .role = "assistant",
+        .content = "fictional recorded receipt",
+        .provider = "fictional-provider",
+        .api = "fictional-api",
+        .model = "fictional-model",
+        .usage = .{ .input = 2, .output = 3 },
+    });
+    var tip = first;
+    for (2..(limit + 2)) |length| {
+        tip = try stored.appendMessage(tip, "user", "fictional inactive row", null, null);
+        if (length < limit) continue;
+        const within_limit = length == limit;
+        const sequence = stored.next_seq;
+        const original = try live.originalActiveUsageEvidence();
+        const before = try stored.toJsonl(a);
+        defer a.free(before);
+
+        try EmptySelectionWitness.verifyActiveAndWhole(&live, within_limit);
+        try EmptySelectionWitness.verifyNonempty(&live, tip, within_limit);
+        // Even a one-row selected ancestry retains the existing physical
+        // cap when its explicitly selected starting ID is non-null.
+        try EmptySelectionWitness.verifyNonempty(&live, first, within_limit);
+        try EmptySelectionWitness.verifyExplicitEmpty(&live);
+        try EmptySelectionWitness.verifyRefusals(&live);
+        try t.expectEqualStrings(tip, live.state().active_leaf.?);
+
+        try t.expect(try live.selectEmptyRootAtCheckpoint(try live.checkpointActiveHistory()));
+        try t.expect(live.state().active_leaf == null);
+        try EmptySelectionWitness.verifyEmpty(try live.activeUsageEvidence());
+        try EmptySelectionWitness.verifyExplicitEmpty(&live);
+        try EmptySelectionWitness.verifyNonempty(&live, tip, within_limit);
+        try EmptySelectionWitness.verifyNonempty(&live, first, within_limit);
+        try EmptySelectionWitness.verifyRefusals(&live);
+        if (within_limit) {
+            try EmptySelectionWitness.verifyReceipt(try live.usageEvidence());
+        } else {
+            try t.expectError(error.UsageEvidenceTooManyEntries, live.usageEvidence());
+        }
+        try t.expectEqual(length, try live.getEntryCount());
+        try t.expectEqual(sequence, stored.next_seq);
+
+        try live.selectLeaf(tip);
+        try t.expectEqualStrings(tip, live.state().active_leaf.?);
+        try EmptySelectionWitness.verifyActiveAndWhole(&live, within_limit);
+        try EmptySelectionWitness.verifyExplicitEmpty(&live);
+        try t.expectEqualDeep(original, try live.originalActiveUsageEvidence());
+        try t.expectEqual(length, try live.getEntryCount());
+        try t.expectEqual(sequence, stored.next_seq);
+        try t.expectEqualStrings(first, stored.entries.items[0].id);
+        try t.expectEqualStrings(tip, stored.entries.items[length - 1].id);
+        const after = try stored.toJsonl(a);
+        defer a.free(after);
+        try t.expectEqualStrings(before, after);
+    }
+    try t.expect(mock.index == 0 and live.store.path == null);
+}
+
 test "SDK model context budgets are explicit, bounded, and not sticky" {
     const t = std.testing;
     const a = t.allocator;
