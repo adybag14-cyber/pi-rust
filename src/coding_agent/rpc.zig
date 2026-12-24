@@ -6707,6 +6707,281 @@ test "scoped RPC summary consent abandons copied approvals on every early reject
     try t.expectEqual(@as(usize, 0), fake.forbidden_calls.load(.acquire));
 }
 
+test "offline RPC approval retains the pre-presentation request frontier through affirmative action" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const confirmed = @import("summary_confirmation.zig");
+    const dedicated = @import("../agent/summary_dedicated.zig");
+    const receipts = @import("../agent/summary_receipt.zig");
+    const Fixture = struct {
+        raw_calls: std.atomic.Value(usize) = .init(0),
+        raw_exits: std.atomic.Value(usize) = .init(0),
+        forbidden_calls: std.atomic.Value(usize) = .init(0),
+        notices: usize = 0,
+        closes: usize = 0,
+        ready: Io.Event = .unset,
+        io: Io,
+        outcome: ?ManualSummaryCompletion.Outcome = null,
+        notice_receipt: ?receipts.Receipt = null,
+        close_receipt: ?receipts.Receipt = null,
+        notice_matches: bool = false,
+        close_matches: bool = false,
+
+        fn forbidden(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.forbidden_calls.fetchAdd(1, .release);
+            return error.UnexpectedOrdinaryOrFallbackCall;
+        }
+
+        fn respond(raw: ?*anyopaque, alloc: Allocator, _: Io, request: dedicated.RawRequest) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const prior = self.raw_calls.fetchAdd(1, .release);
+            defer _ = self.raw_exits.fetchAdd(1, .release);
+            try t.expectEqual(@as(usize, 0), prior);
+            try t.expectEqual(.chat, request.format);
+            try t.expectEqual(@as(usize, 0), request.options.provider_retry.max_retries);
+            const envelope = try std.json.parseFromSlice(Value, alloc, request.body, .{});
+            defer envelope.deinit();
+            try t.expectEqualStrings("fictional-presentation-model", try str(envelope.value, "model"));
+            const messages = (try field(envelope.value, "messages")).array.items;
+            try t.expectEqual(@as(usize, 2), messages.len);
+            const data = try std.json.parseFromSlice(Value, alloc, try str(messages[1], "content"), .{});
+            defer data.deinit();
+            try t.expectEqualStrings("compaction", try str(data.value, "purpose"));
+            try t.expectEqualStrings("fictional fresh literal \"focus\"", try str(data.value, "customInstructions"));
+            return alloc.dupe(u8, "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"fictional fresh presented summary\"}}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":3}}}");
+        }
+
+        fn complete(raw: ?*anyopaque, value: ManualSummaryCompletion) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.notices += 1;
+            self.outcome = value.outcome;
+            if (value.receipt) |receipt| {
+                self.notice_receipt = receipt.observation;
+                self.notice_matches = receipt.raw_invoked and receipt.format == .chat and eq(receipt.physical_model_id, "fictional-presentation-model") and
+                    if (value.request_id) |id| id == .string and eq(id.string, "fresh-presented-id") else false;
+            }
+            self.ready.set(self.io);
+        }
+
+        fn close(raw: ?*anyopaque, value: dedicated.Receipt) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.closes += 1;
+            self.close_receipt = value.observation;
+            self.close_matches = value.raw_invoked and value.format == .chat and eq(value.physical_model_id, "fictional-presentation-model");
+        }
+
+        fn denied(self: *@This(), server: *Server, command: []const u8, scoped: ScopedSubmission, reason: []const u8, output: *Io.Writer.Allocating, arena: Allocator) !void {
+            const offset = output.written().len;
+            try t.expect(try server.lineConfirmed(command, scoped));
+            try t.expect(server.worker == null and server.current == null and !server.queue.busy());
+            try t.expectEqual(@as(usize, 0), self.raw_calls.load(.acquire));
+            try t.expectEqual(@as(usize, 0), self.notices);
+            try t.expectEqual(@as(usize, 0), self.closes);
+            const row = try std.json.parseFromSliceLeaky(Value, arena, std.mem.trim(u8, output.written()[offset..], "\r\n"), .{});
+            try t.expectEqualStrings("response", try str(row, "type"));
+            try t.expectEqualStrings(reason, try str(row, "error"));
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var store = try session.Store.open(a, io, dir, dir, .{});
+    defer store.deinit();
+    for (0..5) |_| {
+        const question = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional presented history", null, null);
+        _ = try store.session.append(.{ .id = "", .parent_id = question, .role = "assistant", .content = "fictional presented answer", .usage = .{ .input = 4, .output = 1 } });
+    }
+    try store.save(io);
+    const path = try a.dupe(u8, store.path.?);
+    defer a.free(path);
+    const totals = store.session.usageTotals();
+    const catalogue = [_]@import("models.zig").Model{.{
+        .provider = "openai",
+        .api = "openai-completions",
+        .id = "fictional-presentation-model",
+        .name = "Fictional Presentation",
+        .contextWindow = 4096,
+        .maxTokens = 32,
+        .inputLimits = .{ .maxRequestBytes = 4096 },
+    }};
+    var physical: []const u8 = "fictional-presentation-model";
+    var displayed: ?[]const u8 = "fictional-presentation-model";
+    var display_owned = false;
+    var owned_system: ?[]u8 = null;
+    var owned_context: ?[]u8 = null;
+    var input_limits: ai.transport.InputLimits = .{};
+    var output_limit: ?usize = null;
+    var cfg: loop.AgentConfig = .{
+        .provider = "openai",
+        .api = "openai-completions",
+        .model = physical,
+        .system_prompt = "",
+        .tool_filter = .{ .no_tools = true },
+    };
+    var live: live_state.LiveState = .{
+        .gpa = a,
+        .io = io,
+        .cwd = dir,
+        .agent_dir = null,
+        .available = &catalogue,
+        .catalog = .{ .models = &catalogue },
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &displayed,
+        .active_model = &physical,
+        .model_display_owned = &display_owned,
+        .active_input_limits = &input_limits,
+        .active_output_limit = &output_limit,
+        .requested_output_limit = 16,
+    };
+    live.applyMetadata(physical);
+    var fake: Fixture = .{ .io = io };
+    var owner: confirmed.Owner = .{ .live = &live, .receipt_sink = .{ .context = &fake, .observe = Fixture.close } };
+    try owner.replaceGrant(.{
+        .route = .chat,
+        .raw = .{ .context = &fake, .response = Fixture.respond },
+        .limits = .{ .request_bytes = 4096, .output_tokens = 16, .response_bytes = 4096, .timeout_ms = 5000 },
+    });
+    var output: Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    const forbidden: ai.ModelClient = .{ .ptr = &fake, .completeFn = Fixture.forbidden };
+    var server: Server = .{
+        .live = &live,
+        .store = &store,
+        .client = forbidden,
+        .provider = "openai",
+        .manual_summary_host = .{ .client = forbidden },
+        .manual_summary_completion = .{ .context = &fake, .complete = Fixture.complete },
+        .test_request_output = &output.writer,
+        .concurrent = true,
+        .queue = .{ .gpa = a, .io = io },
+    };
+    defer server.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+    var picture: ai.images.Builder = .{};
+    try picture.add(sa, "GIF89a0000");
+    try server.queue.push(.steer, "fictional presentation steering", false);
+    try server.queue.pushInput(.followUp, "fictional presentation attachment", picture.items.items, false);
+    const inventory = server.queue.inspect(null).?;
+    const pending = try server.queue.snapshot(sa, false);
+    const pending_bytes = server.queue.bytes;
+    {
+        // Capture both the intended line's exact local frontier and the
+        // selected-model offer BEFORE presenting the borrowed details.
+        const binding = try server.captureManualSummaryBinding(a, .{ .string = "old-presented-id" }, "fictional original literal focus", .compaction);
+        const offer = try owner.prepare(a, .compaction);
+        defer offer.deinit(a);
+        const presented = offer.details();
+        try t.expectEqualStrings("fictional-presentation-model", presented.physical_model_id);
+        try t.expectEqual(agent.compaction.summary_provider.Purpose.compaction, presented.purpose);
+        try t.expectEqual(@as(usize, 16), presented.output_tokens);
+        try t.expectEqual(@as(usize, 0), fake.raw_calls.load(.acquire));
+
+        // The owner changes the synthetic session AFTER presentation and
+        // BEFORE affirmation, retaining the exact old seal. This is an
+        // ordinary typed local rename and an explicitly fixture-owned new
+        // user row, not a consented provider invocation.
+        try t.expect(try server.line("{\"id\":\"presentation-rename\",\"type\":\"set_session_name\",\"name\":\"fictional renamed after presentation\"}"));
+        try t.expectEqualStrings("fictional renamed after presentation", store.session.name);
+        _ = try store.session.appendMessage(store.session.lastEntryId(), "user", "fixture user row after presentation", null, null);
+        try store.save(io);
+        try t.expectEqual(presented.model_revision, live.summary_selection_revision.?);
+        try t.expectEqual(presented.grant_generation, owner.grant_generation);
+        const changed = try server.captureManualSummaryBinding(a, .{ .string = "old-presented-id" }, "fictional original literal focus", .compaction);
+        try t.expect(!std.mem.eql(u8, &binding.seal, &changed.seal));
+        const changed_memory = try store.session.toJsonl(a);
+        defer a.free(changed_memory);
+        const changed_bytes = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+        defer a.free(changed_bytes);
+
+        // Model/grant still match, so the inert offer can be affirmed.
+        // The original *presented* session binding—not a newly captured
+        // seal—must reject that designated typed submission before open.
+        const approval = try offer.affirm();
+        const copied = approval;
+        const scoped: ScopedSubmission = .{ .approval = approval, .binding = binding };
+        try fake.denied(&server, "{\"id\":\"old-presented-id\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"fictional original literal focus\"}", scoped, "SummaryConfirmationRequestMismatch", &output, sa);
+        // Even explicitly recapturing the now-changed frontier and
+        // rebuilding from a copied handle cannot reuse the old approval.
+        const reused = try server.bindConfirmed(copied, .{ .string = "copied-after-presentation" }, "fictional changed focus", .compaction);
+        try fake.denied(&server, "{\"id\":\"copied-after-presentation\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"fictional changed focus\"}", reused, "SummaryConfirmationUsed", &output, sa);
+        const memory_after = try store.session.toJsonl(a);
+        defer a.free(memory_after);
+        try t.expectEqualStrings(changed_memory, memory_after);
+        const bytes_after = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+        defer a.free(bytes_after);
+        try t.expectEqualStrings(changed_bytes, bytes_after);
+        try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+        try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+        try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+        try t.expectEqual(pending_bytes, server.queue.bytes);
+    }
+    {
+        // A fresh offer prepared for the exact current frontier is inert
+        // until affirmation; unrelated read-only preview stays local.
+        const binding = try server.captureManualSummaryBinding(a, .{ .string = "fresh-presented-id" }, "fictional fresh literal \"focus\"", .compaction);
+        const fresh = try owner.prepare(a, .compaction);
+        defer fresh.deinit(a);
+        const presented = fresh.details();
+        try t.expectEqualStrings("fictional-presentation-model", presented.physical_model_id);
+        try t.expect(try server.line("{\"id\":\"presentation-preview\",\"type\":\"get_compaction_preview\"}"));
+        try t.expectEqual(@as(usize, 0), fake.raw_calls.load(.acquire));
+        const unchanged = try server.captureManualSummaryBinding(a, .{ .string = "fresh-presented-id" }, "fictional fresh literal \"focus\"", .compaction);
+        try t.expectEqual(binding.seal, unchanged.seal);
+        const scoped: ScopedSubmission = .{ .approval = try fresh.affirm(), .binding = binding };
+        try t.expect(try server.lineConfirmed("{\"id\":\"fresh-presented-id\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"fictional fresh literal \\\"focus\\\"\"}", scoped));
+        // No subsequent input is needed for the guarded completion
+        // observation; its close publication follows the actual outer join.
+        const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5000), .clock = .awake } };
+        const until = timeout.toDeadline(io);
+        while (!fake.ready.isSet()) fake.ready.waitTimeout(io, until) catch |err| switch (err) {
+            error.Timeout => if (until.deadline.durationFromNow(io).raw.toNanoseconds() <= 0) return error.PresentationCompletionTimeout,
+            error.Canceled => return err,
+        };
+        try t.expectEqual(@as(usize, 1), fake.notices);
+        try t.expectEqual(@as(usize, 0), fake.closes);
+        try t.expect(fake.notice_matches and fake.outcome.? == .applied);
+        try server.join();
+        try server.join();
+        try t.expect(server.worker == null and server.current == null and !server.queue.busy() and !server.queue.aborted());
+        try t.expectEqual(@as(usize, 1), fake.raw_calls.load(.acquire));
+        try t.expectEqual(@as(usize, 1), fake.raw_exits.load(.acquire));
+        try t.expectEqual(@as(usize, 1), fake.notices);
+        try t.expectEqual(@as(usize, 1), fake.closes);
+        try t.expect(fake.close_matches and std.meta.eql(fake.notice_receipt.?, fake.close_receipt.?));
+        try t.expectEqual(@as(u64, 16), fake.close_receipt.?.numeric.reported.normalized.?.totalTokens);
+    }
+    try t.expectEqual(@as(usize, 0), fake.forbidden_calls.load(.acquire));
+    try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+    var reopened = try session.Session.load(a, io, path);
+    defer reopened.deinit();
+    try t.expect(std.meta.eql(totals, reopened.usageTotals()));
+    const active = try reopened.branchEntries(a);
+    defer a.free(active);
+    try t.expectEqual(.summary, active[0].kind);
+    try t.expect(std.mem.endsWith(u8, active[0].content, "fictional fresh presented summary"));
+    try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+    try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+    try t.expectEqual(pending_bytes, server.queue.bytes);
+    const steer = (try server.queue.pop(false)).?;
+    defer steer.deinit();
+    const follow = (try server.queue.pop(true)).?;
+    defer follow.deinit();
+    try t.expectEqual(@as(usize, 1), steer.items.len);
+    try t.expectEqual(@as(usize, 1), follow.items.len);
+    try t.expectEqualStrings("fictional presentation steering", steer.items[0].text);
+    try t.expectEqualStrings("fictional presentation attachment", follow.items[0].text);
+    try t.expectEqual(@as(usize, 1), follow.items[0].images.len);
+    try t.expectEqual(picture.items.items[0].format, follow.items[0].images[0].format);
+    try t.expectEqualStrings(picture.items.items[0].data, follow.items[0].images[0].data);
+}
+
 test "typed RPC line executes an injected fictional summary with exact success and cancellation frames" {
     const t = std.testing;
     const a = t.allocator;
