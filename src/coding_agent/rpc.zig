@@ -3374,6 +3374,301 @@ test "concurrent injected manual RPC summary joins its real blocked client and p
     }
 }
 
+test "successive explicit manual RPC factory attempts each own a new request and receipt through join" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const Fixture = struct {
+        const Owner = @This();
+        const Report = struct {
+            calls: std.atomic.Value(usize) = .init(0),
+            exits: std.atomic.Value(usize) = .init(0),
+            cancelled: std.atomic.Value(bool) = .init(false),
+            blocked: Io.Event = .unset,
+            observations: usize = 0,
+            receipt: summary_model.Observation = .not_invoked,
+            joined_and_observed_at_close: bool = false,
+            close_decision: ?ManualSummaryControl.CancelResult = null,
+        };
+        const Lease = struct { owner: *Owner, index: usize, io: Io, control: *ManualSummaryControl };
+        opened: usize = 0,
+        closed: usize = 0,
+        failed_opens: usize = 0,
+        fail_next: bool = true,
+        ordinary_calls: std.atomic.Value(usize) = .init(0),
+        reports: [3]Report = .{ .{}, .{}, .{} },
+
+        fn forbidden(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *Owner = @ptrCast(@alignCast(raw));
+            _ = self.ordinary_calls.fetchAdd(1, .release);
+            return error.UnexpectedOrdinaryOrFallbackCall;
+        }
+
+        fn open(raw: ?*anyopaque, alloc: Allocator, worker_io: Io, control: *ManualSummaryControl) anyerror!ManualSummaryAttempt {
+            const self: *Owner = @ptrCast(@alignCast(raw.?));
+            if (self.fail_next) {
+                self.fail_next = false;
+                self.failed_opens += 1;
+                return error.FictionalFactoryRefusal;
+            }
+            // The prior outer join must have closed the prior lease, and
+            // its cancelled gate must not be the new request's gate state.
+            try t.expectEqual(self.opened, self.closed);
+            try t.expect(!control.cancelled());
+            if (self.opened == self.reports.len) return error.UnexpectedExtraFactoryOpen;
+            const lease = try alloc.create(Lease);
+            lease.* = .{ .owner = self, .index = self.opened, .io = worker_io, .control = control };
+            self.opened += 1;
+            return .{
+                .host = .{
+                    .client = .{ .ptr = lease, .completeFn = complete },
+                    .timeout_ms = 10_000,
+                    .observation_sink = .{ .context = lease, .observe = observe },
+                },
+                .context = lease,
+                .close = close,
+            };
+        }
+
+        fn complete(raw: *anyopaque, alloc: Allocator, messages: []const ai.ChatMessage, tools: []const u8) anyerror!ai.ModelResponse {
+            const lease: *Lease = @ptrCast(@alignCast(raw));
+            const report = &lease.owner.reports[lease.index];
+            _ = report.calls.fetchAdd(1, .release);
+            defer _ = report.exits.fetchAdd(1, .release);
+            try t.expectEqualStrings("[]", tools);
+            try t.expectEqual(@as(usize, 2), messages.len);
+            const wire = try std.json.parseFromSlice(Value, alloc, messages[1].content, .{});
+            defer wire.deinit();
+            try t.expectEqualStrings("compaction", try str(wire.value, "purpose"));
+            const focus = [_][]const u8{ "first fictional focus", "second fictional focus", "third fictional focus" };
+            try t.expectEqualStrings(focus[lease.index], try str(wire.value, "customInstructions"));
+            if (lease.index == 1) {
+                report.blocked.wait(lease.io) catch |err| {
+                    if (err != error.Canceled) return err;
+                    report.cancelled.store(true, .release);
+                };
+                if (!report.cancelled.load(.acquire)) return error.UnexpectedFictionalWake;
+            }
+            // First response reports real test usage but fails text
+            // validation; second reports usage while losing cancellation;
+            // third must independently commit with another usage value.
+            const content = try alloc.dupe(u8, if (lease.index == 0) " " else "fictional independent summary");
+            errdefer alloc.free(content);
+            return .{
+                .content = content,
+                .tool_calls = try alloc.alloc(ai.ToolCall, 0),
+                .usage = .{ .input = @as(u64, @intCast(lease.index + 1)) * 11, .output = 3 },
+            };
+        }
+
+        fn observe(raw: ?*anyopaque, value: summary_model.Observation) void {
+            const lease: *Lease = @ptrCast(@alignCast(raw.?));
+            const report = &lease.owner.reports[lease.index];
+            report.observations += 1;
+            report.receipt = value;
+        }
+
+        fn close(raw: ?*anyopaque, alloc: Allocator) void {
+            const lease: *Lease = @ptrCast(@alignCast(raw.?));
+            const report = &lease.owner.reports[lease.index];
+            report.joined_and_observed_at_close = report.calls.load(.acquire) == 1 and report.exits.load(.acquire) == 1 and report.observations == 1;
+            report.close_decision = lease.control.requestCancel();
+            lease.owner.closed += 1;
+            alloc.destroy(lease);
+        }
+
+        fn waitIdle(server: *Server) !void {
+            for (0..1000) |_| {
+                if (!server.queue.busy()) return;
+                try server.live.io.sleep(.fromMilliseconds(5), .awake);
+            }
+            return error.FictionalWorkerWaitTimeout;
+        }
+
+        fn waitBlocked(self: *Owner, worker_io: Io) !void {
+            for (0..1000) |_| {
+                if (@atomicLoad(Io.Event, &self.reports[1].blocked, .acquire) == .waiting) return;
+                if (self.reports[1].exits.load(.acquire) != 0) return error.FictionalClientDidNotBlock;
+                try worker_io.sleep(.fromMilliseconds(5), .awake);
+            }
+            return error.FictionalClientWaitTimeout;
+        }
+    };
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var store = try session.Store.open(a, io, dir, dir, .{});
+    defer store.deinit();
+    for (0..5) |_| {
+        const question = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional historical question", null, null);
+        _ = try store.session.append(.{ .id = "", .parent_id = question, .role = "assistant", .content = "fictional historical answer", .usage = .{ .input = 4, .output = 1 } });
+    }
+    try store.save(io);
+    const path = try a.dupe(u8, store.path.?);
+    defer a.free(path);
+    const raw_before = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(raw_before);
+    const totals = store.session.usageTotals();
+    var cfg = loop.AgentConfig{ .system_prompt = "", .tool_filter = .{ .no_tools = true } };
+    var owned_system: ?[]u8 = null;
+    var owned_context: ?[]u8 = null;
+    var model: ?[]const u8 = null;
+    var model_owned = false;
+    var live: live_state.LiveState = .{
+        .gpa = a,
+        .io = io,
+        .cwd = dir,
+        .agent_dir = null,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &model,
+        .model_display_owned = &model_owned,
+    };
+    var fake: Fixture = .{};
+    var output: Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    const forbidden: ai.ModelClient = .{ .ptr = &fake, .completeFn = Fixture.forbidden };
+    var server: Server = .{
+        .live = &live,
+        .store = &store,
+        .client = forbidden,
+        .provider = "fictional-disabled",
+        .manual_summary_host = .{ .client = forbidden },
+        .manual_summary_factory = .{ .context = &fake, .open = Fixture.open },
+        .test_request_output = &output.writer,
+        .concurrent = true,
+        .queue = .{ .gpa = a, .io = io },
+    };
+    defer server.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+    try server.queue.push(.steer, "fictional pending steering", false);
+    try server.queue.push(.followUp, "fictional pending follow-up", false);
+    const pending = try server.queue.snapshot(sa, false);
+    const inventory = server.queue.inspect(null).?;
+    try t.expect(try server.line("{\"id\":\"preview-only\",\"type\":\"get_compaction_preview\"}"));
+    try t.expectEqual(@as(usize, 0), fake.opened);
+    try t.expectEqual(@as(usize, 0), fake.failed_opens);
+    // No fallback to the ordinary or even the static explicit host if
+    // the configured factory itself refuses an explicit request.
+    try t.expect(try server.line("{\"id\":\"open-refused\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}"));
+    try t.expectEqual(@as(usize, 1), fake.failed_opens);
+    try t.expectEqual(@as(usize, 0), fake.opened);
+    try t.expectEqual(@as(usize, 0), fake.closed);
+    try t.expect(server.worker == null and server.current == null);
+
+    try t.expect(try server.line("{\"id\":\"first-owned-id\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"first fictional focus\"}"));
+    try Fixture.waitIdle(&server);
+    try t.expectEqual(@as(usize, 1), fake.opened);
+    try t.expectEqual(@as(usize, 0), fake.closed);
+    const after_refusal = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(after_refusal);
+    try t.expectEqualStrings(raw_before, after_refusal);
+
+    // The next admission performs the previous exact outer join and
+    // closes the prior lease before opening the next factory attempt.
+    try t.expect(try server.line("{\"id\":902,\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"second fictional focus\"}"));
+    try fake.waitBlocked(io);
+    try t.expectEqual(@as(usize, 2), fake.opened);
+    try t.expectEqual(@as(usize, 1), fake.closed);
+    try t.expect(fake.reports[0].joined_and_observed_at_close);
+    try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+    try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+    try t.expect(try server.line("{\"id\":\"cancel-second\",\"type\":\"abort\"}"));
+    try Fixture.waitIdle(&server);
+    try t.expectEqual(@as(usize, 1), fake.closed);
+    const after_cancel = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(after_cancel);
+    try t.expectEqualStrings(raw_before, after_cancel);
+
+    // Success after the cancelled gate must use a fresh client and a fresh
+    // receipt, without resetting or reusing the old adapter/decoder state.
+    try t.expect(try server.line("{\"id\":\"third-owned-id\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"third fictional focus\"}"));
+    try Fixture.waitIdle(&server);
+    try t.expectEqual(@as(usize, 3), fake.opened);
+    try t.expectEqual(@as(usize, 2), fake.closed);
+    try server.join();
+    try t.expectEqual(@as(usize, 3), fake.closed);
+    try t.expect(server.worker == null and server.current == null and !server.queue.busy() and !server.queue.aborted());
+    try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+    try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+    try t.expectEqual(@as(usize, 0), fake.ordinary_calls.load(.acquire));
+    for (&fake.reports, 0..) |*report, i| {
+        try t.expect(report.joined_and_observed_at_close);
+        try t.expectEqual(@as(usize, 1), report.observations);
+        try t.expectEqual(i == 1, report.cancelled.load(.acquire));
+        try t.expect(report.receipt == .response_observed);
+        try t.expectEqual(@as(u64, @intCast(i + 1)) * 11, report.receipt.response_observed.usage.?.input);
+        try t.expectEqual(@as(u64, 3), report.receipt.response_observed.usage.?.output);
+        try t.expectEqual(if (i == 2) ManualSummaryControl.CancelResult.commitment_begun else .finished, report.close_decision.?);
+    }
+    try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+    var reopened = try session.Session.load(a, io, path);
+    defer reopened.deinit();
+    try t.expectEqualStrings(store.session.lastEntryId().?, reopened.lastEntryId().?);
+    const active = try reopened.branchEntries(a);
+    defer a.free(active);
+    try t.expect(std.mem.endsWith(u8, active[0].content, "fictional independent summary"));
+    try t.expect(std.meta.eql(totals, reopened.usageTotals()));
+
+    var lines = std.mem.splitScalar(u8, output.written(), '\n');
+    var starts: usize = 0;
+    var ends: usize = 0;
+    var completed: usize = 0;
+    var preview_replies: usize = 0;
+    var factory_refusals: usize = 0;
+    var abort_replies: usize = 0;
+    while (lines.next()) |line_text| {
+        if (line_text.len == 0) continue;
+        const row = try std.json.parseFromSliceLeaky(Value, sa, line_text, .{});
+        const kind = try str(row, "type");
+        if (eq(kind, "compaction_start")) {
+            starts += 1;
+            try t.expectEqual(starts - 1, completed);
+        } else if (eq(kind, "compaction_end")) {
+            ends += 1;
+            try t.expectEqual(ends, starts);
+            try t.expectEqual(ends == 2, (try field(row, "aborted")).bool);
+        } else {
+            try t.expectEqualStrings("response", kind);
+            const id = try field(row, "id");
+            if (id == .integer) {
+                try t.expectEqual(@as(i64, 902), id.integer);
+                try t.expectEqual(@as(usize, 1), completed);
+                completed += 1;
+                try t.expectEqualStrings("Aborted", try str(row, "error"));
+            } else if (eq(id.string, "first-owned-id")) {
+                try t.expectEqual(@as(usize, 0), completed);
+                completed += 1;
+                try t.expectEqualStrings("InvalidGeneratedSummary", try str(row, "error"));
+            } else if (eq(id.string, "third-owned-id")) {
+                try t.expectEqual(@as(usize, 2), completed);
+                completed += 1;
+                try t.expect((try field(row, "success")).bool);
+            } else if (eq(id.string, "preview-only")) {
+                preview_replies += 1;
+                try t.expect((try field(row, "success")).bool);
+            } else if (eq(id.string, "open-refused")) {
+                factory_refusals += 1;
+                try t.expectEqualStrings("FictionalFactoryRefusal", try str(row, "error"));
+            } else if (eq(id.string, "cancel-second")) {
+                abort_replies += 1;
+                try t.expect((try field(try field(row, "data"), "abortRequested")).bool);
+            } else return error.UnexpectedFactoryFrame;
+        }
+    }
+    try t.expectEqual(@as(usize, 3), starts);
+    try t.expectEqual(@as(usize, 3), ends);
+    try t.expectEqual(@as(usize, 3), completed);
+    try t.expectEqual(@as(usize, 1), preview_replies);
+    try t.expectEqual(@as(usize, 1), factory_refusals);
+    try t.expectEqual(@as(usize, 1), abort_replies);
+}
+
 test "typed RPC line executes an injected fictional summary with exact success and cancellation frames" {
     const t = std.testing;
     const a = t.allocator;
