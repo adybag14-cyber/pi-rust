@@ -550,10 +550,86 @@ fn appendUser(io: Io, sess: *session_mod.Session, user_message: []const u8, imag
     emit(on_event, event_ctx, .{ .kind = .user, .text = content, .entry = entry });
 }
 
-fn receiveQueued(io: Io, sess: *session_mod.Session, q: *Inbox, final: bool, media: *Attachments, on_event: ?EventHandler, ctx: ?*anyopaque) !bool {
+const QueuedInputMark = struct {
+    mark: session_mod.Session.PendingStartingInput,
+    ids: [64][32]u8 = undefined,
+    lengths: [64]usize = undefined,
+    customs: [64]bool = undefined,
+    count: usize = 0,
+
+    fn record(self: *QueuedInputMark, id: []const u8, custom: bool) void {
+        std.debug.assert(self.count < self.ids.len and id.len <= self.ids[0].len);
+        @memcpy(self.ids[self.count][0..id.len], id);
+        self.lengths[self.count] = id.len;
+        self.customs[self.count] = custom;
+        self.count += 1;
+    }
+
+    fn reject(self: *const QueuedInputMark, sess: *session_mod.Session) bool {
+        var rows: [64]session_mod.Session.QueuedInputRow = undefined;
+        for (rows[0..self.count], 0..) |*row, i| row.* = .{ .id = self.ids[i][0..self.lengths[i]], .custom = self.customs[i] };
+        return sess.discardRejectedQueuedInput(self.mark, rows[0..self.count]);
+    }
+};
+
+/// Per-run fixed receipt storage. No payload or callback is retained here.
+/// A row becomes accepted after the following assistant is appended; only
+/// an existing successful Store save advances its durable receipt boundary.
+pub const TypedFollowUpRun = struct {
+    ids: [8][32]u8 = undefined,
+    lengths: [8]usize = undefined,
+    count: usize = 0,
+    accepted_count: usize = 0,
+    committed_count: usize = 0,
+    rollback_failed: bool = false,
+
+    fn record(self: *TypedFollowUpRun, id: []const u8) void {
+        std.debug.assert(self.count < self.ids.len and id.len <= self.ids[0].len);
+        @memcpy(self.ids[self.count][0..id.len], id);
+        self.lengths[self.count] = id.len;
+        self.count += 1;
+    }
+    fn accept(self: *TypedFollowUpRun) void {
+        self.accepted_count = self.count;
+    }
+    fn recordCommit(self: *TypedFollowUpRun) void {
+        self.committed_count = self.accepted_count;
+    }
+    pub fn committedId(self: *const TypedFollowUpRun, i: usize) []const u8 {
+        std.debug.assert(i < self.committed_count);
+        return self.ids[i][0..self.lengths[i]];
+    }
+};
+
+fn receiveQueued(io: Io, sess: *session_mod.Session, q: *Inbox, final: bool, media: *Attachments, on_event: ?EventHandler, ctx: ?*anyopaque, typed: ?*TypedFollowUpRun, queued_mark: *?QueuedInputMark) !bool {
     const batch = try q.pop(final) orelse return false;
     defer batch.deinit();
-    for (batch.items) |item| try appendUser(io, sess, item.text, item.images, media, on_event, ctx);
+    for (batch.items) |item| {
+        if (item.custom_type != null) {
+            if (typed == null) return error.InvalidTypedFollowUpRun;
+            std.debug.assert(queued_mark.* == null);
+            queued_mark.* = .{ .mark = try sess.beforeStartingInput() };
+            break;
+        }
+    }
+    for (batch.items) |item| {
+        if (item.custom_type) |kind| {
+            const id = try sess.append(.{
+                .id = "",
+                .parent_id = sess.lastEntryId(),
+                .role = "custom",
+                .custom_type = kind,
+                .content = item.text,
+                .display = item.display,
+                .timestamp_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()),
+            });
+            if (queued_mark.*) |*mark| mark.record(id, true) else unreachable;
+            typed.?.record(id);
+        } else {
+            try appendUser(io, sess, item.text, item.images, media, on_event, ctx);
+            if (queued_mark.*) |*mark| mark.record(sess.lastEntryId().?, false);
+        }
+    }
     return true;
 }
 
@@ -653,7 +729,7 @@ pub fn runStoredWithStartingCustom(
     const before = store.session.next_seq;
     var cfg = config;
     cfg.checkpoint = store;
-    var result = runObserved(gpa, io, cwd, client, &store.session, user_message, cfg, on_event, event_ctx, null, block) catch |err| {
+    var result = runObserved(gpa, io, cwd, client, &store.session, user_message, cfg, on_event, event_ctx, null, block, null) catch |err| {
         // An entirely rejected initial block consumed more than one ID,
         // but it did not commit history. Preserve the old error-save rule
         // for every completed assistant/tool boundary or unproven rollback.
@@ -666,6 +742,37 @@ pub fn runStoredWithStartingCustom(
     errdefer result.deinit(gpa);
     try store.save(io);
     block.recordCommit();
+    return result;
+}
+
+/// Only the explicit SDK active follow-up run uses the typed receipt ledger.
+pub fn runStoredWithTypedFollowUp(
+    gpa: std.mem.Allocator,
+    io: Io,
+    cwd: []const u8,
+    client: ai.ModelClient,
+    store: *session_mod.Store,
+    user_message: []const u8,
+    config: AgentConfig,
+    on_event: ?EventHandler,
+    event_ctx: ?*anyopaque,
+    typed: *TypedFollowUpRun,
+) !RunResult {
+    const before = store.session.next_seq;
+    var cfg = config;
+    cfg.checkpoint = store;
+    var result = runObserved(gpa, io, cwd, client, &store.session, user_message, cfg, on_event, event_ctx, null, null, typed) catch |err| {
+        // Earlier completed activity follows the old durable error rule.
+        // Never publish an unproved rejected mixed input suffix in fallback.
+        if (!typed.rollback_failed and store.session.next_seq > before +| 1) {
+            try store.save(io);
+            typed.recordCommit();
+        }
+        return err;
+    };
+    errdefer result.deinit(gpa);
+    try store.save(io);
+    typed.recordCommit();
     return result;
 }
 
@@ -684,7 +791,7 @@ pub fn runStoredWithAdapterObservation(
     const before = store.session.next_seq;
     var cfg = config;
     cfg.checkpoint = store;
-    var result = runObserved(gpa, io, cwd, client, &store.session, user_message, cfg, on_event, event_ctx, observer, null) catch |err| {
+    var result = runObserved(gpa, io, cwd, client, &store.session, user_message, cfg, on_event, event_ctx, observer, null, null) catch |err| {
         if (store.session.next_seq > before +| 1) try store.save(io);
         return err;
     };
@@ -704,7 +811,7 @@ pub fn run(
     on_event: ?EventHandler,
     event_ctx: ?*anyopaque,
 ) !RunResult {
-    return runObserved(gpa, io, cwd, client, sess, user_message, config, on_event, event_ctx, null, null);
+    return runObserved(gpa, io, cwd, client, sess, user_message, config, on_event, event_ctx, null, null, null);
 }
 
 fn runObserved(
@@ -719,6 +826,7 @@ fn runObserved(
     event_ctx: ?*anyopaque,
     observer: ?AdapterObserver,
     starting: ?*StartingCustomBlock,
+    typed: ?*TypedFollowUpRun,
 ) !RunResult {
     if (config.checkpoint) |store| {
         if (&store.session != sess) return error.InvalidSessionCheckpoint;
@@ -744,8 +852,12 @@ fn runObserved(
     var media = Attachments{ .arena = scratch.allocator(), .blocked = config.block_images or config.model_blocks_images };
     var pending = sess.beforeInput();
     var mixed: ?session_mod.Session.PendingStartingInput = if (starting != null) try sess.beforeStartingInput() else null;
+    var queued_mark: ?QueuedInputMark = null;
     errdefer {
-        if (mixed) |mark| {
+        if (queued_mark) |*mark| {
+            if (!mark.reject(sess)) typed.?.rollback_failed = true;
+            typed.?.count = typed.?.accepted_count;
+        } else if (mixed) |mark| {
             starting.?.reject(sess, mark);
         } else sess.discardRejectedInput(pending);
     }
@@ -822,6 +934,8 @@ fn runObserved(
         // tool/checkpoint boundaries apply without a mixed-input exception.
         if (starting) |block| block.accepted_activity = true;
         mixed = null;
+        if (typed) |follow_up| follow_up.accept();
+        queued_mark = null;
         const current_text = try gpa.dupe(u8, response.content);
         gpa.free(last_text);
         last_text = current_text;
@@ -837,7 +951,7 @@ fn runObserved(
                         turns += 1;
                         break;
                     }
-                } else if (try receiveQueued(io, sess, q, true, &media, on_event, event_ctx)) continue;
+                } else if (try receiveQueued(io, sess, q, true, &media, on_event, event_ctx, typed, &queued_mark)) continue;
             }
             emit(on_event, event_ctx, .{ .kind = .done, .text = last_text });
             return .{
@@ -891,6 +1005,7 @@ fn runObserved(
         if (config.checkpoint) |store| {
             try store.save(io);
             if (starting) |block| block.recordCommit();
+            if (typed) |follow_up| follow_up.recordCommit();
         }
         pending = sess.beforeInput();
         if (config.inbox) |q| if (q.aborted()) return error.Aborted;
@@ -914,7 +1029,7 @@ fn runObserved(
         }
         if (config.inbox) |q| {
             if (q.aborted()) return error.Aborted;
-            if (turns + 1 < config.max_turns) _ = try receiveQueued(io, sess, q, false, &media, on_event, event_ctx);
+            if (turns + 1 < config.max_turns) _ = try receiveQueued(io, sess, q, false, &media, on_event, event_ctx, typed, &queued_mark);
         }
     }
 

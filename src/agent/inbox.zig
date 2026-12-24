@@ -11,13 +11,24 @@ const max_pending_bytes: usize = 8 * 1024 * 1024;
 pub const Pending = struct {
     text: []const u8,
     images: []const media.Image,
+    // Only the explicit SDK follow-up admission may populate this field.
+    custom_type: ?[]const u8 = null,
+    display: bool = true,
+
+    fn isDraft(self: Pending) bool {
+        return self.custom_type == null;
+    }
+    fn isPlainDraft(self: Pending) bool {
+        return self.isDraft() and self.images.len == 0;
+    }
 
     fn size(self: Pending) usize {
-        return self.text.len +| media.encodedSize(self.images);
+        return self.text.len +| media.encodedSize(self.images) +| (if (self.custom_type) |kind| kind.len else 0);
     }
     fn deinit(self: Pending, a: Allocator) void {
         a.free(self.text);
         media.free(a, self.images);
+        if (self.custom_type) |kind| a.free(kind);
     }
 };
 
@@ -79,19 +90,30 @@ const Channel = struct {
         self.pending.clearRetainingCapacity();
     }
     fn copy(self: *Channel, arena: Allocator) ![]const []const u8 {
-        const items = try arena.alloc([]const u8, self.pending.items.len);
-        for (self.pending.items, 0..) |item, i| items[i] = try arena.dupe(u8, item.text);
+        const items = try arena.alloc([]const u8, self.draftCount());
+        var i: usize = 0;
+        for (self.pending.items) |item| {
+            if (!item.isDraft()) continue;
+            items[i] = try arena.dupe(u8, item.text);
+            i += 1;
+        }
         return items;
+    }
+    fn draftCount(self: *const Channel) usize {
+        var drafts: usize = 0;
+        for (self.pending.items) |item| {
+            if (item.isDraft()) drafts += 1;
+        }
+        return drafts;
     }
     fn inventory(self: *const Channel) LaneInventory {
         var with_attachments: usize = 0;
+        var text_only: usize = 0;
         for (self.pending.items) |item| {
-            if (item.images.len != 0) with_attachments += 1;
+            if (!item.isDraft()) continue;
+            if (item.images.len != 0) with_attachments += 1 else text_only += 1;
         }
-        return .{
-            .text_only = self.pending.items.len - with_attachments,
-            .with_attachments = with_attachments,
-        };
+        return .{ .text_only = text_only, .with_attachments = with_attachments };
     }
 };
 
@@ -111,6 +133,10 @@ pub const Inbox = struct {
     steering: Channel = .{},
     follow: Channel = .{},
     bytes: usize = 0,
+    typed_follow_up_enabled: bool = false,
+    // Cumulative over one explicit run, including claimed rows.
+    typed_follow_up_count: usize = 0,
+    typed_follow_up_content_bytes: usize = 0,
     // Read and changed only under mu, as part of the very same state
     // transition whose text may be copied for local RPC clients.
     revision: u64 = 0,
@@ -187,9 +213,10 @@ pub const Inbox = struct {
         var text_rows: [max_pending_items][]const u8 = undefined;
         var used_rows: usize = 0;
         var used_bytes: usize = 0;
-        const steering_count = self.steering.pending.items.len;
+        const steering_count = self.steering.draftCount();
         for ([_][]const Pending{ self.steering.pending.items, self.follow.pending.items }) |lane| {
             for (lane) |draft| {
+                if (!draft.isDraft()) continue;
                 const owned_text = observer.storage[used_bytes..][0..draft.text.len];
                 @memcpy(owned_text, draft.text);
                 text_rows[used_rows] = owned_text;
@@ -205,7 +232,7 @@ pub const Inbox = struct {
     }
 
     fn discard(self: *Inbox) void {
-        if (self.len() != 0) self.revision +|= 1;
+        if (self.steering.draftCount() + self.follow.draftCount() != 0) self.revision +|= 1;
         self.steering.discard(self.gpa);
         self.follow.discard(self.gpa);
         self.bytes = 0;
@@ -216,6 +243,39 @@ pub const Inbox = struct {
         self.canceled.store(false, .release);
         self.active.store(true, .release);
     }
+    /// Enabled only by the serialized, explicitly opted-in SDK prompt owner.
+    pub fn beginTypedFollowUp(self: *Inbox) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        std.debug.assert(self.busy() and !self.typed_follow_up_enabled);
+        self.typed_follow_up_enabled = true;
+        self.typed_follow_up_count = 0;
+        self.typed_follow_up_content_bytes = 0;
+    }
+
+    /// Finish the opted-in admission without retaining unclaimed custom rows
+    /// for an unrelated future run. Ordinary queued drafts stay pending.
+    pub fn endTypedFollowUp(self: *Inbox) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        std.debug.assert(!self.busy());
+        const lane = &self.follow.pending;
+        var kept: usize = 0;
+        for (lane.items) |item| {
+            if (item.isDraft()) {
+                lane.items[kept] = item;
+                kept += 1;
+            } else {
+                self.bytes -= item.size();
+                item.deinit(self.gpa);
+            }
+        }
+        lane.shrinkRetainingCapacity(kept);
+        self.typed_follow_up_enabled = false;
+        self.typed_follow_up_count = 0;
+        self.typed_follow_up_content_bytes = 0;
+    }
+
     pub fn busy(self: *Inbox) bool {
         return self.active.load(.acquire);
     }
@@ -234,7 +294,7 @@ pub const Inbox = struct {
         self.canceled.store(true, .release);
         self.request_wake.set(self.io);
         if (self.retrying.load(.acquire)) self.retry_cancel.set(self.io);
-        const had_pending = self.len() != 0;
+        const had_pending = self.steering.draftCount() + self.follow.draftCount() != 0;
         self.discard();
         if (had_pending) self.markPendingTextChangedLocked();
         return true;
@@ -286,6 +346,12 @@ pub const Inbox = struct {
         return self.len();
     }
 
+    pub fn draftCount(self: *Inbox) usize {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.steering.draftCount() + self.follow.draftCount();
+    }
+
     pub fn inspect(self: *Inbox, after_revision: ?u64) ?Inventory {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -306,21 +372,27 @@ pub const Inbox = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
-        const pending = self.channel(kind).pending.items;
-        const prefix_len = @min(limit, pending.len);
+        const lane = self.channel(kind);
+        const pending = lane.pending.items;
+        const draft_count = lane.draftCount();
+        const prefix_len = @min(limit, draft_count);
         var result: PendingLanePreview = .{
             .revision = self.revision,
             .count = prefix_len,
             .kinds = [_]?PendingDraftKind{null} ** PendingLanePreview.maximum_items,
-            .has_more = prefix_len < pending.len,
+            .has_more = prefix_len < draft_count,
         };
-        for (pending[0..prefix_len], 0..) |*item, slot| {
+        var slot: usize = 0;
+        for (pending) |item| {
+            if (!item.isDraft()) continue;
+            if (slot == prefix_len) break;
             result.kinds[slot] = if (item.images.len == 0)
                 .text_only
             else if (item.text.len == 0)
                 .attachment_only
             else
                 .text_with_attachments;
+            slot += 1;
         }
         return result;
     }
@@ -384,20 +456,58 @@ pub const Inbox = struct {
         self.revision +|= 1;
         self.markPendingTextChangedLocked();
     }
+    /// Private SDK admission after its typed message validation. Count and
+    /// byte bounds include all queued items, plus cumulative opted-in limits.
+    pub fn pushTypedFollowUp(self: *Inbox, custom_type: []const u8, content: []const u8, display: bool) !void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (!self.busy() or !self.typed_follow_up_enabled) return error.TurnAlreadyFinished;
+        if (self.aborted()) return error.Aborting;
+        if (self.typed_follow_up_count == 8) return error.TooManyTypedFollowUpMessages;
+        if (content.len > 64 * 1024 - self.typed_follow_up_content_bytes) return error.TypedFollowUpBatchTooLarge;
+        const amount = content.len +| custom_type.len;
+        if (self.len() >= max_pending_items or amount > max_pending_bytes - self.bytes) return error.QueueFull;
+        const owned_content = try self.gpa.dupe(u8, content);
+        errdefer self.gpa.free(owned_content);
+        const owned_type = try self.gpa.dupe(u8, custom_type);
+        errdefer self.gpa.free(owned_type);
+        try self.follow.pending.append(self.gpa, .{ .text = owned_content, .images = &.{}, .custom_type = owned_type, .display = display });
+        self.bytes += amount;
+        self.typed_follow_up_count += 1;
+        self.typed_follow_up_content_bytes += content.len;
+    }
+
+    fn discardDraftsLocked(self: *Inbox, lane: *Channel) usize {
+        var kept: usize = 0;
+        var discarded: usize = 0;
+        for (lane.pending.items) |item| {
+            if (item.isDraft()) {
+                self.bytes -= item.size();
+                item.deinit(self.gpa);
+                discarded += 1;
+            } else {
+                lane.pending.items[kept] = item;
+                kept += 1;
+            }
+        }
+        lane.pending.shrinkRetainingCapacity(kept);
+        return discarded;
+    }
+
     pub fn clear(self: *Inbox) void {
         self.mu.lockUncancelable(self.io);
         defer self.unlockAndDeliverPendingText();
-        self.discard();
+        const steering = self.discardDraftsLocked(&self.steering);
+        const follow_up = self.discardDraftsLocked(&self.follow);
+        if (steering + follow_up != 0) self.revision +|= 1;
         self.markPendingTextChangedLocked();
     }
     pub fn discardPendingLane(self: *Inbox, kind: Kind) usize {
         self.mu.lockUncancelable(self.io);
         defer self.unlockAndDeliverPendingText();
         const lane = self.channel(kind);
-        const discarded = lane.pending.items.len;
+        const discarded = self.discardDraftsLocked(lane);
         if (discarded == 0) return 0;
-        for (lane.pending.items) |item| self.bytes -= item.size();
-        lane.discard(self.gpa);
         self.revision +|= 1;
         self.markPendingTextChangedLocked();
         return discarded;
@@ -430,7 +540,9 @@ pub const Inbox = struct {
         defer self.unlockAndDeliverPendingText();
         const result = Snapshot{ .steering = try self.steering.copy(arena), .followUp = try self.follow.copy(arena) };
         if (discard_after_copy) {
-            self.discard();
+            const steering = self.discardDraftsLocked(&self.steering);
+            const follow_up = self.discardDraftsLocked(&self.follow);
+            if (steering + follow_up != 0) self.revision +|= 1;
             self.markPendingTextChangedLocked();
         }
         return result;
@@ -460,12 +572,14 @@ pub const Inbox = struct {
 
     fn takeFrontTextDraftLocked(self: *Inbox, allocator: Allocator, kind: Kind) !?[]u8 {
         const pending = &self.channel(kind).pending;
-        if (pending.items.len == 0) return null;
-        const head = pending.items[0];
+        const slot = for (pending.items, 0..) |item, i| {
+            if (item.isDraft()) break i;
+        } else return null;
+        const head = pending.items[slot];
         if (head.images.len != 0) return error.PendingDraftHasAttachments;
 
         const text = try allocator.dupe(u8, head.text);
-        const removed = pending.orderedRemove(0);
+        const removed = pending.orderedRemove(slot);
         self.bytes -= removed.text.len;
         removed.deinit(self.gpa);
         self.revision +|= 1;
@@ -479,7 +593,7 @@ pub const Inbox = struct {
         const pending = &self.channel(kind).pending;
         var draft_count: usize = 0;
         for (pending.items) |item| {
-            if (item.images.len == 0) draft_count += 1;
+            if (item.isPlainDraft()) draft_count += 1;
         }
         if (draft_count == 0) return &.{};
         const drafts = try allocator.alloc([]const u8, draft_count);
@@ -489,13 +603,13 @@ pub const Inbox = struct {
             for (drafts[0..copied]) |text| allocator.free(text);
         }
         for (pending.items) |item| {
-            if (item.images.len != 0) continue;
+            if (!item.isPlainDraft()) continue;
             drafts[copied] = try allocator.dupe(u8, item.text);
             copied += 1;
         }
         var retained: usize = 0;
         for (pending.items) |item| {
-            if (item.images.len != 0) {
+            if (!item.isPlainDraft()) {
                 pending.items[retained] = item;
                 retained += 1;
             } else {
@@ -512,7 +626,7 @@ pub const Inbox = struct {
     fn copyPlainDrafts(allocator: Allocator, pending: []const Pending) ![]const []const u8 {
         var plain_count: usize = 0;
         for (pending) |item| {
-            if (item.images.len == 0) plain_count += 1;
+            if (item.isPlainDraft()) plain_count += 1;
         }
         if (plain_count == 0) return &.{};
         const result = try allocator.alloc([]const u8, plain_count);
@@ -522,7 +636,7 @@ pub const Inbox = struct {
             for (result[0..copied]) |text| allocator.free(text);
         }
         for (pending) |item| {
-            if (item.images.len != 0) continue;
+            if (!item.isPlainDraft()) continue;
             result[copied] = try allocator.dupe(u8, item.text);
             copied += 1;
         }
@@ -549,7 +663,7 @@ pub const Inbox = struct {
             if (copied.len == 0) continue;
             var retained: usize = 0;
             for (lane.items) |item| {
-                if (item.images.len != 0) {
+                if (!item.isPlainDraft()) {
                     lane.items[retained] = item;
                     retained += 1;
                 } else {
@@ -590,15 +704,116 @@ pub const Inbox = struct {
         }
         const n = if (selected.mode == .all) selected.pending.items.len else 1;
         const batch = try self.gpa.alloc(Pending, n);
+        var took_draft = false;
         for (batch) |*item| {
             item.* = selected.pending.orderedRemove(0);
             self.bytes -= item.size();
+            took_draft = took_draft or item.isDraft();
         }
-        self.revision +|= 1;
-        self.markPendingTextChangedLocked();
+        if (took_draft) {
+            self.revision +|= 1;
+            self.markPendingTextChangedLocked();
+        }
         return .{ .allocator = self.gpa, .items = batch };
     }
 };
+
+test "typed follow-up has bounded private ownership and preserves ordinary draft FIFO operations" {
+    const t = std.testing;
+    const a = t.allocator;
+    var faults = t.FailingAllocator.init(a, .{});
+    var queue: Inbox = .{ .gpa = faults.allocator(), .io = t.io };
+    defer queue.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    try t.expectError(error.TurnAlreadyFinished, queue.pushTypedFollowUp("kind", "private fixture", false));
+    queue.begin(0);
+    queue.beginTypedFollowUp();
+    defer {
+        queue.finish();
+        queue.endTypedFollowUp();
+    }
+    // The old aggregate byte and item limits also refuse typed admission
+    // before allocating or consuming its per-run allowance.
+    const full = try a.alloc(u8, max_pending_bytes);
+    defer a.free(full);
+    @memset(full, 'z');
+    try queue.push(.followUp, full, true);
+    try t.expectError(error.QueueFull, queue.pushTypedFollowUp("typed", "", false));
+    try t.expectEqual(@as(usize, 1), queue.discardPendingLane(.followUp));
+    for (0..64) |_| try queue.push(.followUp, "x", true);
+    try t.expectError(error.QueueFull, queue.pushTypedFollowUp("typed", "", false));
+    try t.expectEqual(@as(usize, 64), queue.discardPendingLane(.followUp));
+    try t.expectEqual(@as(usize, 0), queue.typed_follow_up_count);
+    const empty_revision = queue.inspect(null).?.revision;
+    var kind = "typed".*;
+    var content = "private fixture".*;
+    try queue.pushTypedFollowUp(&kind, &content, false);
+    @memset(&kind, 'x');
+    @memset(&content, 'x');
+    try t.expect(queue.inspect(empty_revision) == null);
+    try t.expectEqual(@as(usize, 0), queue.draftCount());
+    try t.expectEqual(@as(usize, 1), queue.count());
+    try t.expectEqual(@as(usize, 0), (try queue.previewPendingLane(.followUp, 16)).count);
+    try t.expectEqual(@as(usize, 0), (try queue.snapshot(scratch, false)).followUp.len);
+    try t.expectEqual(@as(usize, 0), (try queue.takeTextDrafts(scratch, .followUp)).len);
+    try t.expectEqual(@as(usize, 0), (try queue.takeAllPlainDrafts(scratch)).followUp.len);
+    try t.expectEqual(@as(usize, 0), queue.discardPendingLane(.followUp));
+
+    const saved_fail = faults.fail_index;
+    faults.fail_index = faults.alloc_index;
+    try t.expectError(error.OutOfMemory, queue.pushTypedFollowUp("other", "", true));
+    faults.fail_index = saved_fail;
+    try t.expectEqual(@as(usize, 1), queue.typed_follow_up_count);
+
+    try queue.push(.followUp, "ordinary first", true);
+    try queue.pushTypedFollowUp("empty", "", true);
+    try queue.push(.followUp, "ordinary second", true);
+    try queue.push(.steer, "priority", true);
+    const old = try queue.snapshot(scratch, false);
+    try t.expectEqual(@as(usize, 2), old.followUp.len);
+    try t.expectEqualStrings("ordinary first", old.followUp[0]);
+    try t.expectEqualStrings("ordinary second", old.followUp[1]);
+    const preview = try queue.previewPendingLane(.followUp, 1);
+    try t.expectEqual(@as(usize, 1), preview.count);
+    try t.expect(preview.has_more);
+    const steering = (try queue.pop(false)).?;
+    defer steering.deinit();
+    try t.expectEqualStrings("priority", steering.items[0].text);
+    try t.expect(try queue.pop(false) == null);
+    const taken = try queue.takeTextDrafts(scratch, .followUp);
+    try t.expectEqualStrings("ordinary first", taken[0]);
+    try t.expectEqualStrings("ordinary second", taken[1]);
+    const first = (try queue.pop(true)).?;
+    defer first.deinit();
+    try t.expectEqualStrings("typed", first.items[0].custom_type.?);
+    try t.expectEqualStrings("private fixture", first.items[0].text);
+    try t.expect(!first.items[0].display);
+    const remaining_bytes = 64 * 1024 - "private fixture".len;
+    try t.expectError(error.TypedFollowUpBatchTooLarge, queue.pushTypedFollowUp("size", "z" ** (remaining_bytes + 1), false));
+    try queue.pushTypedFollowUp("size", "z" ** remaining_bytes, false);
+    for (0..5) |_| try queue.pushTypedFollowUp("literal", "", true);
+    try t.expectError(error.TooManyTypedFollowUpMessages, queue.pushTypedFollowUp("ninth", "", false));
+    try t.expectEqual(@as(usize, 8), queue.typed_follow_up_count);
+    try t.expectEqual(@as(usize, 64 * 1024), queue.typed_follow_up_content_bytes);
+    // The aggregate pending bound is shared with ordinary drafts.
+    const pending_before = queue.count();
+    for (0..64 - pending_before) |_| try queue.push(.followUp, "ordinary capacity", true);
+    try t.expectError(error.QueueFull, queue.push(.followUp, "excess", true));
+    const recovered = try queue.snapshot(scratch, true);
+    try t.expectEqual(@as(usize, 64 - pending_before), recovered.followUp.len);
+    try t.expectEqual(pending_before, queue.count());
+    queue.setMode(.followUp, .all);
+    const remaining = (try queue.pop(true)).?;
+    defer remaining.deinit();
+    try t.expectEqual(pending_before, remaining.items.len);
+    try t.expectEqualStrings("empty", remaining.items[0].custom_type.?);
+    try t.expectEqualStrings("size", remaining.items[1].custom_type.?);
+    try t.expectEqual(@as(usize, 0), queue.draftCount());
+    try t.expect(try queue.pop(true) == null);
+}
 
 test "pending lane preview is bounded and preserves claimed work at a saturated revision" {
     const t = std.testing;
