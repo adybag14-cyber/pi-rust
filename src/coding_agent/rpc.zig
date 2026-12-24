@@ -1897,7 +1897,7 @@ pub const Server = struct {
                     if (obj.object.contains("entryId")) return error.GuardedSwitchRequiresWholeSession;
                     try self.store.resumeExactWithoutSave(io, try str(obj, "sessionPath"));
                 } else {
-                    try self.store.resumeAt(io, try str(obj, "sessionPath"), if (obj.object.contains("entryId")) try str(obj, "entryId") else null);
+                    try self.store.resumeRpcAt(io, try str(obj, "sessionPath"), if (obj.object.contains("entryId")) try str(obj, "entryId") else null);
                 }
                 break :blk null;
             },
