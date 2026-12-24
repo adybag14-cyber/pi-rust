@@ -6170,6 +6170,8 @@ test "typed RPC one-shot affirmative summary confirmation rejects stale consumed
         try t.expectEqual(prior_revision + 1, live.summary_selection_revision.?);
         try t.expectEqualStrings("fictional-consent-b", physical);
         drafts = try Drafts.seed(&server.queue, sa, picture.items.items);
+        var expected_suffix_totals = totals;
+        expected_suffix_totals.usageComplete = false;
         {
             const fresh = try owner.prepare(a, .compaction);
             defer fresh.deinit(a);
@@ -6195,8 +6197,14 @@ test "typed RPC one-shot affirmative summary confirmation rejects stale consumed
             try t.expect(std.mem.endsWith(u8, active[0].content, "fictional fresh affirmative summary"));
             // Give the synthetic session a new compactable suffix. Even a
             // successful confirmation cannot be retried on another prompt.
+            // The fixture's new original assistant row has unknown usage,
+            // not zero usage. Only completeness changes; all numeric and
+            // cost-record fields must still match the original baseline.
+            try t.expect(totals.usageComplete);
+            try t.expect(std.meta.eql(totals, store.session.usageTotals()));
             const next = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional subsequent question", null, null);
             _ = try store.session.appendMessage(next, "assistant", "fictional subsequent answer", null, null);
+            try t.expect(std.meta.eql(expected_suffix_totals, store.session.usageTotals()));
             try store.save(io);
             const before_reuse = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
             defer a.free(before_reuse);
@@ -6205,6 +6213,7 @@ test "typed RPC one-shot affirmative summary confirmation rejects stale consumed
             const after_reuse = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
             defer a.free(after_reuse);
             try t.expectEqualStrings(before_reuse, after_reuse);
+            try t.expect(std.meta.eql(expected_suffix_totals, store.session.usageTotals()));
         }
         try t.expectEqual(@as(usize, 2), fake.raw_calls.load(.acquire));
         try t.expectEqual(@as(usize, 2), fake.raw_exits.load(.acquire));
@@ -6226,7 +6235,7 @@ test "typed RPC one-shot affirmative summary confirmation rejects stale consumed
         try t.expectEqual(@as(?u64, 16), success.numeric.reported.total_tokens);
         try t.expectEqual(@as(?u64, 3), success.numeric.reported.cached_tokens);
         try t.expect(success.numeric.reported.normalized.?.cost == null);
-        try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+        try t.expect(std.meta.eql(expected_suffix_totals, store.session.usageTotals()));
         try drafts.unchanged(&server.queue, sa);
         try Drafts.take(&server.queue, picture.items.items[0]);
         try t.expect(std.mem.indexOf(u8, output.written(), "fictional confirmed refusal text") == null);
@@ -6647,8 +6656,15 @@ test "scoped RPC summary consent abandons copied approvals on every early reject
     // Open another exact, affirmative request; ordinary shutdown cancels
     // its admitted owner without reviving the copied one-shot or touching
     // pending drafts before teardown.
+    try t.expect(totals.usageComplete);
+    try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+    // This new original assistant has no usage receipt; recording that
+    // unknown must make the aggregate incomplete, not add numeric usage.
+    var expected_suffix_totals = totals;
+    expected_suffix_totals.usageComplete = false;
     const next = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional shutdown question", null, null);
     _ = try store.session.appendMessage(next, "assistant", "fictional shutdown answer", null, null);
+    try t.expect(std.meta.eql(expected_suffix_totals, store.session.usageTotals()));
     try store.save(io);
     const before_shutdown = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
     defer a.free(before_shutdown);
@@ -6675,7 +6691,7 @@ test "scoped RPC summary consent abandons copied approvals on every early reject
     const after_shutdown = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
     defer a.free(after_shutdown);
     try t.expectEqualStrings(before_shutdown, after_shutdown);
-    try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+    try t.expect(std.meta.eql(expected_suffix_totals, store.session.usageTotals()));
     try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
     try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
     try t.expectEqual(pending_bytes, server.queue.bytes);
