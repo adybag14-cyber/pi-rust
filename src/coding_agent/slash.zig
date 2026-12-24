@@ -1903,6 +1903,10 @@ test "held project identity and personal palette subtraction share the staged re
     duplicate[3] = .{ .source = personal_key, .autoload = false, .themes = &.{"-" ++ keep} };
     var relative = raw_initial;
     relative[2].source = "../" ++ personal_bundle;
+    var invalid_relative = raw_initial;
+    invalid_relative[2].source = "./" ++ personal_bundle;
+    var traversal = raw_initial;
+    traversal[2].source = "../../" ++ personal_bundle;
     var bang = raw_initial;
     bang[2].themes = &.{"!" ++ unselected_palette};
     var bang_duplicate = raw_initial;
@@ -1912,7 +1916,9 @@ test "held project identity and personal palette subtraction share the staged re
     for ([_]struct { entries: []const Selector, failure: anyerror }{
         .{ .entries = &invalid, .failure = error.UnboundPersonalPackageDelta },
         .{ .entries = &duplicate, .failure = error.DuplicateProjectPackageMemberSource },
-        .{ .entries = &relative, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .entries = &relative, .failure = error.UnboundPersonalPackageDelta },
+        .{ .entries = &invalid_relative, .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .entries = &traversal, .failure = error.UnsupportedProjectPackageMemberSource },
         .{ .entries = &bang, .failure = error.InvalidPackagePaletteFilter },
         .{ .entries = &bang_duplicate, .failure = error.DuplicatePackagePalettePath },
         .{ .entries = &bang_duplicate_reverse, .failure = error.DuplicatePackagePalettePath },
@@ -3968,6 +3974,420 @@ test "held personal skill marker parent excludes only its exact leaf through sta
     try t.expectEqual(@as(usize, 0), Probe.hidden_ops);
     try t.expectEqualStrings(owner, try tmp.dir.readFileAlloc(plain, owner_path, a, .limited(16 * 1024)));
     try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, owner_registry_path, a, .limited(16 * 1024)));
+}
+
+test "held personal parent-relative identity narrows CWD registration across startup and reload" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const plain = t.io;
+    const resources = @import("resources.zig");
+    const packages = @import("packages.zig");
+    const builtin = @import("builtin");
+    tui_render.setSilent(true);
+    defer tui_render.setSilent(false);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    const target_root = "work/vendor/retained";
+    const counterpart_root = "work/.pi/vendor/retained";
+    const unknown_root = "work/vendor/unregistered-identity";
+    const keep_skill = "skills/parent-cwd-keep-skill.md";
+    const drop_skill = "skills/parent-cwd-drop-skill.md";
+    const keep_prompt = "prompts/parent-cwd-keep.md";
+    const drop_prompt = "prompts/parent-cwd-drop.md";
+    const keep_palette = "palettes/parent-cwd-keep.json";
+    const drop_palette = "palettes/parent-cwd-drop.json";
+    const peer_skill = "skills/parent-pi-skill.md";
+    const peer_prompt = "prompts/parent-pi-prompt.md";
+    const peer_palette = "palettes/parent-pi-color.json";
+    const policy_path = "work/.pi/settings.json";
+    const owner_path = "profile/settings.json";
+    const project_registry_path = "work/.pi/packages.json";
+    const owner_registry_path = "profile/packages.json";
+    const portable = "../vendor/retained";
+    const native = "..\\vendor\\retained";
+
+    const Delta = struct {
+        source: []const u8,
+        autoload: bool = false,
+        skills: []const []const u8 = &.{"-" ++ drop_skill},
+        prompts: []const []const u8 = &.{"-" ++ drop_prompt},
+        themes: []const []const u8 = &.{"-" ++ drop_palette},
+    };
+    const Owner = struct { source: []const u8, skills: []const []const u8, prompts: []const []const u8, themes: []const []const u8 };
+    const Fixture = struct {
+        fn write(dir: Io.Dir, path: []const u8, bytes: []const u8) !void {
+            try dir.writeFile(t.io, .{ .sub_path = path, .data = bytes });
+        }
+
+        fn policy(alloc: std.mem.Allocator, dir: Io.Dir, entries: []const Delta) ![]const u8 {
+            const raw = try std.json.Stringify.valueAlloc(alloc, .{ .packages = entries }, .{});
+            try write(dir, policy_path, raw);
+            return raw;
+        }
+
+        fn content(alloc: std.mem.Allocator, snap: *const resources.Snapshot, command: []const u8, expected: []const u8) !void {
+            const body = (try snap.expand(alloc, command, "offline", "fixture")) orelse return error.TestUnexpectedResult;
+            try t.expect(std.mem.indexOf(u8, body, expected) != null);
+        }
+
+        fn hasColor(palettes: *const theme.Snapshot, name: []const u8) bool {
+            for (palettes.registry.items.items) |palette| {
+                if (std.mem.eql(u8, palette.name, name)) return true;
+            }
+            return false;
+        }
+
+        fn check(alloc: std.mem.Allocator, snap: *const resources.Snapshot, palettes: *const theme.Snapshot, narrowed: bool) !void {
+            try content(alloc, snap, "/parent-cwd-keep", "Retained CWD fictional prompt.");
+            try content(alloc, snap, "/skill:parent-cwd-keep-skill", "Retained CWD fictional skill.");
+            try content(alloc, snap, "/parent-pi-prompt", "Independent settings-root fictional prompt.");
+            try content(alloc, snap, "/skill:parent-pi-skill", "Independent settings-root fictional skill.");
+            try t.expect(hasColor(palettes, "parent-cwd-keep-color"));
+            try t.expect(hasColor(palettes, "parent-pi-color"));
+            if (narrowed) {
+                try t.expect((try snap.expand(alloc, "/parent-cwd-drop", "offline", "fixture")) == null);
+                try t.expectError(error.UnknownSkill, snap.expand(alloc, "/skill:parent-cwd-drop-skill", "offline", "fixture"));
+                try t.expect(!hasColor(palettes, "parent-cwd-drop-color"));
+            } else {
+                try content(alloc, snap, "/parent-cwd-drop", "Otherwise retained CWD fictional prompt.");
+                try content(alloc, snap, "/skill:parent-cwd-drop-skill", "Otherwise retained CWD fictional skill.");
+                try t.expect(hasColor(palettes, "parent-cwd-drop-color"));
+            }
+            try t.expectEqual(@as(usize, if (narrowed) 2 else 3), snap.found.len);
+            try t.expectEqual(@as(usize, if (narrowed) 4 else 6), snap.commands.len);
+            for (snap.commands) |command| {
+                try t.expectEqualStrings("user", command.sourceInfo.scope);
+                try t.expectEqualStrings("package", command.sourceInfo.origin);
+            }
+        }
+    };
+    const Probe = struct {
+        threadlocal var target: []const u8 = "";
+        threadlocal var counterpart: []const u8 = "";
+        threadlocal var unknown: []const u8 = "";
+        threadlocal var block_all = false;
+        threadlocal var block_drop = false;
+        threadlocal var total: usize = 0;
+        threadlocal var dropped: usize = 0;
+        threadlocal var target_ops: usize = 0;
+        threadlocal var counterpart_ops: usize = 0;
+
+        fn reset(all: bool, deny_drop: bool) void {
+            block_all = all;
+            block_drop = deny_drop;
+            total = 0;
+            dropped = 0;
+            target_ops = 0;
+            counterpart_ops = 0;
+        }
+
+        fn beneath(path: []const u8, root: []const u8) bool {
+            return root.len != 0 and std.mem.startsWith(u8, path, root) and
+                (path.len == root.len or std.fs.path.isSep(path[root.len]));
+        }
+
+        fn blocked(path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            const is_target = beneath(path, target) or std.mem.startsWith(u8, leaf, "parent-cwd-");
+            const is_counterpart = beneath(path, counterpart) or std.mem.startsWith(u8, leaf, "parent-pi-");
+            const is_unknown = beneath(path, unknown) or std.mem.eql(u8, leaf, "unregistered-identity");
+            if (is_target) target_ops += 1;
+            if (is_counterpart) counterpart_ops += 1;
+            if (is_target or is_counterpart or is_unknown or std.mem.eql(u8, leaf, "retained") or std.mem.eql(u8, leaf, "package.json"))
+                total += 1;
+            if (is_unknown or (block_all and (is_target or is_counterpart or std.mem.eql(u8, leaf, "retained") or std.mem.eql(u8, leaf, "package.json")))) return true;
+            if (std.mem.eql(u8, leaf, std.fs.path.basename(drop_skill)) or std.mem.eql(u8, leaf, std.fs.path.basename(drop_prompt)) or std.mem.eql(u8, leaf, std.fs.path.basename(drop_palette))) {
+                dropped += 1;
+                return block_drop;
+            }
+            return false;
+        }
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            if (blocked(path)) return error.AccessDenied;
+            return t.io.vtable.dirStatFile(userdata, dir, path, flags);
+        }
+
+        fn openFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (blocked(path)) return error.AccessDenied;
+            var file = try t.io.vtable.dirOpenFile(userdata, dir, path, flags);
+            // The decorated native open pointer otherwise hides the pinned
+            // Windows Threaded package snapshot handle mode. Adjust only
+            // the exact synthetic package/known palette no-follow reads.
+            if (comptime builtin.os.tag == .windows and std.mem.eql(u8, builtin.zig_version_string, "0.16.0")) {
+                const native_vtable = Io.Threaded.global_single_threaded.io().vtable;
+                const leaf = std.fs.path.basename(path);
+                if ((std.mem.eql(u8, leaf, "package.json") or std.mem.eql(u8, leaf, std.fs.path.basename(keep_palette)) or
+                    std.mem.eql(u8, leaf, std.fs.path.basename(drop_palette)) or std.mem.eql(u8, leaf, std.fs.path.basename(peer_palette))) and
+                    flags.mode == .read_only and !flags.allow_directory and !flags.follow_symlinks and flags.resolve_beneath and
+                    t.io.vtable.dirOpenFile == native_vtable.dirOpenFile and t.io.vtable.fileReadPositional == native_vtable.fileReadPositional)
+                    file.flags.nonblocking = true;
+            }
+            return file;
+        }
+
+        fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, flags: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+            if (blocked(path)) return error.AccessDenied;
+            return t.io.vtable.dirOpenDir(userdata, dir, path, flags);
+        }
+    };
+
+    for ([_][]const u8{ target_root, counterpart_root }) |root| {
+        try tmp.dir.createDirPath(plain, try std.fmt.allocPrint(a, "{s}/skills", .{root}));
+        try tmp.dir.createDirPath(plain, try std.fmt.allocPrint(a, "{s}/prompts", .{root}));
+        try tmp.dir.createDirPath(plain, try std.fmt.allocPrint(a, "{s}/palettes", .{root}));
+    }
+    try tmp.dir.createDirPath(plain, "profile");
+    try tmp.dir.createDirPath(plain, unknown_root);
+    const target_manifest = try std.json.Stringify.valueAlloc(a, .{ .name = "parent-cwd", .pi = .{
+        .skills = [_][]const u8{ keep_skill, drop_skill },
+        .prompts = [_][]const u8{ keep_prompt, drop_prompt },
+        .themes = [_][]const u8{ keep_palette, drop_palette },
+    } }, .{});
+    const counterpart_manifest = try std.json.Stringify.valueAlloc(a, .{ .name = "parent-pi", .pi = .{
+        .skills = [_][]const u8{peer_skill},
+        .prompts = [_][]const u8{peer_prompt},
+        .themes = [_][]const u8{peer_palette},
+    } }, .{});
+    try Fixture.write(tmp.dir, target_root ++ "/package.json", target_manifest);
+    try Fixture.write(tmp.dir, counterpart_root ++ "/package.json", counterpart_manifest);
+    try Fixture.write(tmp.dir, target_root ++ "/" ++ keep_skill, "---\nname: parent-cwd-keep-skill\ndescription: retained skill\n---\nRetained CWD fictional skill.");
+    try Fixture.write(tmp.dir, target_root ++ "/" ++ drop_skill, "---\nname: parent-cwd-drop-skill\ndescription: otherwise retained skill\n---\nOtherwise retained CWD fictional skill.");
+    try Fixture.write(tmp.dir, target_root ++ "/" ++ keep_prompt, "Retained CWD fictional prompt.");
+    try Fixture.write(tmp.dir, target_root ++ "/" ++ drop_prompt, "Otherwise retained CWD fictional prompt.");
+    try Fixture.write(tmp.dir, target_root ++ "/" ++ keep_palette, "{\"name\":\"parent-cwd-keep-color\",\"colors\":{\"accent\":28}}");
+    try Fixture.write(tmp.dir, target_root ++ "/" ++ drop_palette, "{\"name\":\"parent-cwd-drop-color\",\"colors\":{\"accent\":38}}");
+    try Fixture.write(tmp.dir, counterpart_root ++ "/" ++ peer_skill, "---\nname: parent-pi-skill\ndescription: independent skill\n---\nIndependent settings-root fictional skill.");
+    try Fixture.write(tmp.dir, counterpart_root ++ "/" ++ peer_prompt, "Independent settings-root fictional prompt.");
+    try Fixture.write(tmp.dir, counterpart_root ++ "/" ++ peer_palette, "{\"name\":\"parent-pi-color\",\"colors\":{\"accent\":48}}");
+
+    const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
+    const profile = try tmp.dir.realPathFileAlloc(plain, "profile", a);
+    const target: packages.Package = .{ .name = "parent-cwd", .path = try tmp.dir.realPathFileAlloc(plain, target_root, a) };
+    const counterpart: packages.Package = .{ .name = "parent-pi", .path = try tmp.dir.realPathFileAlloc(plain, counterpart_root, a) };
+    const target_key = try std.fmt.allocPrint(a, "path:{s}", .{target.path});
+    const counterpart_key = try std.fmt.allocPrint(a, "path:{s}", .{counterpart.path});
+    const owner_rows = [_]Owner{
+        .{ .source = target_key, .skills = &.{ keep_skill, drop_skill }, .prompts = &.{ keep_prompt, drop_prompt }, .themes = &.{ keep_palette, drop_palette } },
+        .{ .source = counterpart_key, .skills = &.{peer_skill}, .prompts = &.{peer_prompt}, .themes = &.{peer_palette} },
+    };
+    const owner = try std.json.Stringify.valueAlloc(a, .{ .packages = owner_rows }, .{});
+    const owner_peer = try std.json.Stringify.valueAlloc(a, .{ .packages = [_]Owner{owner_rows[1]} }, .{});
+    const registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{ target, counterpart }, .{ .emit_null_optional_fields = false });
+    const peer_registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{counterpart}, .{ .emit_null_optional_fields = false });
+    try Fixture.write(tmp.dir, owner_path, owner);
+    try Fixture.write(tmp.dir, owner_registry_path, registry);
+    try Fixture.write(tmp.dir, project_registry_path, "[]");
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "First fictional relative identity system.");
+    _ = try Fixture.policy(a, tmp.dir, &.{.{ .source = portable }});
+
+    Probe.target = target.path;
+    Probe.counterpart = counterpart.path;
+    Probe.unknown = try tmp.dir.realPathFileAlloc(plain, unknown_root, a);
+    defer {
+        Probe.target = "";
+        Probe.counterpart = "";
+        Probe.unknown = "";
+        Probe.reset(false, false);
+    }
+    var table = plain.vtable.*;
+    table.dirStatFile = Probe.stat;
+    table.dirOpenFile = Probe.openFile;
+    table.dirOpenDir = Probe.openDir;
+    const io: Io = .{ .userdata = plain.userdata, .vtable = &table };
+    const resources_opts: resources.Options = .{
+        .trusted = true,
+        .no_context_files = true,
+        .project_package_member_filters = true,
+        .project_package_palette_filters = true,
+        .no_default_append_system_prompt = true,
+    };
+    const theme_opts: theme.Snapshot.Options = .{
+        .agent_dir = profile,
+        .project_dir = cwd,
+        .paths = &.{},
+        .disabled = false,
+        .package_themes = true,
+        .project_package_palette_filters = true,
+    };
+
+    for ([_]bool{ false, true }) |trusted| {
+        var inactive_resources = resources_opts;
+        inactive_resources.trusted = trusted;
+        inactive_resources.project_package_member_filters = !trusted;
+        var inactive_theme = theme_opts;
+        inactive_theme.project_dir = if (trusted) cwd else null;
+        inactive_theme.project_package_palette_filters = !trusted;
+        Probe.reset(false, false);
+        var inactive = try resources.Snapshot.load(gpa, io, cwd, profile, inactive_resources);
+        defer inactive.deinit();
+        var colors = try theme.Snapshot.init(gpa, io, inactive_theme);
+        defer colors.deinit();
+        try Fixture.check(a, &inactive, &colors, false);
+        try t.expect(Probe.dropped > 0 and Probe.target_ops > 0 and Probe.counterpart_ops > 0);
+    }
+    const aliases: []const []const u8 = if (builtin.os.tag == .windows) &.{ portable, native, target_key, target.path } else &.{ portable, target_key, target.path };
+    for (aliases) |identity| {
+        _ = try Fixture.policy(a, tmp.dir, &.{.{ .source = identity }});
+        Probe.reset(false, true);
+        var startup = try resources.Snapshot.load(gpa, io, cwd, profile, resources_opts);
+        defer startup.deinit();
+        var colors = try theme.Snapshot.init(gpa, io, theme_opts);
+        defer colors.deinit();
+        try Fixture.check(a, &startup, &colors, true);
+        try t.expectEqual(@as(usize, 0), Probe.dropped);
+        try t.expect(Probe.target_ops > 0 and Probe.counterpart_ops > 0);
+    }
+    if (builtin.os.tag != .windows) {
+        _ = try Fixture.policy(a, tmp.dir, &.{.{ .source = native }});
+        Probe.reset(true, true);
+        try t.expectError(error.UnsupportedProjectPackageMemberSource, resources.Snapshot.load(gpa, io, cwd, profile, resources_opts));
+        try t.expectError(error.UnsupportedProjectPackageMemberSource, theme.Snapshot.init(gpa, io, theme_opts));
+        try t.expectEqual(@as(usize, 0), Probe.total);
+    }
+    // Both actual startup projections reject duplicate equivalence and an
+    // existing but unregistered CWD target before probing any package.
+    for ([_]struct { entries: []const Delta, failure: anyerror }{
+        .{ .entries = &.{ .{ .source = portable }, .{ .source = target_key } }, .failure = error.DuplicateProjectPackageMemberSource },
+        .{ .entries = &.{.{ .source = "../vendor/unregistered-identity" }}, .failure = error.UnboundPersonalPackageDelta },
+    }) |attempt| {
+        _ = try Fixture.policy(a, tmp.dir, attempt.entries);
+        Probe.reset(true, true);
+        try t.expectError(attempt.failure, resources.Snapshot.load(gpa, io, cwd, profile, resources_opts));
+        try t.expectError(attempt.failure, theme.Snapshot.init(gpa, io, theme_opts));
+        try t.expectEqual(@as(usize, 0), Probe.total);
+    }
+
+    _ = try Fixture.policy(a, tmp.dir, &.{.{ .source = portable }});
+    Probe.reset(false, true);
+    var snapshot = try resources.Snapshot.load(gpa, io, cwd, profile, resources_opts);
+    defer snapshot.deinit();
+    var themes = try theme.Snapshot.init(gpa, io, theme_opts);
+    defer themes.deinit();
+    defer tui_render.setPalette(.{});
+    try themes.selectExplicitCli("parent-cwd-keep-color");
+    try Fixture.check(a, &snapshot, &themes, true);
+    var sess = try session_mod.Session.init(gpa, "personal-parent-relative-reload", cwd);
+    defer sess.deinit();
+    var model: ?[]const u8 = null;
+    var provider: ?[]const u8 = null;
+    var model_owned = false;
+    var owned_system: ?[]u8 = try snapshot.systemPrompt(gpa, null);
+    defer if (owned_system) |value| gpa.free(value);
+    var owned_context: ?[]u8 = try gpa.dupe(u8, snapshot.context_prompt);
+    defer if (owned_context) |value| gpa.free(value);
+    var cfg = @import("../agent/loop.zig").AgentConfig{ .system_prompt = owned_system.?, .context_prompt = owned_context.? };
+    var live: LiveState = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .agent_dir = profile,
+        .trust_project = true,
+        .snapshot = &snapshot,
+        .agent_cfg = &cfg,
+        .owned_system = &owned_system,
+        .owned_context = &owned_context,
+        .model_display = &model,
+        .model_display_owned = &model_owned,
+    };
+    const ctx: SlashContext = .{
+        .gpa = gpa,
+        .io = io,
+        .cwd = cwd,
+        .sess = &sess,
+        .session_dir = null,
+        .agent_dir = profile,
+        .model = &model,
+        .provider = &provider,
+        .settings_text = "",
+        .live = &live,
+        .themes = &themes,
+    };
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "Fresh fictional relative identity system.");
+    for (aliases) |identity| {
+        _ = try Fixture.policy(a, tmp.dir, &.{.{ .source = identity }});
+        Probe.reset(false, true);
+        try t.expectEqual(.handled, try handle(ctx, "/reload"));
+        try Fixture.check(a, &snapshot, &themes, true);
+        try t.expectEqual(@as(usize, 0), Probe.dropped);
+        try t.expect(Probe.target_ops > 0 and Probe.counterpart_ops > 0);
+        try t.expectEqualStrings("parent-cwd-keep-color", themes.registry.get().name);
+        try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Fresh fictional relative identity system.") != null);
+    }
+    const last = .{ .commands = snapshot.commands.ptr, .system = cfg.system_prompt.ptr, .context = cfg.context_prompt.ptr, .theme_arena = themes.arena };
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "Next fictional relative identity system.");
+    for (aliases) |identity| {
+        for ([_]bool{ false, true }) |reverse| {
+            const first = if (reverse) identity else portable;
+            const second = if (reverse) portable else identity;
+            _ = try Fixture.policy(a, tmp.dir, &.{ .{ .source = first }, .{ .source = second } });
+            Probe.reset(true, true);
+            try t.expectError(error.DuplicateProjectPackageMemberSource, handle(ctx, "/reload"));
+            try t.expectEqual(@as(usize, 0), Probe.total);
+            try t.expect(snapshot.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context and themes.arena == last.theme_arena);
+            try Fixture.check(a, &snapshot, &themes, true);
+        }
+    }
+    for ([_]struct { identity: []const u8, failure: anyerror }{
+        .{ .identity = "../vendor/unregistered-identity", .failure = error.UnboundPersonalPackageDelta },
+        .{ .identity = "../Vendor/retained", .failure = error.UnboundPersonalPackageDelta },
+        .{ .identity = "./vendor/retained", .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .identity = "vendor/retained", .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .identity = "../../vendor/retained", .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .identity = "../vendor\\retained", .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .identity = "..\\vendor/retained", .failure = error.UnsupportedProjectPackageMemberSource },
+        .{ .identity = "../vendor/../retained", .failure = error.UnsupportedProjectPackageMemberSource },
+    }) |attempt| {
+        _ = try Fixture.policy(a, tmp.dir, &.{.{ .source = attempt.identity }});
+        Probe.reset(true, true);
+        try t.expectError(attempt.failure, handle(ctx, "/reload"));
+        try t.expectEqual(@as(usize, 0), Probe.total);
+        try t.expect(snapshot.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context and themes.arena == last.theme_arena);
+        try Fixture.check(a, &snapshot, &themes, true);
+    }
+
+    // The distinct .pi counterpart must not become a fallback if the exact
+    // CWD row is withheld by owner selection or removed from the registry.
+    _ = try Fixture.policy(a, tmp.dir, &.{.{ .source = portable }});
+    try Fixture.write(tmp.dir, owner_path, owner_peer);
+    Probe.reset(true, true);
+    try t.expectError(error.UnboundPersonalPackageDelta, handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 0), Probe.total);
+    try Fixture.write(tmp.dir, owner_path, owner);
+    try Fixture.write(tmp.dir, owner_registry_path, peer_registry);
+    Probe.reset(true, true);
+    try t.expectError(error.UnboundPersonalPackageDelta, handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 0), Probe.total);
+    try Fixture.write(tmp.dir, owner_registry_path, registry);
+
+    var disabled = target;
+    disabled.skills_enabled = false;
+    disabled.prompts_enabled = false;
+    try Fixture.write(tmp.dir, project_registry_path, try std.json.Stringify.valueAlloc(a, [_]packages.Package{disabled}, .{ .emit_null_optional_fields = false }));
+    Probe.reset(true, true);
+    try t.expectError(error.UnsupportedProjectPackageMemberField, handle(ctx, "/reload"));
+    try t.expectEqual(@as(usize, 0), Probe.total);
+    try t.expect(snapshot.commands.ptr == last.commands and cfg.system_prompt.ptr == last.system and cfg.context_prompt.ptr == last.context and themes.arena == last.theme_arena);
+    try Fixture.check(a, &snapshot, &themes, true);
+    try t.expectEqualStrings("parent-cwd-keep-color", themes.registry.get().name);
+    try Fixture.write(tmp.dir, project_registry_path, "[]");
+
+    const valid = try Fixture.policy(a, tmp.dir, &.{.{ .source = portable }});
+    Probe.reset(false, true);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try Fixture.check(a, &snapshot, &themes, true);
+    try t.expectEqual(@as(usize, 0), Probe.dropped);
+    try t.expect(Probe.target_ops > 0 and Probe.counterpart_ops > 0);
+    try t.expectEqualStrings("parent-cwd-keep-color", themes.registry.get().name);
+    try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Next fictional relative identity system.") != null);
+    try t.expectEqualStrings(valid, try tmp.dir.readFileAlloc(plain, policy_path, a, .limited(16 * 1024)));
+    try t.expectEqualStrings(owner, try tmp.dir.readFileAlloc(plain, owner_path, a, .limited(16 * 1024)));
+    try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, owner_registry_path, a, .limited(16 * 1024)));
+    try t.expectEqualStrings("[]", try tmp.dir.readFileAlloc(plain, project_registry_path, a, .limited(16 * 1024)));
 }
 
 test "plain registered project identities validate before both reload routes and keep last good" {

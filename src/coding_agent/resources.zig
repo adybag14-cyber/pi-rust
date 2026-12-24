@@ -4002,6 +4002,8 @@ test "trusted autoload-false package delta only subtracts retained typed persona
     const bang_unknown = try Fixture.settings(a, unregistered, null, &.{"!prompts/delta-drop.md"});
     const raw_unknown = try Fixture.settings(a, unregistered, null, &.{"-prompts/delta-drop.md"});
     const relative = try Fixture.settings(a, "../shared", null, &.{"-prompts/delta-drop.md"});
+    const invalid_relative = try Fixture.settings(a, "./shared", null, &.{"-prompts/delta-drop.md"});
+    const traversal = try Fixture.settings(a, "../../shared", null, &.{"-prompts/delta-drop.md"});
     const Duplicate = struct { source: []const u8, autoload: bool = false, prompts: []const []const u8 };
     const duplicate = try std.json.Stringify.valueAlloc(a, .{ .packages = [_]Duplicate{
         .{ .source = shared, .prompts = &.{"-prompts/delta-drop.md"} },
@@ -4018,7 +4020,9 @@ test "trusted autoload-false package delta only subtracts retained typed persona
         .{ .settings = bang_duplicate_reverse, .reason = error.DuplicatePackageSkillPath },
         .{ .settings = bang_unknown, .reason = error.UnboundPersonalPackageDelta },
         .{ .settings = raw_unknown, .reason = error.UnboundPersonalPackageDelta },
-        .{ .settings = relative, .reason = error.UnsupportedProjectPackageMemberSource },
+        .{ .settings = relative, .reason = error.UnboundPersonalPackageDelta },
+        .{ .settings = invalid_relative, .reason = error.UnsupportedProjectPackageMemberSource },
+        .{ .settings = traversal, .reason = error.UnsupportedProjectPackageMemberSource },
         .{ .settings = duplicate, .reason = error.DuplicateProjectPackageMemberSource },
     }) |attempt| {
         try Fixture.write(tmp.dir, project_settings, attempt.settings);

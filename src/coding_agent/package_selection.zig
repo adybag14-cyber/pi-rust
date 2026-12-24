@@ -1752,7 +1752,14 @@ test "held project single parent migration matches only the exact registered CWD
     try Fixture.refuse(a, unmatched, cwd, base, &.{cwd_row}, error.UnregisteredProjectPackageMemberSource);
     const delta = try std.json.Stringify.valueAlloc(a, .{ .source = migration, .autoload = false, .prompts = [_][]const u8{"-prompts/pick.md"} }, .{});
     const delta_value = try Fixture.settings(a, &.{delta});
-    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, base));
+    const personal_delta = try compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, base);
+    try t.expectEqual(@as(usize, 0), personal_delta.installed.len);
+    try t.expectEqual(@as(usize, 1), personal_delta.personal.len);
+    try t.expectEqualStrings(cwd_row.path, personal_delta.personal[0].path);
+    try t.expectEqual(@as(usize, 1), personal_delta.personalDenials(cwd_row.path).prompts.len);
+    try t.expectEqualStrings("prompts/pick.md", personal_delta.personalDenials(cwd_row.path).prompts[0]);
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, null));
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, cwd));
     // No unheld or personal settings parser receives the new spelling.
     try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, typed, cwd, &.{cwd_row}, null, true, null));
     try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPaletteFilters(a, typed, cwd, null, &.{cwd_row}));
@@ -1983,7 +1990,19 @@ test "held native Windows parent migration admits only a single exact registered
     try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPaletteFilters(a, typed, cwd, null, &.{cwd_row}));
     try t.expectError(error.UnsupportedPackageSelectionSource, parse(a, "{\"packages\":[\"..\\\\project-local-pkg\"]}", base));
     const delta = try std.json.Stringify.valueAlloc(a, .{ .source = native, .autoload = false, .prompts = [_][]const u8{"-prompts/pick.md"} }, .{});
-    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, try Fixture.settings(a, &.{delta}), cwd, &.{}, &.{cwd_row}, true, base));
+    const delta_value = try Fixture.settings(a, &.{delta});
+    if (builtin.os.tag == .windows) {
+        const personal_delta = try compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, base);
+        try t.expectEqual(@as(usize, 0), personal_delta.installed.len);
+        try t.expectEqual(@as(usize, 1), personal_delta.personal.len);
+        try t.expectEqualStrings(cwd_row.path, personal_delta.personal[0].path);
+        try t.expectEqual(@as(usize, 1), personal_delta.personalDenials(cwd_row.path).prompts.len);
+        try t.expectEqualStrings("prompts/pick.md", personal_delta.personalDenials(cwd_row.path).prompts[0]);
+    } else {
+        try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, base));
+    }
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, null));
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, cwd));
 }
 test "held native Windows nested parent keys use only portable CWD registration identities" {
     const t = std.testing;
@@ -2094,7 +2113,19 @@ test "held native Windows nested parent keys use only portable CWD registration 
     try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPaletteFilters(a, typed, cwd, null, &.{cwd_row}));
     try t.expectError(error.UnsupportedPackageSelectionSource, parse(a, "{\"packages\":[\"..\\\\vendor\\\\pkg\"]}", base));
     const delta = try std.json.Stringify.valueAlloc(a, .{ .source = native, .autoload = false, .prompts = [_][]const u8{"-prompts/keep.md"} }, .{});
-    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, try Fixture.settings(a, &.{delta}), cwd, &.{}, &.{cwd_row}, true, base));
+    const delta_value = try Fixture.settings(a, &.{delta});
+    if (builtin.os.tag == .windows) {
+        const personal_delta = try compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, base);
+        try t.expectEqual(@as(usize, 0), personal_delta.installed.len);
+        try t.expectEqual(@as(usize, 1), personal_delta.personal.len);
+        try t.expectEqualStrings(cwd_row.path, personal_delta.personal[0].path);
+        try t.expectEqual(@as(usize, 1), personal_delta.personalDenials(cwd_row.path).prompts.len);
+        try t.expectEqualStrings("prompts/keep.md", personal_delta.personalDenials(cwd_row.path).prompts[0]);
+    } else {
+        try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, base));
+    }
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, null));
+    try t.expectError(error.UnsupportedProjectPackageMemberSource, compileProjectPackagePolicyProjection(a, delta_value, cwd, &.{}, &.{cwd_row}, true, cwd));
 }
 test "held native Windows unmarked nested child selects only the exact settings registry row" {
     const t = std.testing;
@@ -3020,9 +3051,13 @@ test "held raw absolute personal package delta keeps both projections subtract-o
     _ = try projectPoliciesFromSettingsWithPalettes(a, old, cwd, plan);
     _ = try projectPaletteFiltersFromPlan(a, old, cwd, plan);
 
-    for ([_][]const u8{ "../personal", "./personal", "personal", "vendor/pkg", "..\\personal", cwd ++ sep ++ ".." ++ sep ++ "personal" }) |invalid| {
+    for ([_][]const u8{ "../../personal", "./personal", "personal", "vendor/pkg", cwd ++ sep ++ ".." ++ sep ++ "personal" }) |invalid| {
         try Fixture.reject(a, try Fixture.settings(a, &.{.{ .source = invalid }}), cwd, base, plan, error.UnsupportedProjectPackageMemberSource);
     }
+    // These one-parent spellings name CWD children, not the existing
+    // sibling personal row. No fallback or additional traversal is allowed.
+    try Fixture.reject(a, try Fixture.settings(a, &.{.{ .source = "../personal" }}), cwd, base, plan, error.UnboundPersonalPackageDelta);
+    try Fixture.reject(a, try Fixture.settings(a, &.{.{ .source = "..\\personal" }}), cwd, base, plan, if (builtin.os.tag == .windows) error.UnboundPersonalPackageDelta else error.UnsupportedProjectPackageMemberSource);
     for ([_][]const u8{ fixture_base ++ sep ++ "unknown", fixture_base ++ sep ++ "Personal" }) |unbound| {
         try Fixture.reject(a, try Fixture.settings(a, &.{.{ .source = unbound }}), cwd, base, plan, error.UnboundPersonalPackageDelta);
     }
@@ -3587,7 +3622,11 @@ test "held personal skill parent minus maps only its retained immediate marker" 
     const raw_parent = try Fixture.settings(a, .{ .source = personal.path, .skills = &.{"-skills/review"} });
     try t.expectError(error.UnsupportedProjectPackageMemberSource, Fixture.combined(a, raw_parent, cwd, null, plan, false));
     const relative = try Fixture.settings(a, .{ .source = "../marker", .skills = &.{"-skills/review"} });
-    try t.expectError(error.UnsupportedProjectPackageMemberSource, Fixture.combined(a, relative, cwd, base, plan, false));
+    try t.expectError(error.UnboundPersonalPackageDelta, Fixture.combined(a, relative, cwd, base, plan, false));
+    for ([_][]const u8{ "./marker", "../../marker" }) |invalid| {
+        const value = try Fixture.settings(a, .{ .source = invalid, .skills = &.{"-skills/review"} });
+        try t.expectError(error.UnsupportedProjectPackageMemberSource, Fixture.combined(a, value, cwd, base, plan, false));
+    }
 
     // Descendants and ordinary files provide no immediate marker proof.
     var no_marker = plan;
@@ -3627,6 +3666,171 @@ test "held personal skill parent minus maps only its retained immediate marker" 
     const palette_parent = try Fixture.settings(a, .{ .source = source, .themes = &.{"-skills/review"} });
     try t.expectError(error.InvalidPackagePalettePath, Fixture.combined(a, palette_parent, cwd, base, plan, true));
     try t.expectError(error.InvalidPackagePalettePath, projectPaletteFilterProjection(a, palette_parent, cwd, base, plan.project, plan));
+}
+
+test "held personal parent delta selects only retained CWD identity in both projections" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sep = std.fs.path.sep_str;
+    const cwd = fixture_base ++ sep ++ "work";
+    const base = cwd ++ sep ++ ".pi";
+    const target: packages.Package = .{ .name = "cwd-retained", .path = cwd ++ sep ++ "vendor" ++ sep ++ "pkg" };
+    const counterpart: packages.Package = .{ .name = "settings-retained", .path = base ++ sep ++ "vendor" ++ sep ++ "pkg" };
+    const single: packages.Package = .{ .name = "single-retained", .path = cwd ++ sep ++ "pkg" };
+    const prefixed = try std.fmt.allocPrint(a, "path:{s}", .{target.path});
+    const single_prefixed = try std.fmt.allocPrint(a, "path:{s}", .{single.path});
+    const portable = "../vendor/pkg";
+    const native = "..\\vendor\\pkg";
+    const single_portable = "../pkg";
+    const single_native = "..\\pkg";
+    const skills = [_][]const u8{ "skills/keep.md", "skills/drop.md" };
+    const prompts = [_][]const u8{ "prompts/keep.md", "prompts/drop.md" };
+    const themes = [_][]const u8{ "themes/keep.json", "themes/drop.json" };
+    const plan: RegisteredPlan = .{
+        .user = &.{ target, counterpart, single },
+        .personal_filters = &.{
+            .{ .path = target.path, .skill_members = &skills, .prompt_members = &prompts, .members = &themes, .exact_registry_path = true },
+            .{ .path = counterpart.path, .skill_members = &skills, .prompt_members = &prompts, .members = &themes, .exact_registry_path = true },
+            .{ .path = single.path, .skill_members = &skills, .prompt_members = &prompts, .members = &themes, .exact_registry_path = true },
+        },
+    };
+    const Fixture = struct {
+        const Entry = struct {
+            source: []const u8,
+            autoload: bool = false,
+            skills: []const []const u8 = &.{"-skills/drop.md"},
+            prompts: []const []const u8 = &.{"-./prompts/drop.md"},
+            themes: []const []const u8 = &.{"-themes/drop.json"},
+        };
+
+        fn settings(alloc: Allocator, entries: []const Entry) !std.json.Value {
+            const raw = try std.json.Stringify.valueAlloc(alloc, .{ .packages = entries }, .{});
+            return std.json.parseFromSliceLeaky(std.json.Value, alloc, raw, .{});
+        }
+
+        fn check(alloc: Allocator, value: std.json.Value, work: []const u8, scope: []const u8, selected: RegisteredPlan, expected: []const u8) !void {
+            const policy = try compileProjectPackagePolicyWithPlan(alloc, value, work, selected.project, selected.user, true, scope, selected);
+            try t.expectEqual(@as(usize, 0), policy.installed.len);
+            try t.expectEqual(@as(usize, 1), policy.personal.len);
+            try t.expectEqualStrings(expected, policy.personal[0].path);
+            const denied = policy.personalDenials(expected);
+            try t.expectEqual(@as(usize, 1), denied.skills.len);
+            try t.expectEqual(@as(usize, 1), denied.prompts.len);
+            try t.expectEqualStrings("skills/drop.md", denied.skills[0]);
+            try t.expectEqualStrings("prompts/drop.md", denied.prompts[0]);
+            const palette = try projectPaletteFilterProjection(alloc, value, work, scope, selected.project, selected);
+            try t.expect(palette.forPath(expected) == null);
+            try t.expectEqual(@as(usize, 1), palette.forPersonalPath(selected, expected).?.len);
+            try t.expectEqualStrings("themes/keep.json", palette.forPersonalPath(selected, expected).?[0]);
+            for (selected.user) |row| {
+                if (std.mem.eql(u8, row.path, expected)) continue;
+                try t.expectEqual(@as(usize, 0), policy.personalDenials(row.path).skills.len);
+                try t.expectEqual(@as(usize, 0), policy.personalDenials(row.path).prompts.len);
+                try t.expectEqual(@as(usize, 2), palette.forPersonalPath(selected, row.path).?.len);
+            }
+        }
+
+        fn refuse(alloc: Allocator, value: std.json.Value, work: []const u8, scope: ?[]const u8, selected: RegisteredPlan, failure: anyerror) !void {
+            try t.expectError(failure, compileProjectPackagePolicyWithPlan(alloc, value, work, selected.project, selected.user, true, scope, selected));
+            try t.expectError(failure, projectPaletteFilterProjection(alloc, value, work, scope, selected.project, selected));
+        }
+    };
+
+    const aliases: []const []const u8 = if (builtin.os.tag == .windows)
+        &.{ portable, native, prefixed, target.path }
+    else
+        &.{ portable, prefixed, target.path };
+    const single_aliases: []const []const u8 = if (builtin.os.tag == .windows)
+        &.{ single_portable, single_native, single_prefixed, single.path }
+    else
+        &.{ single_portable, single_prefixed, single.path };
+    for (aliases) |identity| {
+        const value = try Fixture.settings(a, &.{.{ .source = identity }});
+        try Fixture.check(a, value, cwd, base, plan, target.path);
+        // A distinct project .pi registration is not the CWD identity.
+        var project_counterpart = plan;
+        project_counterpart.project = &.{counterpart};
+        project_counterpart.user = &.{ target, single };
+        try Fixture.check(a, value, cwd, base, project_counterpart, target.path);
+    }
+    for (single_aliases) |identity| {
+        try Fixture.check(a, try Fixture.settings(a, &.{.{ .source = identity }}), cwd, base, plan, single.path);
+    }
+    if (builtin.os.tag != .windows) {
+        for ([_][]const u8{ native, single_native }) |identity| {
+            try Fixture.refuse(a, try Fixture.settings(a, &.{.{ .source = identity }}), cwd, base, plan, error.UnsupportedProjectPackageMemberSource);
+        }
+    }
+
+    // All equivalent byte-exact CWD keys collide, in both declaration orders.
+    for ([_][]const []const u8{ aliases, single_aliases }) |group| {
+        for (group) |left| {
+            for (group) |right| {
+                const duplicate = try Fixture.settings(a, &.{ .{ .source = left }, .{ .source = right } });
+                try Fixture.refuse(a, duplicate, cwd, base, plan, error.DuplicateProjectPackageMemberSource);
+            }
+        }
+    }
+
+    const parent = try Fixture.settings(a, &.{.{ .source = portable }});
+    for ([_]?[]const u8{ null, cwd, base ++ "-other" }) |wrong| {
+        try Fixture.refuse(a, parent, cwd, wrong, plan, error.UnsupportedProjectPackageMemberSource);
+        const native_parent = try Fixture.settings(a, &.{.{ .source = native }});
+        try Fixture.refuse(a, native_parent, cwd, wrong, plan, error.UnsupportedProjectPackageMemberSource);
+    }
+    // Unknown or withheld CWD identity cannot fall back to its explicit
+    // .pi counterpart even if the latter is retained and fully typed.
+    var withheld = plan;
+    withheld.user = &.{counterpart};
+    try Fixture.refuse(a, parent, cwd, base, withheld, error.UnboundPersonalPackageDelta);
+    if (builtin.os.tag == .windows) {
+        try Fixture.refuse(a, try Fixture.settings(a, &.{.{ .source = native }}), cwd, base, withheld, error.UnboundPersonalPackageDelta);
+    }
+    var untyped = plan;
+    untyped.personal_filters = &.{};
+    try Fixture.refuse(a, parent, cwd, base, untyped, error.ProjectPackageDeltaRequiresTypedMembers);
+    var disabled = target;
+    disabled.skills_enabled = false;
+    disabled.prompts_enabled = false;
+    var shadowed = plan;
+    shadowed.project = &.{disabled};
+    shadowed.user = &.{ counterpart, single };
+    for (aliases) |identity| {
+        try Fixture.refuse(a, try Fixture.settings(a, &.{.{ .source = identity }}), cwd, base, shadowed, error.UnsupportedProjectPackageMemberField);
+    }
+    var no_personal = plan;
+    no_personal.user = &.{};
+    try Fixture.refuse(a, parent, cwd, base, no_personal, error.UnboundPersonalPackageDelta);
+
+    for ([_][]const u8{
+        "../vendor/missing", "../vendor/Pkg", "../unknown",
+    }) |unknown| {
+        try Fixture.refuse(a, try Fixture.settings(a, &.{.{ .source = unknown }}), cwd, base, plan, error.UnboundPersonalPackageDelta);
+    }
+    if (builtin.os.tag == .windows) {
+        for ([_][]const u8{ "..\\vendor\\missing", "..\\Vendor\\pkg" }) |unknown| {
+            try Fixture.refuse(a, try Fixture.settings(a, &.{.{ .source = unknown }}), cwd, base, plan, error.UnboundPersonalPackageDelta);
+        }
+    }
+    const part = "b" ** 96;
+    for ([_][]const u8{
+        "./vendor/pkg",        "vendor/pkg",                    "pkg",                         "vendor\\pkg",                                                  ".\\vendor\\pkg",
+        "path:../vendor/pkg",  "../",                           "../../vendor/pkg",            ".././vendor/pkg",                                              "../vendor/../pkg",
+        "../vendor//pkg",      "../vendor/pkg/",                "../vendor\\pkg",              "../vendor/NUL.md",                                             "../.hidden",
+        "../vendor/*",         "../a/b/c/d/e/f/g/h/i",          "../vendor/" ++ ("a" ** 97),   "../" ++ part ++ "/" ++ part ++ "/" ++ part ++ "/" ++ part,     "..\\",
+        "..\\..\\vendor\\pkg", "..\\vendor/pkg",                "..\\vendor\\..\\pkg",         "..\\vendor\\pkg\\",                                            "..\\vendor\\NUL.md",
+        "..\\vendor\\*",       "..\\a\\b\\c\\d\\e\\f\\g\\h\\i", "..\\vendor\\" ++ ("a" ** 97), "..\\" ++ part ++ "\\" ++ part ++ "\\" ++ part ++ "\\" ++ part,
+    }) |invalid| {
+        try Fixture.refuse(a, try Fixture.settings(a, &.{.{ .source = invalid }}), cwd, base, plan, error.UnsupportedProjectPackageMemberSource);
+    }
+
+    // Positive/force additions remain outside the personal delta grammar.
+    const additions = try Fixture.settings(a, &.{.{ .source = portable, .themes = &.{"+themes/drop.json"} }});
+    try Fixture.refuse(a, additions, cwd, base, plan, error.InvalidPackagePaletteFilter);
+    const wrong_mode = try Fixture.settings(a, &.{.{ .source = portable, .autoload = true }});
+    try Fixture.refuse(a, wrong_mode, cwd, base, plan, error.UnsupportedProjectPackageAutoload);
 }
 
 test "registered local package plan keeps whole project winners and distinct same-name paths" {
