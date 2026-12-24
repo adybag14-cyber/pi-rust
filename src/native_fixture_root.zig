@@ -19,8 +19,13 @@ pub const fixture_summary_control = @import("agent/summary_provider.zig").Attemp
 pub const fixture_summary_capture = @import("agent/summary_receipt.zig").Capture;
 pub const fixture_summary_receipt = @import("agent/summary_receipt.zig").Receipt;
 pub const fixture_summary_observation = @import("agent/summary_model.zig").Observation;
+pub const fixture_summary_confirmation = @import("coding_agent/summary_confirmation.zig");
+pub const fixture_summary_dedicated = @import("agent/summary_dedicated.zig");
 
 comptime {
+    const Affirmed = @typeInfo(@typeInfo(@TypeOf(fixture_summary_confirmation.Confirmation.affirm)).@"fn".return_type.?).error_union.payload;
+    if (Affirmed != fixture_summary_attempt.OneShot or Affirmed == fixture_summary_attempt.Factory)
+        @compileError("native confirmation must use the distinct canonical one-shot capability");
     if (@FieldType(fixture_summary_adapter, "client") != ai.ModelClient)
         @compileError("native fixture adapter must use the canonical client type");
     const Decoded = @typeInfo(@typeInfo(@TypeOf(fixture_summary_decoder.decode)).@"fn".return_type.?).error_union.payload;
