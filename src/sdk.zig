@@ -1020,6 +1020,7 @@ const CallListener = union(enum) {
     legacy: Listener,
     controlled: PerCallListener,
     typed_follow_up: Listener,
+    typed_queued_custom: Listener,
     deferred_custom: struct { listener: Listener, stage: *DeferredCustomStage },
 
     fn deliver(self: CallListener, owner: *AgentSession, value: agent.AgentEvent) PerCallListenerDecision {
@@ -1033,6 +1034,17 @@ const CallListener = union(enum) {
                 std.debug.assert(!owner.typed_follow_up_delivery);
                 owner.typed_follow_up_delivery = true;
                 defer owner.typed_follow_up_delivery = false;
+                local.deliver(value);
+                break :blk .continue_receiving;
+            },
+            .typed_queued_custom => |local| blk: {
+                std.debug.assert(!owner.typed_follow_up_delivery and !owner.typed_steering_delivery);
+                owner.typed_follow_up_delivery = true;
+                owner.typed_steering_delivery = true;
+                defer {
+                    owner.typed_steering_delivery = false;
+                    owner.typed_follow_up_delivery = false;
+                }
                 local.deliver(value);
                 break :blk .continue_receiving;
             },
@@ -2950,6 +2962,7 @@ pub const AgentSession = struct {
     next_turn_custom: NextTurnCustomQueue = .{},
     next_turn_commit_delivery: bool = false,
     typed_follow_up_delivery: bool = false,
+    typed_steering_delivery: bool = false,
 
     pub fn deinit(self: *AgentSession) void {
         std.debug.assert(!self.running);
@@ -3096,8 +3109,13 @@ pub const AgentSession = struct {
             self.deferred_custom_delivery = slot;
         };
         const prior_typed_delivery = self.typed_follow_up_delivery;
+        const prior_steering_delivery = self.typed_steering_delivery;
         self.typed_follow_up_delivery = false;
-        defer self.typed_follow_up_delivery = prior_typed_delivery;
+        self.typed_steering_delivery = false;
+        defer {
+            self.typed_steering_delivery = prior_steering_delivery;
+            self.typed_follow_up_delivery = prior_typed_delivery;
+        }
         listener.receive(listener.context, .{ .steering = text.steering, .follow_up = text.followUp });
     }
 
@@ -3236,6 +3254,27 @@ pub const AgentSession = struct {
         if (!self.typed_follow_up_delivery or self.reading_archive) return error.TypedFollowUpNotInLocalListener;
         try message.validateForStorage();
         try self.queue.pushTypedFollowUp(message.custom_type, message.content, message.display);
+    }
+
+    /// Explicitly opt in to typed messages in both active queue lanes.
+    /// Only this synchronous local listener can stage typed steering. The
+    /// original follow-up-only prompt does not gain steering permission.
+    /// Both typed lanes share the same eight-message / 64 KiB allowance.
+    /// Receipts follow actual durable delivery order, not staging order.
+    pub fn promptInputWithTypedQueuedCustomMessages(self: *AgentSession, input: Input, listener: Listener, commits: CustomCommitListener) !agent.RunResult {
+        var queued: agent.loop.TypedFollowUpRun = .{};
+        const result = self.runPromptInputWithNextTurn(input, .{ .typed_queued_custom = listener }, null, null, &queued);
+        self.deliverTypedFollowUpPairs(&queued, commits);
+        return result;
+    }
+
+    /// Copy into this active prompt's steering lane. Steering retains the
+    /// existing priority and may enter context only after a complete tool
+    /// batch or a settled model response, just like ordinary steering.
+    pub fn stageTypedSteeringCustomMessage(self: *AgentSession, message: CustomMessage) !void {
+        if (!self.typed_steering_delivery or !self.typed_follow_up_delivery or self.reading_archive) return error.TypedSteeringNotInLocalListener;
+        try message.validateForStorage();
+        try self.queue.pushTypedSteering(message.custom_type, message.content, message.display);
     }
 
     fn deliverTypedFollowUpPairs(self: *AgentSession, follow_up: *const agent.loop.TypedFollowUpRun, listener: CustomCommitListener) void {
@@ -3435,7 +3474,13 @@ pub const AgentSession = struct {
             }
         };
         self.queue.begin(try self.store.session.branchEntryCountAt(null));
-        if (typed != null) self.queue.beginTypedFollowUp();
+        if (typed != null) {
+            const both_lanes = if (listener) |local| switch (local) {
+                .typed_queued_custom => true,
+                else => false,
+            } else false;
+            if (both_lanes) self.queue.beginTypedQueuedCustomMessages() else self.queue.beginTypedFollowUp();
+        }
         defer {
             self.queue.finish();
             if (typed != null) self.queue.endTypedFollowUp();

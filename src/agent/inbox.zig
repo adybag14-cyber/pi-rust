@@ -11,7 +11,7 @@ const max_pending_bytes: usize = 8 * 1024 * 1024;
 pub const Pending = struct {
     text: []const u8,
     images: []const media.Image,
-    // Only the explicit SDK follow-up admission may populate this field.
+    // Only an explicit typed SDK queue admission may populate this field.
     custom_type: ?[]const u8 = null,
     display: bool = true,
 
@@ -134,6 +134,7 @@ pub const Inbox = struct {
     follow: Channel = .{},
     bytes: usize = 0,
     typed_follow_up_enabled: bool = false,
+    typed_steering_enabled: bool = false,
     // Cumulative over one explicit run, including claimed rows.
     typed_follow_up_count: usize = 0,
     typed_follow_up_content_bytes: usize = 0,
@@ -245,10 +246,20 @@ pub const Inbox = struct {
     }
     /// Enabled only by the serialized, explicitly opted-in SDK prompt owner.
     pub fn beginTypedFollowUp(self: *Inbox) void {
+        self.beginTypedRun(false);
+    }
+
+    /// The separate both-lane SDK prompt grants steering as well as follow-up.
+    pub fn beginTypedQueuedCustomMessages(self: *Inbox) void {
+        self.beginTypedRun(true);
+    }
+
+    fn beginTypedRun(self: *Inbox, allow_steering: bool) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        std.debug.assert(self.busy() and !self.typed_follow_up_enabled);
+        std.debug.assert(self.busy() and !self.typed_follow_up_enabled and !self.typed_steering_enabled);
         self.typed_follow_up_enabled = true;
+        self.typed_steering_enabled = allow_steering;
         self.typed_follow_up_count = 0;
         self.typed_follow_up_content_bytes = 0;
     }
@@ -259,19 +270,21 @@ pub const Inbox = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         std.debug.assert(!self.busy());
-        const lane = &self.follow.pending;
-        var kept: usize = 0;
-        for (lane.items) |item| {
-            if (item.isDraft()) {
-                lane.items[kept] = item;
-                kept += 1;
-            } else {
-                self.bytes -= item.size();
-                item.deinit(self.gpa);
+        for ([_]*List{ &self.steering.pending, &self.follow.pending }) |lane| {
+            var kept: usize = 0;
+            for (lane.items) |item| {
+                if (item.isDraft()) {
+                    lane.items[kept] = item;
+                    kept += 1;
+                } else {
+                    self.bytes -= item.size();
+                    item.deinit(self.gpa);
+                }
             }
+            lane.shrinkRetainingCapacity(kept);
         }
-        lane.shrinkRetainingCapacity(kept);
         self.typed_follow_up_enabled = false;
+        self.typed_steering_enabled = false;
         self.typed_follow_up_count = 0;
         self.typed_follow_up_content_bytes = 0;
     }
@@ -459,9 +472,18 @@ pub const Inbox = struct {
     /// Private SDK admission after its typed message validation. Count and
     /// byte bounds include all queued items, plus cumulative opted-in limits.
     pub fn pushTypedFollowUp(self: *Inbox, custom_type: []const u8, content: []const u8, display: bool) !void {
+        return self.pushTyped(.followUp, custom_type, content, display);
+    }
+
+    pub fn pushTypedSteering(self: *Inbox, custom_type: []const u8, content: []const u8, display: bool) !void {
+        return self.pushTyped(.steer, custom_type, content, display);
+    }
+
+    fn pushTyped(self: *Inbox, kind: Kind, custom_type: []const u8, content: []const u8, display: bool) !void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         if (!self.busy() or !self.typed_follow_up_enabled) return error.TurnAlreadyFinished;
+        if (kind == .steer and !self.typed_steering_enabled) return error.TypedSteeringNotEnabled;
         if (self.aborted()) return error.Aborting;
         if (self.typed_follow_up_count == 8) return error.TooManyTypedFollowUpMessages;
         if (content.len > 64 * 1024 - self.typed_follow_up_content_bytes) return error.TypedFollowUpBatchTooLarge;
@@ -471,7 +493,7 @@ pub const Inbox = struct {
         errdefer self.gpa.free(owned_content);
         const owned_type = try self.gpa.dupe(u8, custom_type);
         errdefer self.gpa.free(owned_type);
-        try self.follow.pending.append(self.gpa, .{ .text = owned_content, .images = &.{}, .custom_type = owned_type, .display = display });
+        try self.channel(kind).pending.append(self.gpa, .{ .text = owned_content, .images = &.{}, .custom_type = owned_type, .display = display });
         self.bytes += amount;
         self.typed_follow_up_count += 1;
         self.typed_follow_up_content_bytes += content.len;
