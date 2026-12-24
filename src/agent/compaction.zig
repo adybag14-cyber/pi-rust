@@ -321,6 +321,7 @@ pub fn compactGeneratedStored(store: *session_mod.Store, io: std.Io, opts: Compa
 }
 
 fn runGenerated(sess: *session_mod.Session, sink: ?Sink, opts: CompactOptions, before: u64, provider: summary_provider.Provider) !?Result {
+    defer provider.finishAttempt();
     const start = sess.entries.items.len;
     var summary: std.Io.Writer.Allocating = .init(sess.gpa);
     defer summary.deinit();
@@ -740,8 +741,15 @@ fn applyPlan(sess: *session_mod.Session, sink: ?Sink, plan: Plan, text: []const 
     // All fallible report work precedes the transaction boundary. Never
     // report failure after an atomic replacement has already succeeded.
     if (after) |out| out.* = try @import("budget.zig").projectedTokens(gpa, staged.entries.items[sess.entries.items.len..]);
-    if (provider) |callback| try callback.checkCancelled();
-    if (sink) |writer| return writer.store.commitProjection(writer.io, staged);
+    if (sink) |writer| {
+        const protection = if (provider != null and provider.?.attempt != null) writer.io.swapCancelProtection(.blocked) else null;
+        defer if (protection) |previous| {
+            _ = writer.io.swapCancelProtection(previous);
+        };
+        if (provider) |callback| try callback.claimCommit();
+        return writer.store.commitProjection(writer.io, staged);
+    }
+    if (provider) |callback| try callback.claimCommit();
     sess.deinit();
     sess.* = staged;
 }

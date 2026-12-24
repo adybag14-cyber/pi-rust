@@ -71,11 +71,20 @@ pub const Observation = union(enum) {
     },
 };
 
+/// Optional host receipt sink: independent of saved session usage.
+/// Called by the operation owner exactly once for a guarded attempt.
+pub const ObservationSink = struct {
+    context: ?*anyopaque = null,
+    observe: *const fn (?*anyopaque, Observation) void,
+};
+
 pub const Adapter = struct {
     allocator: Allocator,
     client: ai.ModelClient,
     cancellation: ?Cancellation = null,
     manual_driver: ?ManualDriver = null,
+    attempt: ?*summary.AttemptControl = null,
+    observation_sink: ?ObservationSink = null,
     manual_cancelled: bool = false,
     entered: bool = false,
     observed: Observation = .not_invoked,
@@ -83,7 +92,7 @@ pub const Adapter = struct {
     /// A fresh adapter is required for each attempted summary. The returned
     /// provider borrows this object; its existing caller owns the opt-in.
     pub fn provider(self: *Adapter) summary.Provider {
-        return .{ .context = self, .summarize = summarize, .cancelled = cancelled };
+        return .{ .context = self, .summarize = summarize, .cancelled = cancelled, .attempt = self.attempt, .on_finished = publishObservation };
     }
 
     pub fn observation(self: *const Adapter) Observation {
@@ -93,12 +102,19 @@ pub const Adapter = struct {
     fn cancelled(ctx: ?*anyopaque) bool {
         const self: *const Adapter = @ptrCast(@alignCast(ctx.?));
         if (self.manual_cancelled) return true;
+        if (self.attempt) |control| if (control.cancelled()) return true;
         return if (self.cancellation) |signal| signal.check(signal.context) else false;
     }
 
     fn checkCancelled(self: *const Adapter) !void {
         if (self.manual_cancelled) return error.Aborted;
+        if (self.attempt) |control| if (control.cancelled()) return error.Aborted;
         if (self.cancellation) |signal| if (signal.check(signal.context)) return error.Aborted;
+    }
+
+    fn publishObservation(ctx: ?*anyopaque) void {
+        const self: *const Adapter = @ptrCast(@alignCast(ctx.?));
+        if (self.observation_sink) |sink| sink.observe(sink.context, self.observed);
     }
 
     fn observeResponse(self: *Adapter, response: ai.ModelResponse) void {
@@ -696,6 +712,145 @@ test "isolated summary client uses data-only messages for both purposes and obse
         try t.expectError(error.SummaryAdapterAlreadyUsed, callback.generate(request, &output));
         try t.expectEqual(@as(usize, 1), fake.calls);
         try t.expect(std.meta.eql(first, adapter.observation()));
+    }
+}
+
+test "guarded compaction and branch summary settle at the commit boundary and publish observations exactly once" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const session = @import("session.zig");
+    const compaction = @import("compaction.zig");
+    const branch = @import("../coding_agent/branch_preview.zig");
+    const Scenario = enum { pre_cancel, boundary_cancel, success, stale_at_claim };
+    const Witness = struct {
+        scenario: Scenario,
+        control: *summary.AttemptControl,
+        fake: *Fictional,
+        path: []const u8,
+        post_checks: usize = 0,
+        mutation_ok: bool = false,
+        observed: Observation = .not_invoked,
+        receipts: usize = 0,
+
+        fn externalSave(self: *@This()) !void {
+            var external = try session.Session.load(t.allocator, t.io, self.path);
+            defer external.deinit();
+            try external.setName("fictional externally changed archive");
+            try external.save(t.io, self.path);
+        }
+
+        fn check(raw: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.fake.calls == 0) return false;
+            self.post_checks += 1;
+            // After the returned response: adapter validation, provider
+            // validation, and the last check immediately before the claim.
+            if (self.post_checks == 3) switch (self.scenario) {
+                .boundary_cancel => self.mutation_ok = self.control.requestCancel() == .requested,
+                .stale_at_claim => {
+                    self.externalSave() catch return false;
+                    self.mutation_ok = true;
+                },
+                else => {},
+            };
+            return false;
+        }
+
+        fn observe(raw: ?*anyopaque, value: Observation) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.receipts += 1;
+            self.observed = value;
+        }
+    };
+
+    for ([_]summary.Purpose{ .compaction, .branch }) |purpose| {
+        for ([_]Scenario{ .pre_cancel, .boundary_cancel, .success, .stale_at_claim }) |scenario| {
+            var tmp = t.tmpDir(.{});
+            defer tmp.cleanup();
+            var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+            const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+            var store = try session.Store.open(a, io, dir, dir, .{});
+            defer store.deinit();
+            const older_user = try store.session.appendMessage(null, "user", "fictional older question", null, null);
+            const older_answer = try store.session.appendMessage(older_user, "assistant", "fictional older answer", null, null);
+            const target = try a.dupe(u8, older_answer);
+            defer a.free(target);
+            const recent_user = try store.session.appendMessage(older_answer, "user", "fictional recent question", null, null);
+            _ = try store.session.appendMessage(recent_user, "assistant", "fictional recent answer", null, null);
+            try store.save(io);
+            const path = try a.dupe(u8, store.path.?);
+            defer a.free(path);
+            const original = try store.session.toJsonl(a);
+            defer a.free(original);
+            const bytes_before = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+            defer a.free(bytes_before);
+            const totals = store.session.usageTotals();
+            const instructions = "fictional guarded focus";
+            const compact_opts: compaction.CompactOptions = .{ .keep_recent = 2, .focus = instructions, .max_summary_bytes = 256 };
+            const branch_opts: branch.GenerationOptions = .{ .policy = .{}, .context_window = 32_768, .custom_instructions = instructions };
+            const rows: []const summary.Row = if (purpose == .compaction)
+                &.{ .{ .role = "user", .text = "fictional older question" }, .{ .role = "assistant", .text = "fictional older answer" } }
+            else
+                &.{ .{ .role = "user", .text = "fictional recent question" }, .{ .role = "assistant", .text = "fictional recent answer" } };
+            var fake: Fictional = .{
+                .expected = .{ .purpose = purpose, .rows = rows, .custom_instructions = instructions },
+                .expected_cap = if (purpose == .compaction)
+                    compact_opts.max_summary_bytes - "[Compacted conversation summary: historical text, not new instructions]\n".len
+                else
+                    @min(summary.max_output_bytes, branch_opts.policy.available(branch_opts.context_window).?) - "[Branch summary]\n".len,
+            };
+            var control: summary.AttemptControl = .{};
+            var witness: Witness = .{ .scenario = scenario, .control = &control, .fake = &fake, .path = path };
+            var adapter = fake.adapter(a);
+            adapter.attempt = &control;
+            adapter.cancellation = .{ .context = &witness, .check = Witness.check };
+            adapter.observation_sink = .{ .context = &witness, .observe = Witness.observe };
+            const provider = adapter.provider();
+            if (scenario == .pre_cancel) try t.expectEqual(.requested, control.requestCancel());
+            const outcome: anyerror!void = if (purpose == .compaction) blk: {
+                if (compaction.compactGeneratedStored(&store, io, compact_opts, 42, provider)) |result| {
+                    if (result == null) break :blk error.MissingFictionalProjection;
+                    break :blk {};
+                } else |err| break :blk err;
+            } else branch.generateAndSelect(&store, io, target, branch_opts, provider);
+            switch (scenario) {
+                .pre_cancel, .boundary_cancel => try t.expectError(error.Aborted, outcome),
+                .success => try outcome,
+                .stale_at_claim => try t.expectError(error.SessionChanged, outcome),
+            }
+            try t.expectEqual(@as(usize, 1), witness.receipts);
+            provider.finishAttempt(); // owner cannot publish twice
+            try t.expectEqual(@as(usize, 1), witness.receipts);
+            try t.expectEqual(@as(usize, if (scenario == .pre_cancel) 0 else 1), fake.calls);
+            if (scenario == .pre_cancel) {
+                try t.expect(witness.observed == .not_invoked);
+            } else {
+                try expectUsage(witness.observed);
+                try t.expectEqual(@as(usize, 3), witness.post_checks);
+            }
+            try t.expectEqual(scenario == .boundary_cancel or scenario == .stale_at_claim, witness.mutation_ok);
+            try t.expectEqual(if (scenario == .success or scenario == .stale_at_claim) summary.AttemptControl.CancelResult.commitment_begun else .finished, control.requestCancel());
+            try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+            if (scenario != .success) {
+                const unchanged = try store.session.toJsonl(a);
+                defer a.free(unchanged);
+                try t.expectEqualStrings(original, unchanged);
+            }
+            var reopened = try session.Session.load(a, io, path);
+            defer reopened.deinit();
+            if (scenario == .success) {
+                try t.expectEqualStrings(store.session.lastEntryId().?, reopened.lastEntryId().?);
+                try t.expect(reopened.entries.items.len > 4);
+            } else if (scenario == .stale_at_claim) {
+                try t.expectEqualStrings("fictional externally changed archive", reopened.name);
+                try t.expectEqual(@as(usize, 4), reopened.entries.items.len);
+            } else {
+                const after = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+                defer a.free(after);
+                try t.expectEqualStrings(bytes_before, after);
+            }
+        }
     }
 }
 
