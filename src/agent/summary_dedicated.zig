@@ -127,7 +127,7 @@ pub const Snapshot = struct {
             return error.InvalidSummaryRequestShape;
         // Bound unencoded input before allocating the serializer buffer;
         // standalone callers cannot bypass the adapter's aggregate cap.
-        var remaining = @min(max_summary_message_text_bytes, self.input_limits.maxRequestBytes.?);
+        var remaining: usize = @min(max_summary_message_text_bytes, self.input_limits.maxRequestBytes.?);
         for (messages) |message| {
             if (message.content.len > remaining) return error.PromptTooLarge;
             remaining -= message.content.len;
