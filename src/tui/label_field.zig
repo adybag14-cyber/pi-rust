@@ -7,6 +7,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const editor = @import("editor.zig");
 const grapheme = @import("grapheme.zig");
+const keymap = @import("keys.zig");
 const render = @import("render.zig");
 const trim = @import("../agent/command_space.zig").trim;
 const validLabel = @import("../agent/session.zig").validLabel;
@@ -112,7 +113,30 @@ fn discardPacket(reader: *Io.Reader) !void {
     }
 }
 
+fn cancelField(io: ?Io) !Result {
+    if (io) |t| try render.writeAll(t, "\r\x1b[2K\r\n");
+    return .cancelled;
+}
+
+fn submitField(field: *const Field, a: Allocator, io: ?Io, original: []const u8) !Result {
+    if (io) |t| try render.writeAll(t, "\r\x1b[2K\r\n");
+    if (field.tainted or field.masked) return .rejected;
+    const draft = field.buf[0..field.len];
+    if (std.mem.eql(u8, draft, original)) return .unchanged;
+    const value = trim(draft);
+    if (containsLogin(value) or (value.len > 0 and !validLabel(value))) return .rejected;
+    if (std.mem.eql(u8, value, original)) return .unchanged;
+    return .{ .value = try a.dupe(u8, value) };
+}
+
 pub fn read(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, original: []const u8) !Result {
+    return readWithPickerKeys(a, reader, io, width, original, null);
+}
+
+/// The ordinary owned tree may supply its existing explicit selection F-key
+/// aliases. This does not replace raw Enter/Ctrl+C/EOF, admit Escape timeout,
+/// change literal editing, or grant a general editor/application action.
+pub fn readWithPickerKeys(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, original: []const u8, aliases: ?*const keymap.PickerMoveBindings) !Result {
     var field: Field = .{};
     if (original.len > 0 and (!validLabel(original) or containsLogin(original))) {
         // Never show or mutate an imported label this field cannot safely edit.
@@ -145,20 +169,8 @@ pub fn read(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, original: [
             field.tainted = true;
         }
         switch (b) {
-            3, 4 => {
-                if (io) |t| try render.writeAll(t, "\r\x1b[2K\r\n");
-                return .cancelled;
-            },
-            '\r', '\n' => {
-                if (io) |t| try render.writeAll(t, "\r\x1b[2K\r\n");
-                if (field.tainted or field.masked) return .rejected;
-                const draft = field.buf[0..field.len];
-                if (std.mem.eql(u8, draft, original)) return .unchanged;
-                const value = trim(draft);
-                if (containsLogin(value) or (value.len > 0 and !validLabel(value))) return .rejected;
-                if (std.mem.eql(u8, value, original)) return .unchanged;
-                return .{ .value = try a.dupe(u8, value) };
-            },
+            3, 4 => return cancelField(io),
+            '\r', '\n' => return submitField(&field, a, io, original),
             0x01 => field.at = 0,
             0x05 => field.at = field.len,
             0x15 => {
@@ -167,13 +179,23 @@ pub fn read(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, original: [
             },
             0x08, 0x7f => if (field.at != 0) field.remove(grapheme.previous(field.buf[0..field.len], field.at), field.at),
             0x1b => {
-                var shortcut: ?@import("keys.zig").Key = null;
+                var shortcut: ?keymap.Key = null;
                 const action = editor.escape(reader, &shortcut) catch |err| switch (err) {
                     error.InvalidInput, error.InvalidPaste => {
                         field.tainted = true;
                         continue;
                     },
                     else => return err,
+                };
+                if (aliases) |map| if (shortcut) |key| switch (key) {
+                    .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => {
+                        if (map.get(key)) |choice| switch (choice) {
+                            .@"tui.select.confirm" => return submitField(&field, a, io, original),
+                            .@"tui.select.cancel" => return cancelField(io),
+                            else => {},
+                        };
+                    },
+                    else => {},
                 };
                 switch (action) {
                     .left => field.at = grapheme.previous(field.buf[0..field.len], field.at),
@@ -206,6 +228,50 @@ pub fn read(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, original: [
             },
         }
         if (reader.bufferedLen() == 0) try field.paint(io, width);
+    }
+}
+
+test "owned tree label F-key aliases share the reserved submit and cancel validation" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const map = try keymap.Bindings.parse(arena.allocator(), "{\"tui.select.confirm\":[\"f6\",\"f8\"],\"tui.select.cancel\":\"f7\"}");
+    const disabled = try keymap.Bindings.parse(arena.allocator(), "{\"tui.select.confirm\":[],\"tui.select.cancel\":[]}");
+    const f6 = "\x1b[17~";
+    const f7 = "\x1b[18~";
+    const f8 = "\x1b[19~";
+    for ([_]struct {
+        keys: []const u8,
+        binding: enum { mapped, disabled, legacy } = .mapped,
+        original: []const u8 = "old",
+        tag: std.meta.Tag(Result),
+        value: []const u8 = "",
+    }{
+        .{ .keys = "\x15  /quit  " ++ f6, .tag = .value, .value = "/quit" },
+        .{ .keys = "\x15second alias" ++ f8, .tag = .value, .value = "second alias" },
+        .{ .keys = "\x15discard" ++ f7, .tag = .cancelled },
+        .{ .keys = f6, .tag = .unchanged },
+        .{ .keys = "\x15" ++ f6, .tag = .value, .value = "" },
+        .{ .keys = "\x15\x1b[200~new\r" ++ f6 ++ "\x03\x1b[201~" ++ f6, .tag = .rejected },
+        .{ .keys = "\x15\xff" ++ f6, .tag = .rejected },
+        .{ .keys = f6, .original = "bad\nlabel", .tag = .rejected },
+        .{ .keys = "\x15raw save\r", .tag = .value, .value = "raw save" },
+        .{ .keys = "\x15raw cancel\x03", .tag = .cancelled },
+        .{ .keys = "\x15raw eof\x04", .tag = .cancelled },
+        .{ .keys = "\x15disabled" ++ f6 ++ f7 ++ "\r", .binding = .disabled, .tag = .value, .value = "disabled" },
+        .{ .keys = "\x15unchanged legacy" ++ f6 ++ f7 ++ "\x03", .binding = .legacy, .tag = .cancelled },
+    }) |scenario| {
+        var reader = Io.Reader.fixed(try std.mem.concat(arena.allocator(), u8, &.{ scenario.keys, "Z" }));
+        const aliases: ?*const keymap.PickerMoveBindings = switch (scenario.binding) {
+            .mapped => &map.picker_moves,
+            .disabled => &disabled.picker_moves,
+            .legacy => null,
+        };
+        const result = try readWithPickerKeys(t.allocator, &reader, null, 80, scenario.original, aliases);
+        defer if (result == .value) t.allocator.free(result.value);
+        try t.expectEqual(scenario.tag, std.meta.activeTag(result));
+        if (result == .value) try t.expectEqualStrings(scenario.value, result.value);
+        try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
     }
 }
 

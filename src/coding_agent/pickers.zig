@@ -1102,6 +1102,27 @@ const TreeLabelState = struct {
     }
 };
 
+fn requestTreeCopy(ctx: slash.SlashContext, entry: *const session.SessionEntry) !void {
+    const visible_message = entry.kind == .message and !entry.hiddenCustom() and
+        !entry.context_reset and !entry.is_error and
+        (eq(entry.role, "user") or eq(entry.role, "assistant"));
+    try slash.requestTerminalCopy(ctx, if (visible_message) entry.content else "");
+}
+
+const TreeCopyState = struct {
+    ctx: slash.SlashContext,
+    visible: []const tree_project.Row,
+
+    fn apply(raw: *anyopaque, row: usize) anyerror!void {
+        const self: *TreeCopyState = @ptrCast(@alignCast(raw));
+        const store = self.ctx.store orelse return error.InvalidPickerTree;
+        if (self.ctx.sess != &store.session or row >= self.visible.len) return error.InvalidPickerTree;
+        const original = self.visible[row].index;
+        if (original >= store.session.entries.items.len) return error.InvalidPickerTree;
+        try requestTreeCopy(self.ctx, &store.session.entries.items[original]);
+    }
+};
+
 fn saveDisplayDefaults(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocator) !Result {
     const profile = @import("profile_display.zig");
     return saveProfileDefaults(ctx, reader, a, profile.display_fields, "Display defaults (user profile)");
@@ -1625,11 +1646,16 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
         };
         defer label_state.deinit();
         var copy_requested = false;
+        const owned_tree = cancelled == null and ctx.local_fullscreen and ctx.local_transcript_viewport and ctx.sess == &store.session;
+        var copy_state: TreeCopyState = .{ .ctx = ctx, .visible = view.rows };
         const copy: ?picker.TreeCopyGesture = if (ctx.terminal_clipboard)
-            if (ctx.bindings) |bindings| .{ .bindings = bindings, .selected = &copy_requested } else null
+            if (ctx.bindings) |bindings| .{
+                .bindings = bindings,
+                .selected = &copy_requested,
+                .retained = if (owned_tree) .{ .context = &copy_state, .apply = TreeCopyState.apply } else null,
+            } else null
         else
             null;
-        const owned_tree = cancelled == null and ctx.local_fullscreen and ctx.local_transcript_viewport and ctx.sess == &store.session;
         var initial = view.selected;
         while (true) {
             copy_requested = false;
@@ -1651,10 +1677,7 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
             }, cancelled) orelse return .handled;
             const chosen_entry = &entries[view.rows[chosen].index];
             if (copy_requested) {
-                const visible_message = chosen_entry.kind == .message and !chosen_entry.hiddenCustom() and
-                    !chosen_entry.context_reset and !chosen_entry.is_error and
-                    (eq(chosen_entry.role, "user") or eq(chosen_entry.role, "assistant"));
-                try slash.requestTerminalCopy(ctx, if (visible_message) chosen_entry.content else "");
+                try requestTreeCopy(ctx, chosen_entry);
                 return .handled;
             }
             if (cancelled == null and ctx.local_fullscreen and ctx.local_transcript_viewport) {

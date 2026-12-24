@@ -168,12 +168,7 @@ pub const OfflineRawSource = struct {
 /// the numeric observation is a single immutable record, not a statement
 /// of saved session usage or a cost. Raw admission and generic client
 /// admission are distinct (serialization can reject before the callback).
-pub const Receipt = struct {
-    format: wire.Format,
-    physical_model_id: []const u8,
-    raw_invoked: bool,
-    observation: receipts.Receipt,
-};
+pub const Receipt = attempts.Receipt;
 
 pub const ReceiptSink = struct {
     context: ?*anyopaque = null,
@@ -218,6 +213,7 @@ pub const Factory = struct {
             },
             .context = state,
             .close = State.close,
+            .read_receipt = State.readReceipt,
         };
     }
 };
@@ -265,19 +261,24 @@ const State = struct {
         return response;
     }
 
+    fn readReceipt(ctx: ?*anyopaque) ?Receipt {
+        const self: *const State = @ptrCast(@alignCast(ctx.?));
+        const observed = self.capture.receipt orelse return null;
+        return .{
+            .format = self.selected.format,
+            .physical_model_id = self.selected.physical_model_id,
+            .raw_invoked = self.raw_invoked,
+            .observation = observed,
+        };
+    }
+
     fn close(ctx: ?*anyopaque, a: Allocator) void {
         const self: *State = @ptrCast(@alignCast(ctx.?));
         // The existing guarded owner has joined the request and published
         // this observation. No receipt is fabricated on a contract violation.
-        std.debug.assert(self.capture.receipt != null);
-        if (self.receipt_sink) |sink| if (self.capture.receipt) |observed| {
-            sink.observe(sink.context, .{
-                .format = self.selected.format,
-                .physical_model_id = self.selected.physical_model_id,
-                .raw_invoked = self.raw_invoked,
-                .observation = observed,
-            });
-        };
+        const observed = readReceipt(ctx);
+        std.debug.assert(observed != null);
+        if (self.receipt_sink) |sink| if (observed) |value| sink.observe(sink.context, value);
         self.selected.deinit(a);
         a.destroy(self);
     }
@@ -812,5 +813,70 @@ test "dedicated collected branch summary encodes only eligible outgoing rows and
         // to the successful attempt or any saved conversation accounting.
         try t.expectEqual(@as(u64, 16), witness.observed[0].?.numeric.reported.normalized.?.totalTokens);
         try t.expectEqual(@as(u64, 25), witness.observed[1].?.numeric.reported.normalized.?.totalTokens);
+    }
+}
+
+test "dedicated attempt receipt is readable once finalized without release or subsequent input" {
+    const t = std.testing;
+    const a = t.allocator;
+    const request: summary.Request = .{ .purpose = .compaction, .rows = &.{.{ .role = "user", .text = "fictional reader fixture" }}, .custom_instructions = "" };
+    for ([_][]const u8{ "openai-completions", "openai-responses" }, [_]wire.Format{ .chat, .responses }) |api, format| {
+        var snapshot = try Snapshot.init(a, fixtureSelection(api), test_limits);
+        defer snapshot.deinit(a);
+        for ([_]bool{ false, true }) |refusal| {
+            var fake: FixtureSource = .{
+                .format = format,
+                .body = if (refusal)
+                    if (format == .chat) chat_refusal else responses_refusal
+                else if (format == .chat) chat_good ++ chat_usage else responses_good ++ responses_usage,
+            };
+            var witness: SinkWitness = .{ .source = &fake };
+            var owner: Factory = .{ .selected = &snapshot, .raw = fake.source(), .receipt_sink = witness.sink() };
+            const factory = owner.factory();
+            var control: summary.AttemptControl = .{};
+            var copy: receipts.Receipt = undefined;
+            {
+                const lease = try factory.open(factory.context, a, t.io, &control);
+                defer lease.release(a);
+                try t.expect(lease.receipt() == null);
+                const legacy: attempts.Attempt = .{ .host = .{ .client = lease.host.client } };
+                try t.expect(legacy.receipt() == null); // generic host default remains absent
+                var adapter: model.Adapter = .{
+                    .allocator = a,
+                    .client = lease.host.client,
+                    .attempt = &control,
+                    .observation_sink = lease.host.observation_sink,
+                    .manual_driver = .{ .io = t.io, .timeout_ms = lease.host.timeout_ms },
+                };
+                const provider = adapter.provider();
+                defer provider.finishAttempt();
+                var output: [128]u8 = undefined;
+                const result = provider.generate(request, &output);
+                if (refusal)
+                    try t.expectError(error.SummaryProviderRefused, result)
+                else
+                    try t.expectEqualStrings("fictional dedicated summary", try result);
+                try t.expectEqual(@as(usize, 1), fake.calls.load(.acquire));
+                try t.expectEqual(@as(usize, 1), fake.exits.load(.acquire));
+                try t.expect(lease.receipt() == null);
+                provider.finishAttempt();
+                // No release, no new request, no further input. The owner
+                // has a complete non-consuming receipt immediately.
+                const observed = lease.receipt().?;
+                try t.expectEqual(format, observed.format);
+                try t.expectEqualStrings("fictional-model", observed.physical_model_id);
+                try t.expect(observed.raw_invoked);
+                try t.expectEqual(@as(receipts.ClientState, if (refusal) .invoked_response_unknown else .response_observed), observed.observation.client);
+                try t.expectEqual(@as(u64, 16), observed.observation.numeric.reported.normalized.?.totalTokens);
+                try t.expect(observed.observation.numeric.reported.normalized.?.cost == null);
+                copy = observed.observation;
+                provider.finishAttempt();
+                try t.expect(std.meta.eql(copy, lease.receipt().?.observation));
+                try t.expectEqual(@as(usize, 0), witness.count);
+            }
+            try t.expectEqual(@as(usize, 1), witness.count);
+            try t.expect(witness.joined and witness.raw_invoked and witness.model_matches);
+            try t.expect(std.meta.eql(copy, witness.receipt.?));
+        }
     }
 }

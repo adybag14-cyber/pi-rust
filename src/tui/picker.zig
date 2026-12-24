@@ -1086,7 +1086,7 @@ const Menu = struct {
         const row = self.matches[self.pos];
         const existing = edit.current(edit.context, row) orelse "";
         if (io) |channel| try hintLine(channel, width, "Edit row label | Enter save | Ctrl+U clear | Ctrl+C cancel");
-        switch (try label_field.read(a, reader, io, width, existing)) {
+        switch (try label_field.readWithPickerKeys(a, reader, io, width, existing, if (self.owned_tree_all_toggle) &self.picker_moves else null)) {
             .cancelled, .unchanged => {},
             .rejected => if (io) |channel| try hintLine(channel, width, "Label not changed: invalid or unsupported input."),
             .value => |value| {
@@ -1130,11 +1130,20 @@ const Menu = struct {
         return hintLine(io, width, if (hint[hint.len - 1] == '|') hint[0 .. hint.len - 2] else "No tree shortcuts are bound.");
     }
 
-    fn shortcutCopy(self: *const Menu, key: Key) ?usize {
-        const copy = self.tree_copy orelse return null;
-        if (self.count == 0 or !copy.bindings.copiesMessage(key)) return null;
+    const CopyOutcome = union(enum) { ignored, selected: usize, retained };
+
+    fn shortcutCopy(self: *const Menu, key: Key) !CopyOutcome {
+        const copy = self.tree_copy orelse return .ignored;
+        if (self.count == 0 or !copy.bindings.copiesMessage(key)) return .ignored;
+        const original = self.matches[self.pos];
+        if (self.owned_tree_all_toggle and self.tree != null) if (copy.retained) |action| {
+            // Status and OSC 52 output do not re-filter, move focus or
+            // relinquish this picker. The caller owns the same copy policy.
+            try action.apply(action.context, original);
+            return .retained;
+        };
         copy.selected.* = true;
-        return self.matches[self.pos];
+        return .{ .selected = original };
     }
 
     fn printTreeCopyKeys(self: *const Menu, a: Allocator, io: Io, width: usize) !void {
@@ -1595,7 +1604,14 @@ const Menu = struct {
                     else => Key.control(b),
                 };
                 if (direct) |key| {
-                    if (self.shortcutCopy(key)) |row| return row;
+                    switch (try self.shortcutCopy(key)) {
+                        .ignored => {},
+                        .selected => |row| return row,
+                        .retained => {
+                            first = true;
+                            continue;
+                        },
+                    }
                     if (self.treeShortcut(key)) continue;
                     if (self.treeQueryDeleteShortcut(key)) continue;
                     // Displaced tree filter chords do not fall through to
@@ -1643,7 +1659,14 @@ const Menu = struct {
                     }
                     if (shortcut) |key| {
                         if (self.shortcutSave(key)) |choice| return choice;
-                        if (self.shortcutCopy(key)) |row| return row;
+                        switch (try self.shortcutCopy(key)) {
+                            .ignored => {},
+                            .selected => |row| return row,
+                            .retained => {
+                                first = true;
+                                continue;
+                            },
+                        }
                         if (self.transcript_moves) |bindings| {
                             if (bindings.get(key)) |movement| {
                                 self.transcriptMotion(movement);
@@ -1966,6 +1989,12 @@ pub const StartupSaveGesture = struct {
 pub const TreeCopyGesture = struct {
     bindings: *const keymap.Bindings,
     selected: *bool,
+    // The ordinary owned tree may retain the picker after the exact same
+    // authorized copy action. Other routes retain the selected-row receipt.
+    retained: ?struct {
+        context: *anyopaque,
+        apply: *const fn (*anyopaque, usize) anyerror!void,
+    } = null,
 };
 
 pub const SavedTitleEditor = struct {
@@ -3019,6 +3048,82 @@ test "owned tree query keeps an explicitly moved original and never chooses hidd
             try t.expect(std.mem.indexOf(u8, writer.buffered(), "\r\x1b[2K> ") == null);
         }
     }
+}
+
+test "owned tree authorized copy callback retains exact query filter folds and original focus" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bindings = try keymap.Bindings.parse(a, "{\"app.message.copy\":[\"f6\",\"ctrl+x\"]}");
+    const Probe = struct {
+        rows: [4]usize = undefined,
+        count: usize = 0,
+
+        fn apply(raw: *anyopaque, row: usize) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.count >= self.rows.len) return error.UnexpectedFixtureCopy;
+            self.rows[self.count] = row;
+            self.count += 1;
+            // A refused eligible-copy request has the same no-navigation
+            // result as a successful request. Product eligibility is tested
+            // separately with genuinely captured, fictional OSC 52 output.
+        }
+    };
+    const labels = [_][]const u8{ "needle root", "needle child", "needle tool", "needle peer", "needle refusal" };
+    const initial = [_]Node{
+        .{ .parent = null, .end = 3, .user_turn = true },
+        .{ .parent = 0, .end = 2 },
+        .{ .parent = 0, .end = 3, .tool_result = true },
+        .{ .parent = null, .end = 4 },
+        .{ .parent = null, .end = 5 },
+    };
+    var nodes = initial;
+    var matches: [labels.len]usize = undefined;
+    var branch_view: [labels.len]VisibleBranch = undefined;
+    var projected: [labels.len]bool = @splat(false);
+    var copied = false;
+    var probe: Probe = .{};
+    var menu: Menu = .{
+        .labels = &labels,
+        .matches = &matches,
+        .tree = &nodes,
+        .branch_view = &branch_view,
+        .projected_folds = &projected,
+        .initial_mode = .all,
+        .configured_tree = true,
+        .direct_tree_filter_toggles = true,
+        .owned_tree_all_toggle = true,
+        .tree_copy = .{ .bindings = &bindings, .selected = &copied, .retained = .{ .context = &probe, .apply = Probe.apply } },
+    };
+    var reader = Io.Reader.fixed("needle\x1b[1;5D\x1b[17~\x18\x1b[B\x1b[17~\x1b[B\x1b[17~\x03Z");
+    try t.expect((try menu.choose(a, &reader, null, 80, 0)) == null);
+    try t.expectEqual(@as(usize, 4), probe.count);
+    try t.expectEqualSlices(usize, &.{ 0, 0, 3, 4 }, &probe.rows);
+    try t.expect(!copied);
+    try t.expectEqual(.all, menu.mode);
+    try t.expectEqualStrings("needle", menu.query[0..menu.len]);
+    try t.expectEqualSlices(usize, &.{ 0, 3, 4 }, menu.matches[0..menu.count]);
+    try t.expectEqual(@as(usize, 4), menu.matches[menu.pos]);
+    try t.expect(projected[0]);
+    try t.expectEqualDeep(initial, nodes);
+    try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
+
+    // A nonowned/parked picker must continue to use its original selection
+    // receipt even if a test supplies a retained callback.
+    nodes = initial;
+    var legacy: Menu = .{
+        .labels = &labels,
+        .matches = &matches,
+        .tree = &nodes,
+        .initial_mode = .all,
+        .tree_copy = .{ .bindings = &bindings, .selected = &copied, .retained = .{ .context = &probe, .apply = Probe.apply } },
+    };
+    var legacy_reader = Io.Reader.fixed("\x1b[17~Z");
+    try t.expectEqual(@as(?usize, 2), try legacy.choose(a, &legacy_reader, null, 80, 2));
+    try t.expect(copied);
+    try t.expectEqual(@as(usize, 4), probe.count);
+    try t.expectEqual(@as(u8, 'Z'), try legacy_reader.takeByte());
 }
 
 test "tree segment projection skips hidden parents without folding search hits" {

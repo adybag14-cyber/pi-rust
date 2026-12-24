@@ -153,6 +153,8 @@ pub const cases = .{
     .{ "test_owned_tree_live_filter_focus_and_fold_reset", ownedTreeLiveFocus },
     .{ "test_owned_tree_initial_focus_nearest_or_last", ownedTreeInitialFocus },
     .{ "test_owned_tree_effective_backward_query_delete", ownedTreeQueryDeletion },
+    .{ "test_owned_tree_label_confirm_cancel_aliases", ownedTreeLabelAliases },
+    .{ "test_posix_owned_tree_copy_retains_query_filter_folds", ownedTreeCopyFocus },
 };
 
 fn realTerminalDispatch(ctx: *Case) !void {
@@ -876,6 +878,213 @@ fn ownedTreeQueryDeletion(ctx: *Case) !void {
         try std.testing.expectEqualStrings(replacement_bytes, try ctx.read(replacement));
         try std.testing.expectEqualStrings(unbound_bytes, try ctx.read(unbound));
     }
+}
+
+fn expectTreeLabelAliasArchive(ctx: *Case, path: []const u8, expected_label: []const u8) !void {
+    const t = std.testing;
+    var lines = std.mem.tokenizeScalar(u8, try ctx.read(path), '\n');
+    const header = try std.json.parseFromSlice(std.json.Value, ctx.a, lines.next() orelse return error.MissingFixture, .{});
+    try t.expectEqualStrings("fictional-tree-label-alias", header.value.object.get("id").?.string);
+    try t.expectEqualStrings("m3", header.value.object.get("tipId").?.string);
+    for ([_]struct { id: []const u8, parent: ?[]const u8, role: []const u8, body: []const u8, label: []const u8 }{
+        .{ .id = "m1", .parent = null, .role = "user", .body = "unique root", .label = "root-old" },
+        .{ .id = "m2", .parent = "m1", .role = "assistant", .body = "target editable row", .label = expected_label },
+        .{ .id = "m3", .parent = "m2", .role = "assistant", .body = "active ending", .label = "tip-stable" },
+    }) |row| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, ctx.a, lines.next() orelse return error.MissingFixture, .{});
+        const entry = parsed.value.object;
+        try t.expectEqualStrings(row.id, entry.get("id").?.string);
+        try t.expectEqualStrings(row.role, entry.get("role").?.string);
+        try t.expectEqualStrings(row.body, entry.get("content").?.string);
+        try t.expectEqualStrings(row.label, entry.get("piZigLabel").?.string);
+        const parent = entry.get("parentId") orelse return error.MissingFixture;
+        if (row.parent) |id| try t.expectEqualStrings(id, parent.string) else try t.expect(parent == .null);
+        const stamp = entry.get("piZigLabelTimestamp");
+        if (Case.eql(row.id, "m2")) try t.expectEqual(@as(usize, 24), stamp.?.string.len) else try t.expect(stamp == null);
+    }
+    try t.expect(lines.next() == null);
+}
+
+fn ownedTreeLabelAliases(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    const archive = "owned-tree-label-alias.jsonl";
+    const source =
+        \\{"type":"header","id":"fictional-tree-label-alias","cwd":".","tipId":"m3","next_seq":4}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"unique root","piZigLabel":"root-old"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"assistant","content":"target editable row","piZigLabel":"old-label"}
+        \\{"type":"message","id":"m3","parentId":"m2","role":"assistant","content":"active ending","piZigLabel":"tip-stable"}
+        \\
+    ;
+    const aliases = "{\"app.tree.editLabel\":\"f5\",\"tui.select.confirm\":\"f6\",\"tui.select.cancel\":\"f7\"}";
+    const disabled = "{\"app.tree.editLabel\":\"f5\",\"tui.select.confirm\":[],\"tui.select.cancel\":[]}";
+    const profile = "{\"treeFilterMode\":\"all\"}";
+    try ctx.write(archive, source);
+    try ctx.write("agent/settings.json", profile);
+    try ctx.write("tree-label-confirm-alias.json", aliases);
+    try ctx.write("tree-label-confirm-disabled.json", disabled);
+    try ctx.answers(&.{});
+    try ctx.env.put("TERM", "xterm-256color");
+    const before_files = (try ctx.sessionFiles()).len;
+    const query = "target editable row";
+    const focused = "[1/1] all Filter: " ++ query;
+    const f5 = "\x1b[15~";
+    const f6 = "\x1b[17~";
+    const f7 = "\x1b[18~";
+    const start = [_]Stage{
+        .{ .keys = "/tree\r" },
+        .{ .wait_for = .{ .saw = "[3/3] all Filter:" }, .keys = query },
+        .{ .wait_for = .{ .saw = focused }, .keys = f5 },
+    };
+    const finish = [_]Stage{.{ .wait_for = .prompt, .keys = "/quit\r" }};
+    const cancel = start ++ [_]Stage{
+        .{ .wait_for = .{ .saw = "Edit row label" }, .keys = "\x15discarded alias draft" ++ f7 },
+        .{ .wait_for = .{ .saw = focused }, .keys = f5 },
+        .{ .wait_for = .{ .saw = "Edit row label" }, .keys = "\x15\x1b[200~/quit\r" ++ f6 ++ "\x03\x1b[201~" ++ f6 },
+        .{ .wait_for = .{ .saw = focused }, .keys = "\x03" },
+    } ++ finish;
+    const save = start ++ [_]Stage{
+        .{ .wait_for = .{ .saw = "Edit row label" }, .keys = "\x15/quit" ++ f6 },
+        // Success leaves the same query and selected original in the tree.
+        .{ .wait_for = .{ .saw = focused }, .keys = f5 },
+        .{ .wait_for = .{ .saw = "Edit row label" }, .keys = f7 },
+        .{ .wait_for = .{ .saw = focused }, .keys = f7 },
+        .{ .wait_for = .{ .saw = "[2/3] all Filter:" }, .keys = f7 },
+    } ++ finish;
+    const raw = start ++ [_]Stage{
+        .{ .wait_for = .{ .saw = "Edit row label" }, .keys = "\x15discard" ++ f6 ++ f7 ++ "\x03" },
+        .{ .wait_for = .{ .saw = focused }, .keys = f5 },
+        .{ .wait_for = .{ .saw = "Edit row label" }, .keys = "\x15raw literal" ++ f6 ++ f7 ++ "\r" },
+        .{ .wait_for = .{ .saw = focused }, .keys = "\x03" },
+    } ++ finish;
+    for ([_]struct { flags: []const []const u8, stages: []const Stage, label: ?[]const u8 }{
+        .{ .flags = &.{ "--no-tools", "--no-mcp", "--keybindings", "tree-label-confirm-alias.json" }, .stages = &cancel, .label = null },
+        .{ .flags = &.{ "--no-tools", "--no-mcp", "--keybindings", "tree-label-confirm-alias.json" }, .stages = &save, .label = "/quit" },
+        .{ .flags = &.{ "--no-tools", "--no-mcp", "--keybindings", "tree-label-confirm-disabled.json" }, .stages = &raw, .label = "raw literal" },
+    }) |arm| {
+        try ctx.write(archive, source);
+        const result = try terminal.run(ctx, .{
+            .session = archive,
+            .flags = arm.flags,
+            .stages = arm.stages,
+            .timeout_ms = 12_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        if (arm.label) |label| {
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, result.output, "Label saved."));
+            try expectTreeLabelAliasArchive(ctx, archive, label);
+        } else {
+            try Case.contains(result.output, "Label not changed: invalid");
+            try Case.absent(result.output, "Label saved.");
+            try std.testing.expectEqualStrings(source, try ctx.read(archive));
+        }
+        try Case.absent(result.output, "Branch selected");
+        try std.testing.expectEqualStrings(profile, try ctx.read("agent/settings.json"));
+        try std.testing.expectEqualStrings(aliases, try ctx.read("tree-label-confirm-alias.json"));
+        try std.testing.expectEqualStrings(disabled, try ctx.read("tree-label-confirm-disabled.json"));
+        try std.testing.expectEqual(before_files, (try ctx.sessionFiles()).len);
+    }
+}
+
+fn capturedTreeCopy(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    const encoder = std.base64.standard.Encoder;
+    const encoded = try a.alloc(u8, encoder.calcSize(text.len));
+    _ = encoder.encode(encoded, text);
+    return std.mem.concat(a, u8, &.{ "\x1b]52;c;", encoded, "\x1b\\" });
+}
+
+fn ownedTreeCopyFocus(ctx: *Case) !void {
+    // Positive witnesses are captured bytes in an exclusive POSIX PTY, not
+    // actual operating-system clipboard reads/writes or Windows delivery.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    const archive = "owned-tree-copy-focus.jsonl";
+    const query = "copy-needle";
+    const root_body = "copy-needle fictional root";
+    const inactive_body = "copy-needle fictional inactive";
+    const tool_body = "copy-needle fictional tool";
+    const hidden_body = "PRIVATE-HIDDEN-COPY-BODY";
+    const source = "{\"type\":\"header\",\"id\":\"fictional-tree-copy-focus\",\"cwd\":\".\",\"tipId\":\"m2\",\"next_seq\":7}\n" ++
+        "{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"role\":\"user\",\"content\":\"" ++ root_body ++ "\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"m1\",\"role\":\"assistant\",\"content\":\"copy-needle fictional active\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m3\",\"parentId\":\"m1\",\"role\":\"assistant\",\"content\":\"" ++ inactive_body ++ "\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m4\",\"parentId\":\"m3\",\"role\":\"tool\",\"content\":\"" ++ tool_body ++ "\",\"toolCallId\":\"fictional-owned\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"copy-needle-hidden\",\"parentId\":\"m3\",\"role\":\"custom\",\"content\":\"" ++ hidden_body ++ "\",\"customType\":\"fictional\",\"display\":false}\n" ++
+        "{\"type\":\"message\",\"id\":\"m6\",\"parentId\":null,\"role\":\"user\",\"content\":\"copy-needle other root\"}\n";
+    const profile = "{}";
+    const bindings = "{\"app.message.copy\":[\"f6\",\"ctrl+x\"]}";
+    try ctx.write(archive, source);
+    try ctx.write("agent/settings.json", profile);
+    try ctx.write("agent/keybindings.json", bindings);
+    try ctx.answers(&.{});
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_CLIPBOARD_OSC52", "1");
+    // Include a separate fictional pre-existing session so equal file counts
+    // cannot conceal replacing or renaming a saved session.
+    const saved_archive = "sessions/copy-focus-sentinel.jsonl";
+    const saved_source = "{\"type\":\"header\",\"id\":\"fictional-copy-focus-sentinel\",\"cwd\":\".\",\"tipId\":\"m1\",\"next_seq\":2}\n" ++
+        "{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"role\":\"user\",\"content\":\"unrelated fictional session\"}\n";
+    try ctx.write(saved_archive, saved_source);
+    const before_names = try ctx.sessionFiles();
+    const before_files = before_names.len;
+    try Case.expectStringList(&.{saved_archive}, before_names);
+    const f6 = "\x1b[17~";
+    const focused_root = "[1/2] all Filter: " ++ query;
+    const focused_inactive = "[3/6] all Filter: " ++ query;
+    const focused_tool = "[4/6] all Filter: " ++ query;
+    const focused_hidden = "[5/6] all Filter: " ++ query;
+    const result = try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--no-tools", "--no-mcp" },
+        .timeout_ms = 20_000,
+        .report_timeout_state = true,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[2/5] default Filter:" }, .keys = "\x01" ++ query },
+            .{ .wait_for = .{ .saw = "[2/6] all Filter: " ++ query }, .keys = "\x1b[A" },
+            .{ .wait_for = .{ .saw = "[1/6] all Filter: " ++ query }, .keys = "\x1b[1;5D" },
+            .{ .wait_for = .{ .saw = focused_root }, .keys = f6 },
+            // Same filtered folded original must still be focused after
+            // both the encoded F-key copy and a raw explicitly bound alias.
+            .{ .wait_for = .{ .saw = focused_root }, .keys = "\x18" },
+            .{ .wait_for = .{ .saw = focused_root }, .keys = "\x1b[1;5C" },
+            .{ .wait_for = .{ .saw = "[1/6] all Filter: " ++ query }, .keys = "\x1b[B\x1b[B" },
+            .{ .wait_for = .{ .saw = focused_inactive }, .keys = f6 },
+            .{ .wait_for = .{ .saw = focused_inactive }, .keys = "\x1b[B" },
+            .{ .wait_for = .{ .saw = focused_tool }, .keys = f6 },
+            .{ .wait_for = .{ .saw = focused_tool }, .keys = "\x1b[B" },
+            .{ .wait_for = .{ .saw = focused_hidden }, .keys = f6 },
+            .{ .wait_for = .{ .saw = focused_hidden }, .keys = "\x1b[A\x1b[A" },
+            .{ .wait_for = .{ .saw = focused_inactive }, .keys = f6 },
+            .{ .wait_for = .{ .saw = focused_inactive }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = "/session\r" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    });
+    if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+    const output = result.output;
+    const root_copy = try capturedTreeCopy(ctx.a, root_body);
+    const inactive_copy = try capturedTreeCopy(ctx.a, inactive_body);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, root_copy));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, inactive_copy));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, output, "\x1b]52;"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "No eligible plain text copied."));
+    try std.testing.expect(std.mem.indexOf(u8, output, root_copy).? < std.mem.indexOf(u8, output, inactive_copy).?);
+    try Case.absent(output, try capturedTreeCopy(ctx.a, tool_body));
+    try Case.absent(output, try capturedTreeCopy(ctx.a, hidden_body));
+    try Case.absent(output, hidden_body);
+    try Case.absent(output, "Branch selected");
+    try Case.absent(output, "Summarize branch?");
+    try Case.contains(output, "tip=m2");
+    try std.testing.expectEqualStrings(source, try ctx.read(archive));
+    try std.testing.expectEqualStrings(profile, try ctx.read("agent/settings.json"));
+    try std.testing.expectEqualStrings(bindings, try ctx.read("agent/keybindings.json"));
+    const after_names = try ctx.sessionFiles();
+    try std.testing.expectEqual(before_files, after_names.len);
+    try Case.expectStringList(before_names, after_names);
+    try std.testing.expectEqualStrings(saved_source, try ctx.read(saved_archive));
 }
 
 const SlashContext = pi.coding_agent.slash.SlashContext;
