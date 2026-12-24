@@ -5949,6 +5949,31 @@ test "typed RPC one-shot affirmative summary confirmation rejects stale consumed
         var drafts = try Drafts.seed(&server.queue, sa, picture.items.items);
         const denied_line = "{\"id\":\"consent-denied\",\"type\":\"compact\",\"summaryStrategy\":\"provider\"}";
         {
+            const intended = try owner.prepare(a, .compaction);
+            defer {
+                server.manual_summary_factory = null;
+                intended.deinit(a);
+            }
+            const copied = try intended.affirm();
+            server.manual_summary_factory = copied;
+            try fake.denied(&server, "{\"id\":\"invalid-approved-a\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":true}", "ExpectedString", drafts, sa, &output);
+            // Regression: the old persistent factory is still affirmed
+            // after A's early refusal. B is a different request and must
+            // not be allowed to spend A's unused affirmative action.
+            server.manual_summary_factory = copied;
+            const offset = output.written().len;
+            fake.release.set(io);
+            try t.expect(try server.line("{\"id\":\"different-unapproved-b\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"different B focus\"}"));
+            try server.join();
+            try t.expectEqual(@as(usize, 0), fake.raw_calls.load(.acquire));
+            try t.expectEqual(@as(usize, 0), fake.notice_count);
+            try t.expectEqual(@as(usize, 0), fake.close_count);
+            const rejection = try std.json.parseFromSliceLeaky(Value, sa, std.mem.trim(u8, output.written()[offset..], "\n\r"), .{});
+            try t.expectEqualStrings("SummaryConfirmationUsed", try str(rejection, "error"));
+            try drafts.unchanged(&server.queue, sa);
+            fake.release.reset();
+        }
+        {
             const offer = try owner.prepare(a, .compaction);
             defer {
                 server.manual_summary_factory = null;
