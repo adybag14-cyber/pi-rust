@@ -218,6 +218,111 @@ pub const Drive = struct {
     }
 };
 
+// Only the fixed, offline transcript-motion fixture needs the extra Windows
+// returned-composer receipt. Match the original entire tape and options; no
+// other fixture may gain the observer or change its input sequencing.
+pub fn isTranscriptMotionFixture(options: Options) bool {
+    if (options.keys.len != 0 or options.resume_mode or options.force_stream or
+        options.fixture_url != null or options.mapped_thinking_fixture != null or options.no_session or
+        !options.report_timeout_state or options.timeout_ms != 16000 or options.stage_timeout_ms != 5000 or
+        !std.mem.eql(u8, options.session, "transcript-motion-archive.jsonl") or options.flags.len != 2 or
+        !std.mem.eql(u8, options.flags[0], "--keybindings") or
+        !std.mem.eql(u8, options.flags[1], "transcript-motion.json")) return false;
+    const needles = [_]?[]const u8{
+        null,
+        "[1/16] Filter:",
+        "[9/16] Filter:",
+        "[13/16] Filter:",
+        "[12/16] Filter:",
+        "[4/16] Filter:",
+        "[5/16] Filter:",
+        "[1/16] Filter:",
+        "[16/16] Filter:",
+        "[1/16] Filter:",
+        "[16/16] Filter:",
+        "M1-DETAIL-7C1A",
+        "/session [models|history|browse|usage]",
+    };
+    const tape = [_][]const u8{
+        "/session browse\r",
+        "\x1b[13~",
+        "\x1b[15~",
+        "\x1b[17~",
+        "\x1b[12~",
+        "\x1b[18~",
+        "\x1b[14~",
+        "\x1b[20~",
+        "\x1b[19~",
+        "\x1b[20~",
+        "\r",
+        "\x1b[19~",
+        "/quit\r",
+    };
+    if (options.stages.len != tape.len) return false;
+    for (options.stages, needles, tape, 0..) |stage, needle, keys, index| {
+        if (stage.release != null or !std.mem.eql(u8, stage.keys, keys)) return false;
+        if (index == 0) {
+            const size = stage.resize orelse return false;
+            if (size.columns != 85 or size.rows != 12 or !stage.confirm_windows_resize) return false;
+        } else if (stage.resize != null or stage.confirm_windows_resize) return false;
+        switch (stage.wait_for) {
+            .initial => if (needle != null) return false,
+            .saw => |actual| if (needle == null or !std.mem.eql(u8, actual, needle.?)) return false,
+            .prompt => return false,
+        }
+    }
+    return true;
+}
+
+// The screen observer is additional to the existing fresh detail receipt,
+// never a substitute for it. A prior frame or partial marker cannot qualify.
+pub fn transcriptMotionDetailReady(drive: Drive, output: []const u8) bool {
+    return drive.index == 11 and drive.started and drive.offset == 0 and
+        isTranscriptMotionFixture(drive.options) and drive.cursor <= output.len and
+        std.mem.indexOf(u8, output[drive.cursor..], "M1-DETAIL-7C1A") != null;
+}
+
+// Exercise the exact fixture's real Drive predicate in the stock Windows
+// fixture itself, before starting its child. The observer remains a separate
+// real pass/fail receipt, not a wire-text inference.
+pub fn checkTranscriptMotionReadinessControls(io: Io, options: Options) !void {
+    const testing = std.testing;
+    try testing.expect(isTranscriptMotionFixture(options));
+    var other = options;
+    other.session = "other-fixture.jsonl";
+    try testing.expect(!isTranscriptMotionFixture(other));
+    const old = "M1-DETAIL-7C1A > /session [models|history|browse|usage]";
+    const marker = "M1-DETAIL-7C1A";
+    const help = "/session [models|history|browse|usage]";
+    const capture = old ++ marker;
+    var drive = try Drive.init(io, options);
+    // Stand at the original post-Enter cursor. Reuse a complete stale marker,
+    // then split the fresh marker at every possible byte boundary.
+    drive.index = 11;
+    drive.cursor = old.len;
+    for (0..marker.len) |end| {
+        const partial = capture[0 .. old.len + end];
+        try testing.expect((try drive.next(io, partial, true, true)) == null);
+        try testing.expect(!transcriptMotionDetailReady(drive, partial));
+        try testing.expect(!drive.started);
+    }
+    // A complete marker alone still is not a receipt before Drive accepts it.
+    try testing.expect(!transcriptMotionDetailReady(drive, capture));
+    try testing.expectEqualStrings("\x1b[19~", (try drive.next(io, capture, true, true)).?);
+    try testing.expect(transcriptMotionDetailReady(drive, capture));
+
+    // This synthetic control does not send keys or attest a screen. The real
+    // Windows path must independently prove the owned empty composer first.
+    try drive.written(io, 5, capture.len);
+    try testing.expect(!transcriptMotionDetailReady(drive, capture));
+    const next = capture ++ help;
+    for (0..help.len) |end| {
+        try testing.expect((try drive.next(io, next[0 .. capture.len + end], true, true)) == null);
+        try testing.expect(!drive.started);
+    }
+    try testing.expectEqualStrings("/quit\r", (try drive.next(io, next, true, true)).?);
+}
+
 test "POSIX drive waits for a complete fresh composer even when tested on Windows" {
     const testing = std.testing;
     const io = testing.io;
