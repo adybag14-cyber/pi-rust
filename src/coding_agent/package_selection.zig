@@ -375,7 +375,7 @@ fn parsePaletteMembers(a: Allocator, value: std.json.Value) ![]const []const u8 
     return copyNames(a, normalized[0..value.array.items.len]);
 }
 
-fn subtractPersonalPaletteMembers(a: Allocator, plan: RegisteredPlan, path: []const u8, value: std.json.Value) ![]const []const u8 {
+fn subtractPersonalPaletteMembers(a: Allocator, plan: RegisteredPlan, path: []const u8, value: std.json.Value, allow_bang: bool) ![]const []const u8 {
     for (plan.project) |row| {
         if (std.mem.eql(u8, row.path, path)) return error.UnsupportedProjectPackageMemberField;
     }
@@ -387,7 +387,7 @@ fn subtractPersonalPaletteMembers(a: Allocator, plan: RegisteredPlan, path: []co
     if (inherited.len > max or value != .array or value.array.items.len > max) return error.InvalidPackagePaletteFilter;
     var removed = [_]bool{false} ** max;
     for (value.array.items) |item| {
-        if (item != .string or item.string.len < 2 or item.string[0] != '-') return error.InvalidPackagePaletteFilter;
+        if (item != .string or item.string.len < 2 or (item.string[0] != '-' and !(allow_bang and item.string[0] == '!'))) return error.InvalidPackagePaletteFilter;
         const member = try packages.literalPaletteMember(item.string[1..]);
         const index = for (inherited, 0..) |name, i| {
             if (std.mem.eql(u8, name, member)) break i;
@@ -621,19 +621,50 @@ fn parseInstalledProjectMembers(a: Allocator, value: std.json.Value, comptime ki
     return copyNames(a, remaining[0..kept]);
 }
 
+const PersonalBangMembers = union(enum) {
+    unbound,
+    untyped,
+    members: []const []const u8,
+};
+
+// Only the held project settings projection may supply this inherited
+// membership proof. The old minus parser never requires or widens it.
+fn personalBangMembers(held_plan: ?RegisteredPlan, retained: ?[]const u8, comptime skill: bool) ?PersonalBangMembers {
+    const plan = held_plan orelse return null;
+    const path = retained orelse return .unbound;
+    const inherited = (if (skill) plan.personalSkillMembers(path) else plan.personalPromptMembers(path)) orelse return .untyped;
+    return .{ .members = inherited };
+}
+
 fn parseMarkdownDenials(a: Allocator, value: std.json.Value, comptime skill: bool) ![]const []const u8 {
+    return parseMarkdownDenialsWithBang(a, value, skill, null);
+}
+
+fn parseMarkdownDenialsWithBang(a: Allocator, value: std.json.Value, comptime skill: bool, bang: ?PersonalBangMembers) ![]const []const u8 {
     const max = if (skill) packages.max_skill_members else packages.max_prompt_members;
     const invalid = if (skill) error.InvalidPackageSkillFilter else error.InvalidPackagePromptFilter;
     const duplicate = if (skill) error.DuplicatePackageSkillPath else error.DuplicatePackagePromptPath;
     if (value != .array or value.array.items.len > max) return invalid;
     var normalized: [max][]const u8 = undefined;
     for (value.array.items, 0..) |item, i| {
-        if (item != .string or item.string.len < 2 or item.string[0] != '-') return invalid;
+        if (item != .string or item.string.len < 2 or (item.string[0] != '-' and !(bang != null and item.string[0] == '!'))) return invalid;
         const path = item.string[1..];
         const literal = if (skill) try packages.literalSkillMember(path) else try packages.literalPromptMember(path);
         // Only the exact literal and one portable "./" spelling are admitted.
         const spelling = if (std.mem.startsWith(u8, path, "./")) path[2..] else path;
         if (!std.mem.eql(u8, spelling, literal)) return invalid;
+        if (item.string[0] == '!') {
+            const inherited = switch (bang.?) {
+                .unbound => return error.UnboundPersonalPackageDelta,
+                .untyped => return error.ProjectPackageDeltaRequiresTypedMembers,
+                .members => |members| members,
+            };
+            // Match the already-retained typed allowlist, not the manifest
+            // or filesystem. This subtraction can never introduce a member.
+            for (inherited) |member| {
+                if (std.mem.eql(u8, member, literal)) break;
+            } else return invalid;
+        }
         for (normalized[0..i]) |prior| {
             if (std.mem.eql(u8, prior, literal)) return duplicate;
         }
@@ -735,13 +766,17 @@ fn isExactHeldProjectSettingsBase(cwd: []const u8, base: []const u8) bool {
         std.mem.eql(u8, base[cwd.len..], suffix);
 }
 
+fn isHeldPersonalDeltaBase(cwd: []const u8, settings_base: ?[]const u8) bool {
+    const base = settings_base orelse return false;
+    return isExactHeldProjectSettingsBase(cwd, base);
+}
+
 // A project delta retains the original path: grammar. Only the exact held
 // project settings base can additionally spell the same retained personal
 // registry key as a bare absolute path; relative aliases remain forbidden.
 fn isPersonalDeltaSource(cwd: []const u8, settings_base: ?[]const u8, source: []const u8) bool {
     if (std.mem.startsWith(u8, source, "path:")) return true;
-    const base = settings_base orelse return false;
-    return isExactHeldProjectSettingsBase(cwd, base) and packages.isLiteralLocalRegistryIdentity(source);
+    return isHeldPersonalDeltaBase(cwd, settings_base) and packages.isLiteralLocalRegistryIdentity(source);
 }
 
 // A held settings base contributes only an exact key for rows already in the
@@ -947,7 +982,7 @@ pub fn projectPoliciesFromSettingsWithPalettes(a: Allocator, settings: std.json.
 }
 
 pub fn projectPoliciesFromHeldSettings(a: Allocator, scope: *const grammar.ScopeSettings, cwd: []const u8, plan: RegisteredPlan, allow_palettes: bool) !ProjectPackagePolicies {
-    return compileProjectPackagePolicyWithPlan(a, scope.parsed.value, cwd, plan.project, plan.user, allow_palettes, scope.base, if (allow_palettes) plan else null);
+    return compileProjectPackagePolicyWithPlan(a, scope.parsed.value, cwd, plan.project, plan.user, allow_palettes, scope.base, plan);
 }
 
 fn compileProjectPackagePolicies(a: Allocator, settings: std.json.Value, cwd: []const u8, registered: []const packages.Package, retained_personal: ?[]const packages.Package) !ProjectPackagePolicies {
@@ -974,7 +1009,7 @@ fn compileProjectPackagePolicyWithPlan(
     retained_personal: ?[]const packages.Package,
     allow_palettes: bool,
     settings_base: ?[]const u8,
-    palette_plan: ?RegisteredPlan,
+    personal_plan: ?RegisteredPlan,
 ) !ProjectPackagePolicies {
     try validateHeldPlainProjectSources(settings, cwd, settings_base, registered);
     if (registered.len == 0 and (retained_personal == null or !requestsProjectDelta(settings))) return .{};
@@ -984,6 +1019,7 @@ fn compileProjectPackagePolicyWithPlan(
     var matching: std.ArrayList(ProjectMembers) = .empty;
     var deltas: std.ArrayList(PersonalPackageDelta) = .empty;
     var palette_paths = no_project_palette_paths;
+    const held_bang_plan = if (isHeldPersonalDeltaBase(cwd, settings_base)) personal_plan else null;
     for (entries) |entry| {
         if (settings_base != null and isPlainProjectSource(entry)) continue;
         const autoload = if (retained_personal != null and entry == .object) entry.object.get("autoload") else null;
@@ -992,7 +1028,7 @@ fn compileProjectPackagePolicyWithPlan(
         const source = entry.object.get("source") orelse return error.UnsupportedProjectPackageMemberSource;
         const skills = entry.object.get("skills");
         const prompts = entry.object.get("prompts");
-        const themes = if (allow_palettes and (autoload == null or palette_plan != null)) entry.object.get("themes") else null;
+        const themes = if (allow_palettes and (autoload == null or personal_plan != null)) entry.object.get("themes") else null;
         const fields = 1 + @as(usize, @intFromBool(skills != null)) +
             @as(usize, @intFromBool(prompts != null)) + @as(usize, @intFromBool(themes != null));
         if (autoload) |mode| {
@@ -1012,17 +1048,18 @@ fn compileProjectPackagePolicyWithPlan(
         const match = selection.registered_path;
         if (autoload != null) {
             if (match != null) return error.UnsupportedProjectPackageMemberField;
-            const denied: packages.MemberDenials = .{
-                .skills = if (skills) |list| try parseMarkdownDenials(a, list, true) else &.{},
-                .prompts = if (prompts) |list| try parseMarkdownDenials(a, list, false) else &.{},
-            };
-            const personal_path = for (retained_personal.?) |row| {
+            const retained: ?[]const u8 = for (retained_personal.?) |row| {
                 if (std.mem.eql(u8, selected.path, row.path)) break row.path;
-            } else return error.UnboundPersonalPackageDelta;
+            } else null;
+            const denied: packages.MemberDenials = .{
+                .skills = if (skills) |list| try parseMarkdownDenialsWithBang(a, list, true, personalBangMembers(held_bang_plan, retained, true)) else &.{},
+                .prompts = if (prompts) |list| try parseMarkdownDenialsWithBang(a, list, false, personalBangMembers(held_bang_plan, retained, false)) else &.{},
+            };
+            const personal_path = retained orelse return error.UnboundPersonalPackageDelta;
             if (themes) |value| {
                 // Validate the inherited subtract-only selection before
                 // either registered resource route can probe package contents.
-                const remaining = try subtractPersonalPaletteMembers(a, palette_plan.?, personal_path, value);
+                const remaining = try subtractPersonalPaletteMembers(a, personal_plan.?, personal_path, value, held_bang_plan != null);
                 a.free(remaining);
             }
             try deltas.append(a, .{ .path = personal_path, .denied = denied });
@@ -1155,7 +1192,7 @@ fn projectPaletteFilterProjection(a: Allocator, settings: std.json.Value, cwd: [
             for (personal_rows.items) |row| {
                 if (std.mem.eql(u8, key.path, row.path)) return error.DuplicateProjectPackageMemberSource;
             }
-            const members = try subtractPersonalPaletteMembers(a, plan, key.path, themes);
+            const members = try subtractPersonalPaletteMembers(a, plan, key.path, themes, isHeldPersonalDeltaBase(cwd, settings_base));
             const selected = for (plan.user) |row| {
                 if (std.mem.eql(u8, key.path, row.path)) break row.path;
             } else unreachable; // Verified by subtractPersonalPaletteMembers.
