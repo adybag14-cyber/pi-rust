@@ -129,8 +129,8 @@ const owned_tree_label_escape_tape = [_]Stage{
     .{ .wait_for = .{ .saw = "LABEL-ESC-ONExy!" }, .keys = "\x1b" },
     .{ .wait_for = .{ .saw = owned_tree_label_escape_focus }, .keys = label_edit },
     // Raw Escape, Enter, F6 and Ctrl+C inside a paste cannot cancel or save.
-    .{ .wait_for = .{ .saw = "Edit row label" }, .keys = "\x1b[200~/quit\r\x1b" ++ label_save ++ "\x03\x1b[201~\x15LABEL-ESC-AFTER-PASTE" },
-    .{ .wait_for = .{ .saw = "LABEL-ESC-AFTER-PASTE" }, .keys = "\x1b" },
+    .{ .wait_for = .{ .saw = "Edit row label" }, .keys = "\x1b[200~/quit\r\x1b" ++ label_save ++ "\x03\x1b[201~\x15LBL-ESC-POST" },
+    .{ .wait_for = .{ .saw = "LBL-ESC-POST" }, .keys = "\x1b" },
     .{ .wait_for = .{ .saw = owned_tree_label_escape_focus }, .keys = label_edit },
     .{ .wait_for = .{ .saw = "Edit row label" }, .keys = "\x15discarded alias" ++ label_cancel },
     .{ .wait_for = .{ .saw = owned_tree_label_escape_focus }, .keys = label_edit },

@@ -1107,7 +1107,7 @@ fn ownedTreeLabelEscape(ctx: *Case) !void {
         if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
         try Case.contains(result.output, "LABEL-ESC-ONEx!");
         try Case.contains(result.output, "LABEL-ESC-ONExy!");
-        try Case.contains(result.output, "LABEL-ESC-AFTER-PASTE");
+        try Case.contains(result.output, "LBL-ESC-POST");
         try Case.contains(result.output, "tip=m3");
         try Case.absent(result.output, "Label saved.");
         try Case.absent(result.output, "Label cleared.");
