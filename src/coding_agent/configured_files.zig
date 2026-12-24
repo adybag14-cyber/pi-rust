@@ -164,10 +164,19 @@ fn matchesExactRule(path: []const u8, canonical_relative_file: []const u8, basen
 }
 
 fn allowedByRulesWithBasename(rules: []const Rule, canonical_relative_file: []const u8, basename: ?[]const u8) bool {
-    return allowedByRuleCandidates(rules, canonical_relative_file, basename, null);
+    return allowedByRuleCandidates(rules, canonical_relative_file, basename, basename, null);
 }
 
-fn allowedByRuleCandidates(rules: []const Rule, canonical_relative_file: []const u8, basename: ?[]const u8, marker_parent: ?[]const u8) bool {
+fn portableBasename(path: []const u8) []const u8 {
+    const start = if (std.mem.lastIndexOfScalar(u8, path, '/')) |index| index + 1 else 0;
+    return path[start..];
+}
+
+fn matchesNegativeBasename(pattern: NameFilter, leaf: []const u8) bool {
+    return pattern.prefix.len == 0 and !pattern.descendants and pattern.matches(leaf);
+}
+
+fn allowedByRuleCandidates(rules: []const Rule, canonical_relative_file: []const u8, basename: ?[]const u8, negative_basename: ?[]const u8, marker_parent: ?[]const u8) bool {
     var listed: ?bool = null;
     var pattern_excluded = false;
     for (rules) |rule| switch (rule) {
@@ -178,11 +187,11 @@ fn allowedByRuleCandidates(rules: []const Rule, canonical_relative_file: []const
             if (matchesExactRule(path, canonical_relative_file, basename)) listed = false;
         },
         .deny_pattern => |pattern| {
-            const matches_leaf = if (basename) |leaf|
-                pattern.prefix.len == 0 and !pattern.descendants and pattern.matches(leaf)
+            const matches_leaf = if (negative_basename) |leaf| matchesNegativeBasename(pattern, leaf) else false;
+            const matches_parent = if (marker_parent) |parent|
+                pattern.matches(parent) or matchesNegativeBasename(pattern, portableBasename(parent))
             else
                 false;
-            const matches_parent = if (marker_parent) |parent| pattern.matches(parent) else false;
             pattern_excluded = pattern_excluded or pattern.matches(canonical_relative_file) or matches_leaf or matches_parent;
         },
     };
@@ -670,7 +679,9 @@ pub const SkillPlan = struct {
             logical.items[0 .. logical.items.len - marker_suffix.len]
         else
             null;
-        return allowedByRuleCandidates(self.scope.rules[0..self.scope.rule_count], logical.items, null, parent);
+        // Slash-free negative patterns may also name the enumerated file or
+        // immediate marker directory basename. Exact skill rules stay paths.
+        return allowedByRuleCandidates(self.scope.rules[0..self.scope.rule_count], logical.items, null, portableBasename(logical.items), parent);
     }
 };
 
@@ -760,6 +771,47 @@ test "conventional skill marker parent rules preserve exact file priority" {
         const rules = plan.scope.rules[0..plan.scope.rule_count];
         try t.expect(allowedByRules(rules, "skills/review/SKILL.md"));
         try t.expect(!allowedByRules(rules, "skills/review-blocked/SKILL.md"));
+    }
+}
+
+test "conventional skill negative basenames preserve path and exact overrides" {
+    const t = std.testing;
+    const policies = [_][]const u8{
+        "{\"skills\":[\"!review\",\"!flat-denied.md\",\"!flat-keep.md\",\"+skills/flat-keep.md\",\"!SKILL.md\",\"+skills/review-extra/SKILL.md\",\"+skills/review/SKILL.md\",\"-skills/review/SKILL.md\",\"!skills/prefixed/SKILL.md\"]}",
+        "{\"skills\":[\"!skills/prefixed/SKILL.md\",\"-skills/review/SKILL.md\",\"+skills/review/SKILL.md\",\"+skills/review-extra/SKILL.md\",\"!SKILL.md\",\"+skills/flat-keep.md\",\"!flat-keep.md\",\"!flat-denied.md\",\"!review\"]}",
+        "{\"skills\":[\"!review\",\"!flat-denied.md\"]}",
+    };
+    const root = "fixture/.pi/skills";
+    for (policies, 0..) |input, index| {
+        const raw = try t.allocator.dupe(u8, input);
+        defer t.allocator.free(raw);
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, raw, .{});
+        defer parsed.deinit();
+        const scope: ScopeSettings = .{
+            .io = t.io,
+            .dir = Io.Dir.cwd(),
+            .base = "fixture/.pi",
+            .raw = raw,
+            .parsed = parsed,
+        };
+        const plan = (try scope.skillPlan()) orelse return error.TestUnexpectedResult;
+        var logical: std.ArrayList(u8) = .empty;
+        defer logical.deinit(t.allocator);
+        try t.expect(!try plan.allowsAutomatic(t.allocator, &logical, root, root ++ "/review/SKILL.md"));
+        try t.expect(!try plan.allowsAutomatic(t.allocator, &logical, root, root ++ "/nested/review/SKILL.md"));
+        try t.expect(try plan.allowsAutomatic(t.allocator, &logical, root, root ++ "/review-extra/SKILL.md"));
+        try t.expectEqual(index == 2, try plan.allowsAutomatic(t.allocator, &logical, root, root ++ "/different/SKILL.md"));
+        try t.expectEqual(index == 2, try plan.allowsAutomatic(t.allocator, &logical, root, root ++ "/prefixed/SKILL.md"));
+        try t.expect(try plan.allowsAutomatic(t.allocator, &logical, root, root ++ "/review.md"));
+        try t.expect(try plan.allowsAutomatic(t.allocator, &logical, root, root ++ "/flat-keep.md"));
+        try t.expect(!try plan.allowsAutomatic(t.allocator, &logical, root, root ++ "/flat-denied.md"));
+        // The conventional scanner, not the pattern matcher, excludes nested
+        // examples under an exclusive marker. No parent basename for Markdown.
+        try t.expect(try plan.allowsAutomatic(t.allocator, &logical, root, root ++ "/review/example.md"));
+        try t.expectEqual(index == 2, try plan.allowsAutomatic(t.allocator, &logical, root, root ++ "/review/examples/SKILL.md"));
+        const rules = plan.scope.rules[0..plan.scope.rule_count];
+        try t.expect(allowedByRules(rules, "skills/flat-denied.md"));
+        try t.expect(allowedByRules(rules, "skills/different/SKILL.md"));
     }
 }
 
