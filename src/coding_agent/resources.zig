@@ -3689,6 +3689,8 @@ test "held force restoration preserves manifest first winner and final exclusion
     for ([_]struct { skills_list: []const []const u8, prompts_list: []const []const u8 }{
         .{ .skills_list = &.{ first_skill, later_skill, "!" ++ first_skill, "+" ++ first_skill }, .prompts_list = &.{ first_prompt, later_prompt, "!" ++ first_prompt, "+" ++ first_prompt } },
         .{ .skills_list = &.{ "+" ++ first_skill, first_skill, "!" ++ first_skill, later_skill }, .prompts_list = &.{ "+" ++ first_prompt, first_prompt, "!" ++ first_prompt, later_prompt } },
+        .{ .skills_list = &.{ first_skill, later_skill, "!winner-first/*.md", "+" ++ first_skill }, .prompts_list = &.{ first_prompt, later_prompt, "!winner-first/*.md", "+" ++ first_prompt } },
+        .{ .skills_list = &.{ "+" ++ first_skill, "!winner-first/*.md", first_skill, later_skill }, .prompts_list = &.{ "+" ++ first_prompt, "!winner-first/*.md", first_prompt, later_prompt } },
     }) |setting| {
         try Fixture.policy(a, tmp.dir, setting.skills_list, setting.prompts_list);
         Probe.begin(false);
@@ -3717,6 +3719,8 @@ test "held force restoration preserves manifest first winner and final exclusion
     for ([_]struct { skills_list: []const []const u8, prompts_list: []const []const u8 }{
         .{ .skills_list = &.{ first_skill, later_skill, "+" ++ first_skill, "-" ++ first_skill }, .prompts_list = &.{ first_prompt, later_prompt, "+" ++ first_prompt, "-" ++ first_prompt } },
         .{ .skills_list = &.{ "-" ++ first_skill, "+" ++ first_skill, first_skill, later_skill }, .prompts_list = &.{ "-" ++ first_prompt, "+" ++ first_prompt, first_prompt, later_prompt } },
+        .{ .skills_list = &.{ first_skill, later_skill, "!winner-first/*.md", "+" ++ first_skill, "-" ++ first_skill }, .prompts_list = &.{ first_prompt, later_prompt, "!winner-first/*.md", "+" ++ first_prompt, "-" ++ first_prompt } },
+        .{ .skills_list = &.{ "-" ++ first_skill, "+" ++ first_skill, "!winner-first/*.md", first_skill, later_skill }, .prompts_list = &.{ "-" ++ first_prompt, "+" ++ first_prompt, "!winner-first/*.md", first_prompt, later_prompt } },
     }) |setting| {
         try Fixture.policy(a, tmp.dir, setting.skills_list, setting.prompts_list);
         Probe.begin(true);

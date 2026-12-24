@@ -2487,7 +2487,7 @@ test "held registered literal bang file exclusions precede package probes across
                 break :blk error.InvalidPackagePromptFilter;
             },
             .prompt_malformed => blk: {
-                requested.prompts = &.{ prompt_keep, "!prompts/*.md" };
+                requested.prompts = &.{ prompt_keep, "!prompts/**/*.md" };
                 break :blk error.InvalidPackagePromptPath;
             },
             .prompt_basename => blk: {
@@ -2613,14 +2613,17 @@ test "held registered force restores keep precedence and deny unlisted members a
     const skill_pick = "skills/restore-pick-skill.md";
     const skill_keep = "skills/restore-keep-skill.md";
     const skill_drop = "skills/restore-denied-skill.md";
+    const skill_soft = "skills/restore-denied-soft-skill.md";
     const skill_other = "skills/restore-unlisted-skill.md";
     const prompt_pick = "prompts/restore-pick-prompt.md";
     const prompt_keep = "prompts/restore-keep-prompt.md";
     const prompt_drop = "prompts/restore-denied-prompt.md";
+    const prompt_soft = "prompts/restore-denied-soft-prompt.md";
     const prompt_other = "prompts/restore-unlisted-prompt.md";
     const palette_pick = "palettes/restore-pick-color.json";
     const palette_keep = "palettes/restore-keep-color.json";
     const palette_drop = "palettes/restore-denied-color.json";
+    const palette_soft = "palettes/restore-denied-soft-color.json";
     const palette_other = "palettes/restore-unlisted-color.json";
     const policy_path = "work/.pi/settings.json";
     const owner_path = "profile/settings.json";
@@ -2659,9 +2662,10 @@ test "held registered force restores keep precedence and deny unlisted members a
         }
 
         fn absentDenied(snap: *const resources.Snapshot, palettes: *theme.Snapshot) !void {
-            for ([_][]const u8{ "/skill:restore-denied-skill", "/skill:restore-unlisted-skill", "/restore-denied-prompt", "/restore-unlisted-prompt" }) |command|
+            for ([_][]const u8{ "/skill:restore-denied-skill", "/skill:restore-denied-soft-skill", "/skill:restore-unlisted-skill", "/restore-denied-prompt", "/restore-denied-soft-prompt", "/restore-unlisted-prompt" }) |command|
                 try absent(snap, command);
             try t.expectError(error.UnknownTheme, palettes.registry.select("restore-denied-color"));
+            try t.expectError(error.UnknownTheme, palettes.registry.select("restore-denied-soft-color"));
             try t.expectError(error.UnknownTheme, palettes.registry.select("restore-unlisted-color"));
         }
     };
@@ -2741,9 +2745,9 @@ test "held registered force restores keep precedence and deny unlisted members a
     const manifest = try std.json.Stringify.valueAlloc(a, .{
         .name = "installed-force-restore",
         .pi = .{
-            .skills = [_][]const u8{ skill_pick, skill_keep, skill_drop, skill_other },
-            .prompts = [_][]const u8{ prompt_pick, prompt_keep, prompt_drop, prompt_other },
-            .themes = [_][]const u8{ palette_pick, palette_keep, palette_drop, palette_other },
+            .skills = [_][]const u8{ skill_pick, skill_keep, skill_drop, skill_soft, skill_other },
+            .prompts = [_][]const u8{ prompt_pick, prompt_keep, prompt_drop, prompt_soft, prompt_other },
+            .themes = [_][]const u8{ palette_pick, palette_keep, palette_drop, palette_soft, palette_other },
         },
     }, .{});
     try Fixture.write(tmp.dir, root ++ "/package.json", manifest);
@@ -2753,7 +2757,7 @@ test "held registered force restores keep precedence and deny unlisted members a
     try Fixture.write(tmp.dir, root ++ "/" ++ prompt_pick, "Restored fictional prompt.");
     try Fixture.write(tmp.dir, root ++ "/" ++ palette_keep, "{\"name\":\"restore-keep-color\",\"colors\":{\"accent\":9}}");
     try Fixture.write(tmp.dir, root ++ "/" ++ palette_pick, "{\"name\":\"restore-pick-color\",\"colors\":{\"accent\":42}}");
-    for ([_][]const u8{ skill_drop, skill_other, prompt_drop, prompt_other, palette_drop, palette_other }) |leaf| {
+    for ([_][]const u8{ skill_drop, skill_soft, skill_other, prompt_drop, prompt_soft, prompt_other, palette_drop, palette_soft, palette_other }) |leaf| {
         try Fixture.write(tmp.dir, try std.fmt.allocPrint(a, "{s}/{s}", .{ root, leaf }), "\xff");
     }
     const cwd = try tmp.dir.realPathFileAlloc(plain, "work", a);
@@ -2771,6 +2775,20 @@ test "held registered force restores keep precedence and deny unlisted members a
         .skills = &.{ "-" ++ skill_drop, "+" ++ skill_pick, skill_pick, "!" ++ skill_pick, skill_keep, "+" ++ skill_drop, skill_drop },
         .prompts = &.{ "-" ++ prompt_drop, "+" ++ prompt_pick, prompt_pick, "!" ++ prompt_pick, prompt_keep, "+" ++ prompt_drop, prompt_drop },
         .themes = &.{ "-" ++ palette_drop, "+" ++ palette_pick, palette_pick, "!" ++ palette_pick, palette_keep, "+" ++ palette_drop, palette_drop },
+    };
+
+    // The wildcard can cover several explicit positives, including one
+    // that is never restored and one whose exact final exclusion wins.
+    // The extra manifest-only unlisted member remains outside that universe.
+    const wildcard_retained: Selector = .{
+        .skills = &.{ skill_pick, skill_keep, skill_drop, skill_soft, "!skills/restore-*.md", "+" ++ skill_pick, "+" ++ skill_keep, "+" ++ skill_drop, "-" ++ skill_drop },
+        .prompts = &.{ prompt_pick, prompt_keep, prompt_drop, prompt_soft, "!prompts/restore-*.md", "+" ++ prompt_pick, "+" ++ prompt_keep, "+" ++ prompt_drop, "-" ++ prompt_drop },
+        .themes = &.{ palette_pick, palette_keep, palette_drop, palette_soft, "!palettes/restore-*.json", "+" ++ palette_pick, "+" ++ palette_keep, "+" ++ palette_drop, "-" ++ palette_drop },
+    };
+    const wildcard_reversed: Selector = .{
+        .skills = &.{ "-" ++ skill_drop, "!skills/restore-*.md", "+" ++ skill_drop, skill_pick, skill_keep, "+" ++ skill_keep, skill_drop, skill_soft, "+" ++ skill_pick },
+        .prompts = &.{ "-" ++ prompt_drop, "!prompts/restore-*.md", "+" ++ prompt_drop, prompt_pick, prompt_keep, "+" ++ prompt_keep, prompt_drop, prompt_soft, "+" ++ prompt_pick },
+        .themes = &.{ "-" ++ palette_drop, "!palettes/restore-*.json", "+" ++ palette_drop, palette_pick, palette_keep, "+" ++ palette_keep, palette_drop, palette_soft, "+" ++ palette_pick },
     };
 
     try Fixture.write(tmp.dir, owner_path, "{\"autocompleteMaxVisible\":5}");
@@ -2811,6 +2829,38 @@ test "held registered force restores keep precedence and deny unlisted members a
     try Fixture.policy(a, tmp.dir, invalid);
     try t.expectError(error.InvalidPackagePalettePath, theme.Snapshot.init(gpa, io, theme_opts));
     try t.expectEqual(@as(usize, 0), Probe.attempted);
+
+    invalid = wildcard_retained;
+    invalid.prompts = &.{ prompt_keep, "!prompts/unmatched-*.md" };
+    try Fixture.policy(a, tmp.dir, invalid);
+    try t.expectError(error.InvalidPackagePromptFilter, resources.Snapshot.load(gpa, io, cwd, profile, resource_opts));
+    try t.expectEqual(@as(usize, 0), Probe.attempted);
+    invalid = wildcard_retained;
+    invalid.themes = &.{ palette_keep, "!palettes/**/*-color.json" };
+    try Fixture.policy(a, tmp.dir, invalid);
+    try t.expectError(error.InvalidPackagePalettePath, theme.Snapshot.init(gpa, io, theme_opts));
+    try t.expectEqual(@as(usize, 0), Probe.attempted);
+
+    // Genuine wildcard startup uses the same ordinary held readers as
+    // reload. Keep the original literal-only startup witness as well.
+    {
+        try Fixture.policy(a, tmp.dir, wildcard_retained);
+        Probe.reset(false);
+        var wildcard_snapshot = try resources.Snapshot.load(gpa, io, cwd, profile, resource_opts);
+        defer wildcard_snapshot.deinit();
+        var wildcard_themes = try theme.Snapshot.init(gpa, io, theme_opts);
+        defer wildcard_themes.deinit();
+        defer tui_render.setPalette(.{});
+        try Fixture.body(a, &wildcard_snapshot, "/skill:restore-pick-skill", "Restored fictional skill.");
+        try Fixture.body(a, &wildcard_snapshot, "/restore-pick-prompt", "Restored fictional prompt.");
+        try Fixture.body(a, &wildcard_snapshot, "/skill:restore-keep-skill", "Keep fictional skill.");
+        try Fixture.body(a, &wildcard_snapshot, "/restore-keep-prompt", "Keep fictional prompt.");
+        try Fixture.absentDenied(&wildcard_snapshot, &wildcard_themes);
+        try wildcard_themes.selectExplicitCli("restore-pick-color");
+        try t.expectEqualStrings("\x1b[38;5;42m", wildcard_themes.registry.get().accent);
+        try t.expect(Probe.restored >= 3 and Probe.keep >= 3 and Probe.attempted > 0);
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+    }
 
     try Fixture.policy(a, tmp.dir, retained);
     Probe.reset(false);
@@ -2878,7 +2928,7 @@ test "held registered force restores keep precedence and deny unlisted members a
     try Fixture.write(tmp.dir, owner_path, "{\"autocompleteMaxVisible\":9}");
     try Fixture.write(tmp.dir, binding_path, "{\"app.message.copy\":\"ctrl+x\"}");
     try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "Fictional fresh system.");
-    for ([_]Selector{ reversed, retained }) |requested| {
+    for ([_]Selector{ reversed, retained, wildcard_reversed, wildcard_retained }) |requested| {
         try Fixture.policy(a, tmp.dir, requested);
         Probe.reset(false);
         try t.expectEqual(.handled, try handle(ctx, "/reload"));
@@ -2899,7 +2949,7 @@ test "held registered force restores keep precedence and deny unlisted members a
     try Fixture.write(tmp.dir, owner_path, "{\"autocompleteMaxVisible\":11}");
     try Fixture.write(tmp.dir, binding_path, "{\"app.message.copy\":\"f6\"}");
     try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "Fictional next system.");
-    const InvalidArm = enum { skill_unmatched, skill_parent, prompt_unmatched, prompt_standalone, prompt_duplicate, palette_unmatched, palette_malformed, mixed_negative };
+    const InvalidArm = enum { skill_unmatched, skill_parent, prompt_unmatched, prompt_standalone, prompt_duplicate, palette_unmatched, palette_malformed, mixed_negative, wildcard_unmatched, wildcard_directory, wildcard_overlap, wildcard_literal_collision, wildcard_duplicate_force };
     for (std.meta.tags(InvalidArm)) |arm| {
         var requested = retained;
         const failure: anyerror = switch (arm) {
@@ -2935,6 +2985,26 @@ test "held registered force restores keep precedence and deny unlisted members a
                 requested.themes = &.{ palette_keep, "+" ++ palette_keep, "!" ++ palette_keep, "-" ++ palette_keep };
                 break :blk error.DuplicatePackagePalettePath;
             },
+            .wildcard_unmatched => blk: {
+                requested.skills = &.{ skill_keep, "!skills/unmatched-*.md" };
+                break :blk error.InvalidPackageSkillFilter;
+            },
+            .wildcard_directory => blk: {
+                requested.prompts = &.{ prompt_keep, "!prompts/*/restore-*.md" };
+                break :blk error.InvalidPackagePromptPath;
+            },
+            .wildcard_overlap => blk: {
+                requested.themes = &.{ palette_keep, "!palettes/restore-*.json", "!palettes/*-color.json" };
+                break :blk error.DuplicatePackagePalettePath;
+            },
+            .wildcard_literal_collision => blk: {
+                requested.prompts = &.{ prompt_pick, "!prompts/restore-*.md", "!" ++ prompt_pick };
+                break :blk error.DuplicatePackagePromptPath;
+            },
+            .wildcard_duplicate_force => blk: {
+                requested.themes = &.{ palette_drop, "!palettes/restore-*.json", "+" ++ palette_drop, "-" ++ palette_drop, "-" ++ palette_drop };
+                break :blk error.DuplicatePackagePalettePath;
+            },
         };
         try Fixture.policy(a, tmp.dir, requested);
         Probe.reset(true);
@@ -2953,30 +3023,39 @@ test "held registered force restores keep precedence and deny unlisted members a
         .prompts = &.{ prompt_drop, "+" ++ prompt_drop, "-" ++ prompt_drop },
         .themes = &.{ "-" ++ palette_drop, palette_drop, "+" ++ palette_drop },
     };
-    try Fixture.policy(a, tmp.dir, exhausted);
-    Probe.reset(true);
-    try t.expectEqual(.handled, try handle(ctx, "/reload"));
-    try t.expectEqual(@as(usize, 0), Probe.attempted);
-    try Fixture.absent(&snapshot, "/skill:restore-pick-skill");
-    try Fixture.absent(&snapshot, "/restore-pick-prompt");
-    try Fixture.absent(&snapshot, "/skill:restore-keep-skill");
-    try Fixture.absent(&snapshot, "/restore-keep-prompt");
-    try Fixture.absentDenied(&snapshot, &themes);
-    try t.expectError(error.UnknownTheme, themes.registry.select("restore-pick-color"));
-    try t.expectEqualStrings("restore-pick-color", themes.cli_selection.?);
-    try t.expectEqualStrings("system", themes.registry.get().name);
-    try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Fictional next system.") != null);
-    try t.expectEqual(@as(usize, 11), presentation.autocomplete_max_visible);
-    try t.expect(bindings.copiesMessage(.f6) and !bindings.copiesMessage(.@"ctrl+x"));
+    const wildcard_exhausted: Selector = .{
+        .skills = &.{ skill_drop, skill_soft, "!skills/restore-*.md", "+" ++ skill_drop, "-" ++ skill_drop },
+        .prompts = &.{ prompt_drop, prompt_soft, "!prompts/restore-*.md", "+" ++ prompt_drop, "-" ++ prompt_drop },
+        .themes = &.{ "-" ++ palette_drop, palette_drop, palette_soft, "!palettes/restore-*.json", "+" ++ palette_drop },
+    };
+    for ([_]Selector{ exhausted, wildcard_exhausted }) |requested| {
+        try Fixture.policy(a, tmp.dir, requested);
+        Probe.reset(true);
+        try t.expectEqual(.handled, try handle(ctx, "/reload"));
+        try t.expectEqual(@as(usize, 0), Probe.attempted);
+        try Fixture.absent(&snapshot, "/skill:restore-pick-skill");
+        try Fixture.absent(&snapshot, "/restore-pick-prompt");
+        try Fixture.absent(&snapshot, "/skill:restore-keep-skill");
+        try Fixture.absent(&snapshot, "/restore-keep-prompt");
+        try Fixture.absentDenied(&snapshot, &themes);
+        try t.expectError(error.UnknownTheme, themes.registry.select("restore-pick-color"));
+        try t.expectEqualStrings("restore-pick-color", themes.cli_selection.?);
+        try t.expectEqualStrings("system", themes.registry.get().name);
+        try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Fictional next system.") != null);
+        try t.expectEqual(@as(usize, 11), presentation.autocomplete_max_visible);
+        try t.expect(bindings.copiesMessage(.f6) and !bindings.copiesMessage(.@"ctrl+x"));
+    }
 
-    // Restore the valid policy after all failures and exhaustion.
-    try Fixture.policy(a, tmp.dir, reversed);
-    Probe.reset(false);
-    try t.expectEqual(.handled, try handle(ctx, "/reload"));
-    try Fixture.body(a, &snapshot, "/restore-pick-prompt", "Fresh restored prompt.");
-    try Fixture.body(a, &snapshot, "/skill:restore-pick-skill", "Fresh restored skill.");
-    try t.expectEqualStrings("\x1b[38;5;77m", themes.registry.get().accent);
-    try t.expectEqual(@as(usize, 0), Probe.denied);
+    // Restore each valid policy after all failures and exhaustion.
+    for ([_]Selector{ wildcard_reversed, reversed }) |requested| {
+        try Fixture.policy(a, tmp.dir, requested);
+        Probe.reset(false);
+        try t.expectEqual(.handled, try handle(ctx, "/reload"));
+        try Fixture.body(a, &snapshot, "/restore-pick-prompt", "Fresh restored prompt.");
+        try Fixture.body(a, &snapshot, "/skill:restore-pick-skill", "Fresh restored skill.");
+        try t.expectEqualStrings("\x1b[38;5;77m", themes.registry.get().accent);
+        try t.expectEqual(@as(usize, 0), Probe.denied);
+    }
     try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, registry_path, a, .limited(4096)));
 }
 test "held project skill marker parent subtraction denies only its listed leaf across reload" {
