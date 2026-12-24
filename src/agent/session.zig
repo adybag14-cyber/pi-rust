@@ -1338,7 +1338,7 @@ pub const Session = struct {
             before = at;
             id = row.parent_id;
         }
-        return .{ .complete = false };
+        return .{ .complete = id == null and complete and (start == null or !self.original_usage.detached) };
     }
 
     fn originalActiveOrdinal(self: *const Session) !?usize {

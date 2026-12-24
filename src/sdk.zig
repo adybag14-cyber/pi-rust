@@ -14530,6 +14530,65 @@ test "SDK original active usage reconciles independently observed source kinds a
     try t.expect(mock.index == 0 and live.store.path == null);
 }
 
+test "SDK original usage recognizes the receipt-free root at the exact ancestry scan bound" {
+    const t = std.testing;
+    const a = t.allocator;
+    const limit = @import("agent/live_usage.zig").Ledger.max_anchors;
+    try t.expectEqual(@as(usize, 8192), limit);
+    const EmptyOriginalUsageWitness = struct {
+        fn verify(report: OriginalUsageEvidence, lineage_complete: bool) !void {
+            try t.expectEqual(lineage_complete, report.lineage_complete);
+            try t.expectEqual(@as(usize, 0), report.recorded.eligible_entries);
+            try t.expectEqual(@as(usize, 0), report.recorded.usage_entries);
+            try t.expectEqualDeep(@TypeOf(report.by_kind){}, report.by_kind);
+            inline for (.{ "input", "output", "cache_read", "cache_write", "reasoning", "image_output", "cache_write_1h" }) |field| {
+                const metric = @field(report.recorded, field);
+                try t.expectEqualDeep(UsageEvidenceReading{ .source = .unavailable, .tokens = null }, metric.subtotal);
+                try t.expectEqual(@as(usize, 0), metric.observed_entries);
+                try t.expect(!metric.complete);
+            }
+        }
+    };
+
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "exact-original-usage-bound" });
+    defer live.deinit();
+    const stored = &live.store.session;
+    var tip: ?[]const u8 = null;
+    var exact_tip: ?[]const u8 = null;
+    for (1..(limit + 2)) |length| {
+        tip = try stored.appendMessage(tip, "user", "fictional receipt-free row", null, null);
+        if (length < limit - 1) continue;
+        if (length == limit) exact_tip = tip;
+        const sequence = stored.next_seq;
+        const active = try live.originalActiveUsageEvidence();
+        const selected = try live.originalBranchUsageEvidence(.{ .entry = tip.? });
+        try EmptyOriginalUsageWitness.verify(active, length <= limit);
+        try EmptyOriginalUsageWitness.verify(selected, length <= limit);
+        try t.expectEqualDeep(active, selected);
+        try t.expectEqualStrings(tip.?, live.state().active_leaf.?);
+        try t.expectEqual(sequence, stored.next_seq);
+        try t.expectEqual(length, try live.getEntryCount());
+    }
+
+    // Reading the exact shorter ancestry must not move the longer active branch.
+    try EmptyOriginalUsageWitness.verify(try live.originalBranchUsageEvidence(.{ .entry = exact_tip.? }), true);
+    try EmptyOriginalUsageWitness.verify(try live.originalActiveUsageEvidence(), false);
+    try t.expectEqualStrings(tip.?, live.state().active_leaf.?);
+    try EmptyOriginalUsageWitness.verify(try live.originalBranchUsageEvidence(.empty_root), true);
+    try t.expectError(error.UnknownEntry, live.originalBranchUsageEvidence(.{ .entry = "missing-fictional-usage-id" }));
+
+    // Finding the already resolved root does not recover lost provenance.
+    try live.selectLeaf(exact_tip.?);
+    stored.noteMissingOriginalHistory();
+    try EmptyOriginalUsageWitness.verify(try live.originalActiveUsageEvidence(), false);
+    try EmptyOriginalUsageWitness.verify(try live.originalBranchUsageEvidence(.{ .entry = exact_tip.? }), false);
+    try t.expectEqualStrings(exact_tip.?, live.state().active_leaf.?);
+    try t.expectEqual(@as(usize, 8193), try live.getEntryCount());
+    try t.expect(mock.index == 0 and live.store.path == null);
+}
+
 test "SDK reconciles one held branch's original receipt kinds without moving the active frontier" {
     const t = std.testing;
     const a = t.allocator;
@@ -17771,6 +17830,122 @@ test "trusted session markers follow only committed native changes" {
     }
     try t.expect(tape.lifecycle.exact);
     try t.expectEqual(@as(usize, 2), tape.lifecycle.count);
+}
+
+test "SDK explicit branch model groups recover complete representable charges after rounded overflow" {
+    const t = std.testing;
+    const a = t.allocator;
+    const BranchRepresentableChargeRows = struct {
+        fn append(stored: *agent.Session, parent: ?[]const u8, amount: ?f64, known_usage: bool) ![]const u8 {
+            return stored.append(.{
+                .id = "",
+                .parent_id = parent,
+                .role = "assistant",
+                .content = "fictional typed receipt",
+                .provider = "fixture-provider",
+                .api = "fixture-api",
+                .model = "owned-branch-charge",
+                .usage = if (known_usage) .{
+                    .input = 2,
+                    .output = 1,
+                    .cost = if (amount) |price| .{ .total = price, .totalFromProvider = true } else null,
+                } else null,
+            });
+        }
+    };
+    const cases = [_]struct {
+        inputs: []const u64,
+        exact_amount: u64,
+        forward_rounded: ?u64 = null,
+    }{
+        .{ .inputs = &.{ 0x7feffffffffffffd, 0x7c90000000000000, 0x7ca8000000000000 }, .exact_amount = 0x7fefffffffffffff },
+        .{ .inputs = &.{ 0x7feffffffffffff9, 0x7c90000000000000, 0x7ca8000000000000, 0x7ca8000000000000, 0x7ca8000000000000 }, .exact_amount = 0x7feffffffffffffe },
+        .{ .inputs = &.{ 0x3ff0000000000000, 0x3ca0000000000000, 0x3ca0000000000000 }, .exact_amount = 0x3ff0000000000001, .forward_rounded = 0x3ff0000000000000 },
+    };
+    var mock = try ai.mock.MockModel.loadFromJson(a, "[]");
+    defer mock.deinit(a);
+    for (cases) |example| {
+        for ([_]bool{ false, true }) |reverse| {
+            var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "fixture-representable-branch" });
+            defer live.deinit();
+            const stored = &live.store.session;
+            const active = try stored.appendMessage(null, "user", "unrelated active sibling", null, null);
+            var tip: ?[]const u8 = null;
+            for (0..example.inputs.len) |position| {
+                const index = if (reverse) example.inputs.len - 1 - position else position;
+                const amount: f64 = @bitCast(example.inputs[index]);
+                tip = try BranchRepresentableChargeRows.append(stored, tip, amount, true);
+            }
+            try live.selectLeaf(active);
+            stored.dirty = false;
+            const checkpoint = try live.checkpointActiveHistory();
+            const before = try stored.toJsonl(a);
+            defer a.free(before);
+            {
+                var selected = try live.branchModelStats(a, .{ .entry = tip.? });
+                defer selected.deinit();
+                try t.expectEqual(@as(usize, 1), selected.groups.len);
+                const group = selected.groups[0];
+                try t.expectEqualStrings("owned-branch-charge", group.model.?);
+                try t.expectEqual(example.inputs.len, group.byKind.assistant);
+                try t.expectEqual(example.inputs.len, group.totals.usageRecords);
+                try t.expectEqual(example.inputs.len, group.totals.costRecords);
+                try t.expectEqual(example.inputs.len, group.totals.providerBilledRecords);
+                try t.expectEqual(3 * @as(u64, @intCast(example.inputs.len)), group.totals.tokens.total);
+                try t.expect(group.totals.usageComplete and group.totals.cost == .float);
+                try t.expectEqual(.reported, group.totals.costBasis);
+                const legacy_bits: ?u64 = if (reverse) example.exact_amount else example.forward_rounded;
+                try t.expectEqual(legacy_bits orelse example.exact_amount, @as(u64, @bitCast(group.totals.cost.float)));
+
+                var legacy = try live.modelStats(a);
+                defer legacy.deinit();
+                try t.expectEqual(@as(usize, 1), legacy.groups.len);
+                const whole = legacy.groups[0].totals;
+                if (legacy_bits) |want| {
+                    try t.expect(whole.cost == .float);
+                    try t.expectEqual(want, @as(u64, @bitCast(whole.cost.float)));
+                    try t.expectEqual(.reported, whole.costBasis);
+                } else {
+                    try t.expect(whole.cost == .null);
+                    try t.expectEqual(.unknown, whole.costBasis);
+                }
+            }
+            const after = try stored.toJsonl(a);
+            defer a.free(after);
+            try t.expectEqualStrings(before, after);
+            try t.expectEqualDeep(checkpoint, try live.checkpointActiveHistory());
+            try t.expectEqualStrings(active, live.state().active_leaf.?);
+            try t.expect(!stored.dirty and live.store.path == null);
+
+            if (example.exact_amount == 0x7fefffffffffffff) {
+                const least: f64 = @bitCast(@as(u64, 1));
+                const next_tips = [_][]const u8{
+                    try BranchRepresentableChargeRows.append(stored, tip, least, true),
+                    try BranchRepresentableChargeRows.append(stored, tip, null, true),
+                    try BranchRepresentableChargeRows.append(stored, tip, null, false),
+                    try BranchRepresentableChargeRows.append(stored, tip, -1, true),
+                };
+                try live.selectLeaf(active);
+                if (!reverse) {
+                    // A malformed typed amount is not an invitation to heal a rounded infinity.
+                    var malformed = try live.branchModelStats(a, .{ .entry = next_tips[3] });
+                    defer malformed.deinit();
+                    try t.expect(malformed.groups[0].totals.cost == .null);
+                    try t.expectEqual(.unknown, malformed.groups[0].totals.costBasis);
+                }
+                for (next_tips[0..3]) |refused_tip| {
+                    var result = try live.branchModelStats(a, .{ .entry = refused_tip });
+                    defer result.deinit();
+                    try t.expectEqual(@as(usize, 1), result.groups.len);
+                    try t.expectEqual(@as(usize, 4), result.groups[0].byKind.assistant);
+                    try t.expect(result.groups[0].totals.cost == .null);
+                    try t.expectEqual(.unknown, result.groups[0].totals.costBasis);
+                }
+                try t.expectEqualStrings(active, live.state().active_leaf.?);
+            }
+        }
+    }
+    try t.expectEqual(@as(usize, 0), mock.index);
 }
 
 test "SDK explicit branch model groups withhold only unrepresentable finite charge sums" {
