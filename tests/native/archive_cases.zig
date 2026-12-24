@@ -22,6 +22,7 @@ pub const cases = .{
     .{ "test_archive_migration_json_reports_only_validated_version_and_count", migrationJsonValidation },
     .{ "test_explicit_in_place_legacy_migration_retains_verified_backup", migrationInPlace },
     .{ "test_in_place_legacy_migration_refuses_stale_bad_or_occupied_paths", migrationInPlaceRefusals },
+    .{ "test_in_place_legacy_migration_refuses_both_actual_hardlink_names", migrationInPlaceHardlinks },
     .{ "test_direct_named_leaf_jsonl_export_uses_selected_failure_status_without_changing_other_routes", directNamedLeafFailureStatus },
     .{ "test_selected_pi_archive_export_preserves_legacy_assistant_failure", namedLegacyAssistantFailure },
     .{ "test_pi_v3_export_offline_round_trip_tools_and_unknown_usage", roundtrip },
@@ -345,6 +346,70 @@ fn migrationInPlaceRefusals(ctx: *Case) !void {
         try has(direct.stderr, "ExpectedMigrationFile");
         try eql(changed, try ctx.read("changed.jsonl"));
         try expect(!(try ctx.exists("source-link.bak")));
+    }
+    try expect(!(try ctx.exists("sessions")));
+}
+
+fn migrationInPlaceHardlinks(ctx: *Case) !void {
+    const platform = @import("builtin").os.tag;
+    if (comptime platform != .windows and platform != .linux) return error.SkipZigTest;
+    const fixture =
+        \\{"type":"session","version":1,"id":"fictional-hardlink","cwd":"."}
+        \\{"type":"message","message":{"role":"hookMessage","content":"fictional private hardlink witness"}}
+    ;
+    const first = "hardlinks/legacy.jsonl";
+    const second = "hardlinks/alias.jsonl";
+    try ctx.write(first, fixture);
+    if (comptime platform == .windows) {
+        // Native Win32 hardlinks require no symlink privilege. Both full
+        // names are constructed only inside this harness-owned directory.
+        const Native = struct {
+            extern "kernel32" fn CreateHardLinkW(new_path: [*:0]const u16, existing: [*:0]const u16, security: ?*const anyopaque) callconv(.winapi) i32;
+        };
+        const first_abs = try std.fs.path.join(ctx.a, &.{ ctx.root, "hardlinks", "legacy.jsonl" });
+        const second_abs = try std.fs.path.join(ctx.a, &.{ ctx.root, "hardlinks", "alias.jsonl" });
+        const first_long = try std.fmt.allocPrint(ctx.a, "\\\\?\\{s}", .{first_abs});
+        const second_long = try std.fmt.allocPrint(ctx.a, "\\\\?\\{s}", .{second_abs});
+        const first_wide = try std.unicode.utf8ToUtf16LeAllocZ(ctx.a, first_long);
+        const second_wide = try std.unicode.utf8ToUtf16LeAllocZ(ctx.a, second_long);
+        if (Native.CreateHardLinkW(second_wide.ptr, first_wide.ptr, null) == 0) return error.HardlinkFixtureCreateFailed;
+    } else {
+        // Both names are bounded relative to the same already-open case
+        // directory; use the pinned POSIX linkat entry point without a
+        // capability-dependent empty source path or /proc indirection.
+        if (std.posix.errno(std.posix.system.linkat(ctx.dir.handle, first, ctx.dir.handle, second, 0)) != .SUCCESS)
+            return error.HardlinkFixtureCreateFailed;
+    }
+
+    const before = try ctx.dir.statFile(ctx.io, first, .{ .follow_symlinks = false });
+    const alias_before = try ctx.dir.statFile(ctx.io, second, .{ .follow_symlinks = false });
+    try expect(before.kind == .file and alias_before.kind == .file and before.inode != 0 and before.inode == alias_before.inode);
+    try expect(before.nlink == 2 and alias_before.nlink == 2 and before.size == fixture.len and alias_before.size == fixture.len);
+    try eql(fixture, try ctx.read(first));
+    try eql(fixture, try ctx.read(second));
+    const reviewed = archiveSha256(fixture);
+    for ([_][]const u8{ first, second }) |requested| {
+        const refusal = try ctx.pi(&.{ "--migrate-session", requested, "--in-place", "forbidden.bak", "--expect-sha256", &reviewed }, .{ .mock = false, .success = false });
+        try expect(refusal.term == .exited and refusal.term.exited == 1);
+        try eql("", refusal.stdout);
+        try has(refusal.stderr, "ExpectedMigrationFile");
+        try not(refusal.stderr, "fictional private hardlink witness");
+        for ([_][]const u8{ first, second }) |name| {
+            const observed = try ctx.dir.statFile(ctx.io, name, .{ .follow_symlinks = false });
+            try expect(observed.kind == .file and observed.inode == before.inode and observed.nlink == 2 and observed.size == fixture.len);
+            try eql(fixture, try ctx.read(name));
+        }
+        // Both predecessor names still bind the same original inode and
+        // no third name (backup, replacement scratch or residue) exists.
+        const owned = try ctx.dir.openDir(ctx.io, "hardlinks", .{ .iterate = true, .follow_symlinks = false });
+        defer owned.close(ctx.io);
+        var iter = owned.iterate();
+        var count: usize = 0;
+        while (try iter.next(ctx.io)) |entry| {
+            try expect(Case.eql(entry.name, "legacy.jsonl") or Case.eql(entry.name, "alias.jsonl"));
+            count += 1;
+        }
+        try expect(count == 2 and !(try ctx.exists("hardlinks/forbidden.bak")));
     }
     try expect(!(try ctx.exists("sessions")));
 }
