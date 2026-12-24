@@ -873,7 +873,7 @@ fn confirmStartupChoice(ctx: slash.SlashContext, reader: *Io.Reader, a: Allocato
     return .handled;
 }
 
-fn showLocalBranchSummary(ctx: slash.SlashContext, reader: *Io.Reader, id: ?[]const u8) !Result {
+fn showLocalBranchSummary(ctx: slash.SlashContext, reader: *Io.Reader, id: ?[]const u8, cancelled: ?*bool) !Result {
     if (!ctx.local_fullscreen or !(Io.File.stdin().isTty(ctx.io) catch false) or
         !(Io.File.stdout().isTty(ctx.io) catch false))
     {
@@ -920,7 +920,13 @@ fn showLocalBranchSummary(ctx: slash.SlashContext, reader: *Io.Reader, id: ?[]co
         try render.printLine(ctx.io, "No eligible local excerpt is available.");
         return .handled;
     }
-    const selection = (try selectFlat(ctx, reader, "Show one local excerpt?", &.{ "No summary", "Show one local excerpt" }, 0)) orelse 0;
+    const choices: []const []const u8 = &.{ "No summary", "Show one local excerpt" };
+    const selected = if (cancelled) |receipt|
+        try selectFlatTracked(ctx, reader, "Show one local excerpt?", choices, 0, .blocked_question, receipt)
+    else
+        try selectFlat(ctx, reader, "Show one local excerpt?", choices, 0);
+    if (cancelled) |receipt| if (receipt.*) return .handled;
+    const selection = selected orelse 0;
     if (selection != 1) {
         try render.printLine(ctx.io, "No branch excerpt shown.");
         return .handled;
@@ -939,6 +945,52 @@ fn showLocalBranchSummary(ctx: slash.SlashContext, reader: *Io.Reader, id: ?[]co
         excerpt.text(), if (excerpt.truncated) " (truncated)" else "",
     }));
     return .handled;
+}
+
+fn showBareLocalBranchSummary(ctx: slash.SlashContext, reader: *Io.Reader) !Result {
+    const store = ctx.store orelse return showLocalBranchSummary(ctx, reader, null, null);
+    if (!ctx.local_fullscreen or !ctx.local_transcript_viewport or ctx.sess != &store.session or
+        !(Io.File.stdin().isTty(ctx.io) catch false) or !(Io.File.stdout().isTty(ctx.io) catch false))
+        return showLocalBranchSummary(ctx, reader, null, null);
+
+    const entries = ctx.sess.entries.items;
+    if (entries.len > max_picker_entries) return error.TooManyEntriesForPicker;
+    var scratch = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const view = try tree_project.outline(a, ctx.sess);
+    const nodes = try a.alloc(picker.Node, view.rows.len);
+    const labels = try a.alloc([]const u8, view.rows.len);
+    for (view.rows, nodes, labels, 0..) |row, *node, *label, i| {
+        // This is a structural review, not a transcript browser. Do not
+        // show any archived content or label text before the excerpt choice.
+        var structural = entries[row.index];
+        structural.content = "";
+        node.* = .{
+            .parent = row.parent,
+            .end = row.end,
+            .user_turn = structural.kind != .summary and eq(structural.role, "user"),
+            .tool_result = eq(structural.role, "tool"),
+            .labeled = structural.label != null,
+            .bookkeeping = structural.hiddenCustom() or (structural.kind == .message and structural.context_reset),
+        };
+        label.* = try treeRowText(a, row, structural, i, view.selected, null);
+    }
+    const tree_keys: keymap.TreeBindings = if (ctx.bindings) |bindings| bindings.tree_keys else .{};
+    var initial = view.selected;
+    while (true) {
+        // Start unfiltered (all original structural rows) after modal
+        // cancellation too; the previously chosen original is still visible.
+        const chosen = (try selectTracked(ctx, reader, "Select branch for local review", labels, initial, .{ .tree = nodes }, .{
+            .tree = tree_keys,
+            .direct_tree_filter_toggles = true,
+            .moves = profileMoves(ctx),
+        }, null)) orelse return .handled;
+        initial = chosen;
+        var cancelled = false;
+        const result = try showLocalBranchSummary(ctx, reader, entries[view.rows[chosen].index].id, &cancelled);
+        if (!cancelled) return result;
+    }
 }
 
 pub fn hasOwnedChooserTarget(sess: *const session.Session, action: editor.DoubleEscapeAction) bool {
@@ -979,7 +1031,10 @@ pub fn dispatchWithNativeResumeOrigin(ctx: slash.SlashContext, reader: *Io.Reade
 
 fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8, cancelled: ?*bool, native_origin: ?*bool) !Result {
     if (slash.treeReviewCommand(command)) |request| {
-        if (request.kind == .summary) return showLocalBranchSummary(ctx, reader, request.target);
+        if (request.kind == .summary) {
+            if (eq(command, "/tree-summary")) return showBareLocalBranchSummary(ctx, reader);
+            return showLocalBranchSummary(ctx, reader, request.target, null);
+        }
         try slash.showTreePreview(ctx, request.target);
         return .handled;
     }
