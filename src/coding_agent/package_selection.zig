@@ -455,7 +455,7 @@ fn parseInstalledProjectMembers(a: Allocator, value: std.json.Value, comptime ki
     };
     const signed = if (held_registered and value == .array and value.array.items.len <= max) found: {
         for (value.array.items) |item| {
-            if (item == .string and std.mem.startsWith(u8, item.string, "-")) break :found true;
+            if (item == .string and (std.mem.startsWith(u8, item.string, "-") or std.mem.startsWith(u8, item.string, "!"))) break :found true;
         }
         break :found false;
     } else false;
@@ -475,39 +475,51 @@ fn parseInstalledProjectMembers(a: Allocator, value: std.json.Value, comptime ki
         .prompt => error.DuplicatePackagePromptPath,
         .palette => error.DuplicatePackagePalettePath,
     };
+    const invalid_path = switch (kind) {
+        .skill => error.InvalidPackageSkillPath,
+        .prompt => error.InvalidPackagePromptPath,
+        .palette => error.InvalidPackagePalettePath,
+    };
     var positives: [max][]const u8 = undefined;
     var exclusions: [max][]const u8 = undefined;
+    var marker_parent_fallback: [max]bool = undefined;
     var positive_count: usize = 0;
     var exclusion_count: usize = 0;
     for (value.array.items) |item| {
         if (item != .string) return invalid;
-        const subtract = std.mem.startsWith(u8, item.string, "-");
+        const literal_only = std.mem.startsWith(u8, item.string, "!");
+        const subtract = literal_only or std.mem.startsWith(u8, item.string, "-");
         const raw = if (subtract) item.string[1..] else item.string;
         const member = switch (kind) {
-            .skill => if (subtract) try literalInstalledSkillExclusion(raw) else try packages.literalSkillMember(raw),
+            .skill => if (subtract and !literal_only) try literalInstalledSkillExclusion(raw) else try packages.literalSkillMember(raw),
             .prompt => try packages.literalPromptMember(raw),
             .palette => try packages.literalPaletteMember(raw),
         };
+        // This bounded negative literal may only name an existing fully
+        // relative file. No basename, parent, wildcard or alias is introduced.
+        if (literal_only and (!std.mem.eql(u8, raw, member) or std.mem.indexOfScalar(u8, member, '/') == null)) return invalid_path;
         const names = if (subtract) &exclusions else &positives;
         const count = if (subtract) &exclusion_count else &positive_count;
         for (names[0..count.*]) |prior| {
             if (sameInstalledProjectMember(kind, prior, member)) return duplicate;
         }
         names[count.*] = member;
+        if (subtract) marker_parent_fallback[count.*] = !literal_only;
         count.* += 1;
     }
     if (positive_count == 0) return invalid;
 
     var removed = [_]bool{false} ** max;
-    for (exclusions[0..exclusion_count]) |member| {
+    for (exclusions[0..exclusion_count], marker_parent_fallback[0..exclusion_count]) |member, allow_parent| {
         // Preserve byte-exact normalized identity; no case or path aliases
         // are introduced by subtraction, even for an admitted palette list.
         const exact: ?usize = for (positives[0..positive_count], 0..) |name, i| {
             if (std.mem.eql(u8, member, name)) break i;
         } else null;
         // Preserve the existing exact-file decision first. Only an unmatched
-        // skill exclusion can name a single immediate listed marker parent.
-        const index = exact orelse if (kind == .skill)
+        // signed '-' skill exclusion can name one immediate listed marker
+        // parent; a literal '!' is exact-file-only.
+        const index = exact orelse if (kind == .skill and allow_parent)
             (try installedSkillMarkerParent(positives[0..positive_count], member)) orelse return invalid
         else
             return invalid;
@@ -1253,6 +1265,95 @@ test "held registered project literal exclusions subtract only from positive mem
     try t.expectError(error.InvalidPackagePromptPath, parseMarkdownMembers(a, signed, false));
     const signed_palette = try std.json.parseFromSliceLeaky(std.json.Value, a, "[\"palettes/keep.json\",\"-palettes/keep.json\"]", .{});
     try t.expectError(error.InvalidPackagePalettePath, parsePaletteMembers(a, signed_palette));
+}
+
+test "held registered project literal bang file exclusions only subtract exact positive members" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    inline for ([_]InstalledProjectMemberKind{ .skill, .prompt, .palette }) |kind| {
+        const first = switch (kind) {
+            .skill => "skills/first.md",
+            .prompt => "prompts/first.md",
+            .palette => "palettes/first.json",
+        };
+        const drop = switch (kind) {
+            .skill => "skills/drop.md",
+            .prompt => "prompts/drop.md",
+            .palette => "palettes/drop.json",
+        };
+        const last = switch (kind) {
+            .skill => "skills/last.md",
+            .prompt => "prompts/last.md",
+            .palette => "palettes/last.json",
+        };
+        const invalid = switch (kind) {
+            .skill => error.InvalidPackageSkillFilter,
+            .prompt => error.InvalidPackagePromptFilter,
+            .palette => error.InvalidPackagePaletteFilter,
+        };
+        const invalid_path = switch (kind) {
+            .skill => error.InvalidPackageSkillPath,
+            .prompt => error.InvalidPackagePromptPath,
+            .palette => error.InvalidPackagePalettePath,
+        };
+        const duplicate = switch (kind) {
+            .skill => error.DuplicatePackageSkillPath,
+            .prompt => error.DuplicatePackagePromptPath,
+            .palette => error.DuplicatePackagePalettePath,
+        };
+        const bang = try std.fmt.allocPrint(a, "!{s}", .{drop});
+        const minus = try std.fmt.allocPrint(a, "-{s}", .{drop});
+        const minus_last = try std.fmt.allocPrint(a, "-{s}", .{last});
+        const unmatched = try std.fmt.allocPrint(a, "!{s}", .{last});
+        const basename = try std.fmt.allocPrint(a, "!{s}", .{std.fs.path.basename(drop)});
+        const alias = try std.fmt.allocPrint(a, "!./{s}", .{drop});
+        const unsafe = try std.fmt.allocPrint(a, "!../{s}", .{drop});
+        const wildcard = try std.fmt.allocPrint(a, "!{s}/*{s}", .{ std.fs.path.dirname(drop).?, std.fs.path.extension(drop) });
+        const parent = try std.fmt.allocPrint(a, "!{s}", .{std.fs.path.dirname(drop).?});
+        const plus = try std.fmt.allocPrint(a, "+{s}", .{last});
+
+        for ([_][4][]const u8{
+            .{ first, drop, bang, last },
+            .{ bang, first, drop, last },
+        }) |items| {
+            const val = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, items, .{}), .{});
+            const kept = try parseInstalledProjectMembers(a, val, kind, true);
+            try t.expectEqual(@as(usize, 2), kept.len);
+            try t.expectEqualStrings(first, kept[0]);
+            try t.expectEqualStrings(last, kept[1]);
+            try t.expectError(invalid_path, parseInstalledProjectMembers(a, val, kind, false));
+        }
+        const exhausted = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, [_][]const u8{ drop, bang }, .{}), .{});
+        try t.expectEqual(@as(usize, 0), (try parseInstalledProjectMembers(a, exhausted, kind, true)).len);
+        const mixed = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, [_][]const u8{ first, drop, minus_last, bang, last }, .{}), .{});
+        const survivor = try parseInstalledProjectMembers(a, mixed, kind, true);
+        try t.expectEqual(@as(usize, 1), survivor.len);
+        try t.expectEqualStrings(first, survivor[0]);
+
+        const refusals = [_]struct { items: []const []const u8, failure: anyerror }{
+            .{ .items = &.{bang}, .failure = invalid },
+            .{ .items = &.{ drop, unmatched }, .failure = invalid },
+            .{ .items = &.{ drop, basename }, .failure = invalid_path },
+            .{ .items = &.{ drop, alias }, .failure = invalid_path },
+            .{ .items = &.{ drop, unsafe }, .failure = invalid_path },
+            .{ .items = &.{ drop, wildcard }, .failure = invalid_path },
+            .{ .items = &.{ drop, parent }, .failure = invalid_path },
+            .{ .items = &.{ drop, bang, plus }, .failure = invalid_path },
+            .{ .items = &.{ drop, bang, bang }, .failure = duplicate },
+            .{ .items = &.{ drop, bang, minus }, .failure = duplicate },
+            .{ .items = &.{ drop, minus, bang }, .failure = duplicate },
+        };
+        for (refusals) |example| {
+            const val = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, example.items, .{}), .{});
+            try t.expectError(example.failure, parseInstalledProjectMembers(a, val, kind, true));
+        }
+    }
+    const mapped = try std.json.parseFromSliceLeaky(std.json.Value, a, "[\"skills/review/SKILL.md\",\"!skills/review/SKILL.md\",\"-skills/review\"]", .{});
+    try t.expectError(error.DuplicatePackageSkillPath, parseInstalledProjectMembers(a, mapped, .skill, true));
+    const no_parent = try std.json.parseFromSliceLeaky(std.json.Value, a, "[\"skills/review/SKILL.md\",\"!skills/review\"]", .{});
+    try t.expectError(error.InvalidPackageSkillPath, parseInstalledProjectMembers(a, no_parent, .skill, true));
 }
 
 test "held project skill exclusions match only one immediate listed marker parent" {
