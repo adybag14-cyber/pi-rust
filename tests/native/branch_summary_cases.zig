@@ -17,6 +17,46 @@ const modal = "Summarize branch? (configured callback)";
 const custom_title = "Custom summarization instructions (256 bytes max; Ctrl+C cancels)";
 const Arm = enum { plain, skip_prompt, custom_after_cancel, default_after_back, abort };
 
+// Private decoder arms exercise actual strict summary wire rejection through
+// the adapter, rather than simulating a provider error with a callback.
+const DecoderArm = enum {
+    decoder_chat_refusal,
+    decoder_chat_truncated,
+    decoder_responses_refusal,
+    decoder_responses_truncated,
+    decoder_rejected_envelope,
+
+    const chat_usage = ",\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":3},\"completion_tokens_details\":{\"reasoning_tokens\":1}}}";
+    const responses_usage = ",\"usage\":{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16,\"input_tokens_details\":{\"cached_tokens\":3},\"output_tokens_details\":{\"reasoning_tokens\":1}}}";
+
+    fn raw(self: DecoderArm) []const u8 {
+        return switch (self) {
+            .decoder_chat_refusal => "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"PRIVATE-REJECTED-BODY-chat-mixed\",\"refusal\":\"PRIVATE-REJECTED-BODY-chat-refusal\"}}]" ++ chat_usage,
+            .decoder_chat_truncated => "{\"choices\":[{\"index\":0,\"finish_reason\":\"length\",\"message\":{\"role\":\"assistant\",\"content\":\"PRIVATE-REJECTED-BODY-chat-partial\"}}]" ++ chat_usage,
+            .decoder_responses_refusal => "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"PRIVATE-REJECTED-BODY-responses-mixed\"},{\"type\":\"refusal\",\"refusal\":\"PRIVATE-REJECTED-BODY-responses-refusal\"}]}]" ++ responses_usage,
+            .decoder_responses_truncated => "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"incomplete\",\"content\":[{\"type\":\"output_text\",\"text\":\"PRIVATE-REJECTED-BODY-responses-partial\"}]}]" ++ responses_usage,
+            .decoder_rejected_envelope => "{\"error\":{\"message\":\"PRIVATE-REJECTED-BODY-envelope\"}" ++ chat_usage,
+        };
+    }
+
+    fn expectedError(self: DecoderArm) anyerror {
+        return switch (self) {
+            .decoder_chat_refusal, .decoder_responses_refusal => error.SummaryProviderRefused,
+            .decoder_chat_truncated, .decoder_responses_truncated => error.OutputTruncated,
+            .decoder_rejected_envelope => error.ProviderStopped,
+        };
+    }
+
+    fn isResponses(self: DecoderArm) bool {
+        return self == .decoder_responses_refusal or self == .decoder_responses_truncated;
+    }
+};
+
+const next_key_text = "NEXT-KEY-SETTLED-51-A";
+const decoder_not_saved = "Branch summary not saved. Navigation cancelled.";
+const RestoreArm = enum { restore_failed, restore_failed_with_cancel };
+const restore_partial = "PRIVATE-FAILED-RESTORE-PARTIAL";
+
 const Filter = pi.tui.picker.Filter;
 const FilterConfiguration = struct {
     owner: ?Filter = null,
@@ -105,6 +145,8 @@ pub const cases = .{
     .{ "test_offline_injected_tree_summary_restores_configured_filter", restoresConfiguredFilter },
     .{ "test_offline_injected_tree_summary_hidden_selection_restores_ancestor_or_last", restoresHiddenSelection },
     .{ "test_owned_tree_ctrl_b_f_pages_respect_editor_bindings", treeCtrlBFPages },
+    .{ "test_offline_injected_tree_summary_rejected_truncated_next_key", rejectedTruncatedNextKey },
+    .{ "test_offline_injected_tree_summary_restore_failure_fatal", restoreFailureFatal },
 };
 
 fn realTerminalDispatch(ctx: *Case) !void {
@@ -393,6 +435,75 @@ fn treeCtrlBFPages(ctx: *Case) !void {
     }
 }
 
+fn rejectedTruncatedNextKey(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    try ctx.write(marker_name, marker_content);
+    const binary = ctx.binary;
+    ctx.binary = ctx.runner;
+    defer ctx.binary = binary;
+    try ctx.env.put("TERM", "xterm-256color");
+
+    const stages = [_]Stage{
+        .{ .wait_for = .{ .saw = "Select branch tip" }, .keys = target_text },
+        .{ .wait_for = .{ .saw = "[1/1] all Filter: " ++ target_text }, .keys = "\r" },
+        // Submit summary selection and the next editor input in a single
+        // burst: no wait or retry can hide a consumed, duplicated or leaked key.
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\r" ++ next_key_text ++ "\r" },
+    };
+    for (std.meta.tags(DecoderArm)) |arm| {
+        const result = try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{ marker_arg, @tagName(arm) },
+            .stages = &stages,
+            .timeout_ms = 12_000,
+            .stage_timeout_ms = 5_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        try Case.contains(result.output, decoder_not_saved);
+        try Case.contains(result.output, try std.fmt.allocPrint(ctx.a, "tree-summary-host verified {s}", .{@tagName(arm)}));
+        try Case.absent(result.output, "PRIVATE-REJECTED-BODY-");
+        try Case.absent(result.output, "Branch selected");
+        try Case.absent(result.output, "Branch summary saved.");
+    }
+}
+
+fn restoreFailureFatal(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    try ctx.write(marker_name, marker_content);
+    const binary = ctx.binary;
+    ctx.binary = ctx.runner;
+    defer ctx.binary = binary;
+    try ctx.env.put("TERM", "xterm-256color");
+
+    const stages = [_]Stage{
+        .{ .wait_for = .{ .saw = "Select branch tip" }, .keys = target_text },
+        .{ .wait_for = .{ .saw = "[1/1] all Filter: " ++ target_text }, .keys = "\r" },
+        // Same queued next editor input as the normal refusal control;
+        // fatal restoration loss must not allow entry into another editor.
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\r" ++ next_key_text ++ "\r" },
+    };
+    for (std.meta.tags(RestoreArm)) |arm| {
+        const result = try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{ marker_arg, @tagName(arm) },
+            .stages = &stages,
+            .timeout_ms = 12_000,
+            .stage_timeout_ms = 5_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        try Case.contains(result.output, try std.fmt.allocPrint(ctx.a, "tree-summary-host verified {s}", .{@tagName(arm)}));
+        try Case.absent(result.output, restore_partial);
+        try Case.absent(result.output, decoder_not_saved);
+        try Case.absent(result.output, "Branch summarization cancelled.");
+        try Case.absent(result.output, "Branch selected");
+        try Case.absent(result.output, "Branch summary saved.");
+    }
+}
+
 const SlashContext = pi.coding_agent.slash.SlashContext;
 const Provider = @typeInfo(@FieldType(SlashContext, "branch_summary_provider")).optional.child;
 const Request = @typeInfo(@typeInfo(@FieldType(Provider, "summarize")).pointer.child).@"fn".params[1].type.?;
@@ -400,6 +511,13 @@ const Request = @typeInfo(@typeInfo(@FieldType(Provider, "summarize")).pointer.c
 const OfflineFixture = struct {
     arm: Arm,
     calls: usize = 0,
+    restore_arm: ?RestoreArm = null,
+    stopped: bool = false,
+
+    fn cancelled(raw: ?*anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        return self.stopped;
+    }
 
     fn summarize(raw: ?*anyopaque, request: Request, output: []u8) !usize {
         const self: *@This() = @ptrCast(@alignCast(raw.?));
@@ -413,8 +531,98 @@ const OfflineFixture = struct {
         try std.testing.expectEqualStrings("assistant", request.rows[1].role);
         try std.testing.expectEqualStrings("outgoing-visible-answer", request.rows[1].text);
         if (self.arm == .abort) return error.Aborted;
+        if (self.restore_arm) |restore| {
+            // Inject restoration failure at the summary boundary, without
+            // risking a real terminal or any live provider. Even a partial
+            // output and simultaneous cancellation must not make it benign.
+            try std.testing.expect(output.len >= restore_partial.len);
+            @memcpy(output[0..restore_partial.len], restore_partial);
+            self.stopped = restore == .restore_failed_with_cancel;
+            return error.TerminalRestoreFailed;
+        }
         @memcpy(output[0..callback_text.len], callback_text);
         return callback_text.len;
+    }
+};
+
+const OfflineDecodedFixture = struct {
+    arm: DecoderArm,
+    decoder: pi.fixture_summary_decoder = .{},
+    calls: usize = 0,
+    stream_calls: usize = 0,
+    observed_error: ?anyerror = null,
+
+    fn client(self: *@This()) pi.ai.ModelClient {
+        return .{ .ptr = self, .completeFn = complete, .streamFn = stream };
+    }
+
+    fn stream(ctx: *anyopaque, _: std.mem.Allocator, _: []const pi.ai.ChatMessage, _: []const u8, _: pi.ai.sse.Sink) anyerror!pi.ai.ModelResponse {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.stream_calls += 1;
+        return error.UnexpectedFixtureStream;
+    }
+
+    fn complete(ctx: *anyopaque, a: std.mem.Allocator, messages: []const pi.ai.ChatMessage, tools: []const u8) !pi.ai.ModelResponse {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const t = std.testing;
+        self.calls += 1;
+        try t.expectEqual(@as(usize, 1), self.calls);
+        try t.expectEqualStrings("[]", tools);
+        try t.expectEqual(@as(usize, 2), messages.len);
+        try t.expectEqualStrings("system", messages[0].role);
+        try t.expectEqualStrings("user", messages[1].role);
+        for (messages) |message| {
+            try t.expectEqual(@as(usize, 0), message.images.len);
+            try t.expect(message.tool_call_id == null and message.tool_name == null and message.continuation == null and message.tool_calls_json == null and !message.is_error);
+        }
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, messages[1].content, .{});
+        defer parsed.deinit();
+        const object = parsed.value.object;
+        try t.expectEqual(@as(usize, 5), object.count());
+        try t.expectEqualStrings("pi-zig-summary-v1", object.get("schema").?.string);
+        try t.expectEqualStrings("branch", object.get("purpose").?.string);
+        try t.expectEqualStrings("", object.get("customInstructions").?.string);
+        const cap = object.get("maxSummaryBytes").?.integer;
+        try t.expect(cap > 0 and cap <= 64 * 1024);
+        const rows = object.get("rows").?.array.items;
+        try t.expectEqual(@as(usize, 2), rows.len);
+        const expected = [_][2][]const u8{
+            .{ "user", "outgoing-visible-question" },
+            .{ "assistant", "outgoing-visible-answer" },
+        };
+        for (rows, expected) |row, record| {
+            try t.expectEqual(@as(usize, 2), row.object.count());
+            try t.expectEqualStrings(record[0], row.object.get("role").?.string);
+            try t.expectEqualStrings(record[1], row.object.get("text").?.string);
+        }
+        // Actually parse and inspect a fictional provider body, not an
+        // invented completion error. Unexpected success flows to the real
+        // transaction and will fail the host's unchanged-state assertions.
+        return self.decoder.decode(a, if (self.arm.isResponses()) .responses else .chat, self.arm.raw()) catch |err| {
+            self.observed_error = err;
+            return err;
+        };
+    }
+
+    fn verify(self: *const @This(), adapter: *const pi.fixture_summary_adapter) !void {
+        const t = std.testing;
+        try t.expectEqual(@as(usize, 1), self.calls);
+        try t.expectEqual(@as(usize, 0), self.stream_calls);
+        try t.expect(self.decoder.used);
+        try t.expectEqual(self.arm.expectedError(), self.observed_error orelse return error.ExpectedFixtureDecoderError);
+        try t.expect(adapter.observation() == .client_invoked_response_unknown);
+        if (self.arm == .decoder_rejected_envelope) {
+            try t.expect(self.decoder.observed == .unvalidated_response);
+        } else {
+            try t.expect(self.decoder.observed == .validated_envelope);
+            const usage = self.decoder.observed.validated_envelope orelse return error.ExpectedFixtureUsage;
+            try t.expectEqual(@as(u64, 9), usage.input);
+            try t.expectEqual(@as(u64, 4), usage.output);
+            try t.expectEqual(@as(u64, 3), usage.cacheRead);
+            try t.expectEqual(@as(u64, 16), usage.totalTokens);
+            try t.expectEqual(@as(?u64, 1), usage.reasoning);
+            try t.expect(usage.cost == null);
+        }
     }
 };
 
@@ -428,6 +636,8 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     const io = init.io;
     const a = init.arena.allocator();
     const gpa = init.gpa;
+    const restore_arm = std.meta.stringToEnum(RestoreArm, raw[9]);
+    const decoder_arm = std.meta.stringToEnum(DecoderArm, raw[9]);
     const hidden_arm = std.meta.stringToEnum(HiddenArm, raw[9]);
     const configured: ?FilterConfiguration = if (hidden_arm) |hidden_case|
         hidden_case.configuration()
@@ -436,7 +646,7 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     else
         null;
     const arm: Arm = std.meta.stringToEnum(Arm, raw[9]) orelse
-        if (hidden_arm) |hidden_case| (if (hidden_case.aborts()) .abort else .plain) else if (configured) |filter|
+        if (restore_arm != null) .default_after_back else if (decoder_arm != null) .plain else if (hidden_arm) |hidden_case| (if (hidden_case.aborts()) .abort else .plain) else if (configured) |filter|
             (if (filter.abort) .abort else .default_after_back)
         else
             return error.InvalidTreeSummaryFixture;
@@ -532,7 +742,9 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
         .model_display = &model,
         .model_display_owned = &model_owned,
     };
-    var fixture: OfflineFixture = .{ .arm = arm };
+    var fixture: OfflineFixture = .{ .arm = arm, .restore_arm = restore_arm };
+    var decoded_fixture: OfflineDecodedFixture = .{ .arm = decoder_arm orelse .decoder_chat_refusal };
+    var adapter: pi.fixture_summary_adapter = .{ .allocator = gpa, .client = decoded_fixture.client() };
     const ctx: SlashContext = .{
         .gpa = gpa,
         .io = io,
@@ -549,22 +761,70 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
         .local_presentation = if (configured != null) &presentation else null,
         .local_fullscreen = true,
         .local_transcript_viewport = true,
-        .branch_summary_provider = .{ .context = &fixture, .summarize = OfflineFixture.summarize },
+        .branch_summary_provider = if (decoder_arm != null) adapter.provider() else .{
+            .context = &fixture,
+            .summarize = OfflineFixture.summarize,
+            .cancelled = if (restore_arm != null) OfflineFixture.cancelled else null,
+        },
     };
     var bytes: [8192]u8 = undefined;
     var stdin: Io.File.Reader = .init(.stdin(), io, &bytes);
     var console_buf: [4096]u8 = undefined;
     var console = pi.tui.input.consoleReader(&console_buf);
     const reader = if (console) |*wide| wide else &stdin.interface;
-    const result = selected_result: {
+    var editor_restarts: usize = 0;
+    const outcome = selected_result: {
         try pi.tui.render.writeAll(io, pi.tui.input.enable_paste);
         defer pi.tui.render.writeAll(io, pi.tui.input.disable_paste) catch {};
         try pi.tui.render.writeAll(io, "\x1b[?1049h\x1b[H");
         defer pi.tui.render.writeAll(io, "\x1b[?1049l") catch {};
-        break :selected_result try pi.coding_agent.pickers.dispatch(ctx, reader, "/tree");
+        const selection = pi.coding_agent.pickers.dispatch(ctx, reader, "/tree") catch |err|
+            break :selected_result @as(anyerror!pi.coding_agent.pickers.Result, err);
+        if (decoder_arm != null or restore_arm != null) {
+            editor_restarts += 1;
+            // A rejected generation must not supply a switched/literal
+            // branch draft. Hand the very same terminal reader back to the
+            // ordinary editor, as the owner would on the next prompt.
+            try std.testing.expect(selection == .handled);
+            var history: pi.tui.editor.History = .{};
+            defer history.clear(gpa);
+            const next = try pi.tui.input.readInteractive(reader, gpa, io, true, &history, &.{}, .{});
+            defer gpa.free(next.text);
+            try std.testing.expectEqualStrings(next_key_text, next.text);
+            try std.testing.expect(!next.literal and next.intent == .submit and !next.unconfirmed_plain_submission);
+            try std.testing.expectEqual(@as(usize, 1), history.len);
+            try std.testing.expectEqualStrings(next_key_text, history.entries[0]);
+        }
+        break :selected_result @as(anyerror!pi.coding_agent.pickers.Result, selection);
     };
     const t = std.testing;
-    if (hidden_arm) |hidden_case| {
+    // A fatal arm has no successful picker result. The ordinary branches
+    // below only inspect the result after resolving their error union.
+    const result: pi.coding_agent.pickers.Result = if (restore_arm == null) try outcome else .skip;
+    if (restore_arm) |restore| {
+        // The shipped main's existing fatal picker-error switch exits on
+        // this exact error instead of continuing into the editor. Assert
+        // the dispatch boundary, including the concurrent cancel signal.
+        try t.expectError(error.TerminalRestoreFailed, outcome);
+        try t.expectEqual(@as(usize, 0), editor_restarts);
+        try t.expectEqual(@as(usize, 1), fixture.calls);
+        try t.expectEqual(restore == .restore_failed_with_cancel, fixture.stopped);
+        try t.expectEqual(@as(usize, 0), decoded_fixture.calls);
+        try t.expectEqual(@as(usize, 0), decoded_fixture.stream_calls);
+        try t.expectEqualStrings(tip_copy, store.session.lastEntryId().?);
+        try t.expectEqual(count, store.session.entries.items.len);
+        const after = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+        try t.expectEqualStrings(before, after);
+    } else if (decoder_arm != null) {
+        try t.expectEqual(@as(usize, 1), editor_restarts);
+        try decoded_fixture.verify(&adapter);
+        try t.expectEqual(@as(usize, 0), fixture.calls);
+        try t.expect(result == .handled);
+        try t.expectEqualStrings(tip_copy, store.session.lastEntryId().?);
+        try t.expectEqual(count, store.session.entries.items.len);
+        const after = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+        try t.expectEqualStrings(before, after);
+    } else if (hidden_arm) |hidden_case| {
         try t.expectEqual(@as(usize, if (hidden_case.aborts()) 1 else 0), fixture.calls);
         try t.expectEqual(count, store.session.entries.items.len);
         if (!hidden_case.confirms()) {

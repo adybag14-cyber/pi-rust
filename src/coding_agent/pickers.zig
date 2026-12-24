@@ -1543,6 +1543,9 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
                             var config = configured_summary;
                             config.options.custom_instructions = instructions;
                             const navigated = selectGeneratedTree(store, ctx.io, ctx.gpa, ctx.sess, chosen_entry, config) catch |err| switch (err) {
+                                // Lost terminal ownership is fatal, not a
+                                // recoverable provider refusal or abort.
+                                error.TerminalRestoreFailed => return err,
                                 error.Aborted => {
                                     try render.printLine(ctx.io, "Branch summarization cancelled.");
                                     continue;

@@ -38,6 +38,9 @@ pub const Provider = struct {
         // Initialize the bounded output before admitting untrusted length.
         @memset(output, 0);
         const n = self.summarize(self.context, request, output) catch |err| {
+            // A failed terminal restoration must not be hidden by a
+            // cancellation signal from the same attempted request.
+            if (err == error.TerminalRestoreFailed) return err;
             try self.checkCancelled();
             return err;
         };
@@ -57,4 +60,31 @@ fn charge(left: *usize, text: []const u8) !void {
     if (text.len > left.*) return error.SummaryLimit;
     if (!validText(text)) return error.InvalidSummaryInput;
     left.* -= text.len;
+}
+
+test "summary terminal restoration failure survives cancellation without remapping other callback errors" {
+    const t = std.testing;
+    const Witness = struct {
+        stopped: bool = false,
+        restoration_failed: bool,
+
+        fn check(ctx: ?*anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            return self.stopped;
+        }
+
+        fn generate(ctx: ?*anyopaque, _: Request, _: []u8) !usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.stopped = true;
+            return if (self.restoration_failed) error.TerminalRestoreFailed else error.FictionalSummaryFailure;
+        }
+    };
+    for ([_]bool{ false, true }) |restoration_failed| {
+        var witness: Witness = .{ .restoration_failed = restoration_failed };
+        const provider: Provider = .{ .context = &witness, .summarize = Witness.generate, .cancelled = Witness.check };
+        const request: Request = .{ .purpose = .compaction, .rows = &.{.{ .role = "user", .text = "fictional" }}, .custom_instructions = "" };
+        var output: [32]u8 = undefined;
+        try t.expectError(if (restoration_failed) error.TerminalRestoreFailed else error.Aborted, provider.generate(request, &output));
+        try t.expect(witness.stopped);
+    }
 }

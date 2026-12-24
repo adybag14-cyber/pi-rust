@@ -2,6 +2,7 @@ const std = @import("std");
 const ai = @import("../ai/root.zig");
 const summary = @import("summary_provider.zig");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 
 // An isolated adapter contract for an explicitly supplied, borrowed client.
 // No runtime mode imports this module, and no live client is constructed here.
@@ -16,6 +17,45 @@ const wire_schema = "pi-zig-summary-v1";
 pub const Cancellation = struct {
     context: ?*anyopaque = null,
     check: *const fn (?*anyopaque) bool,
+};
+
+/// Optional caller-owned foreground monitor. Only the submitting thread
+/// enters, polls, and restores it; the model worker never reads input.
+pub const ManualMonitor = struct {
+    context: *anyopaque,
+    enter: *const fn (*anyopaque, Io) bool,
+    poll: *const fn (*anyopaque) anyerror!bool,
+    leave: *const fn (*anyopaque) anyerror!void,
+};
+
+/// Explicitly opted-in host driver for one manual summary request. The host
+/// supplies a borrowed IO, client and cancellation signal; this never creates
+/// a live client, drains drafts, starts a prompt, or cancels a Store operation.
+/// The submitting owner keeps its adapter and borrowed client alive until the
+/// inner request joins, and must supply an allocator suitable for that worker.
+pub const ManualDriver = struct {
+    io: Io,
+    monitor: ?ManualMonitor = null,
+    timeout_ms: ?usize = null,
+};
+
+// Mark the exact client entry boundary separately from the caller's attempt.
+// Cancellation before the worker takes this admission keeps not_invoked.
+const Admission = enum(u8) { ready, invoked, stopped };
+
+const ManualRequest = struct {
+    io: Io,
+    allocator: Allocator,
+    client: ai.ModelClient,
+    messages: []const ai.ChatMessage,
+    completed: Io.Event = .unset,
+    admission: std.atomic.Value(Admission) = .init(.ready),
+
+    fn perform(self: *ManualRequest) anyerror!ai.ModelResponse {
+        defer self.completed.set(self.io);
+        if (self.admission.cmpxchgStrong(.ready, .invoked, .acq_rel, .acquire) != null) return error.Aborted;
+        return self.client.complete(self.allocator, self.messages, "[]");
+    }
 };
 
 /// Separate per-attempt observation, not a billing or persistence receipt.
@@ -35,6 +75,8 @@ pub const Adapter = struct {
     allocator: Allocator,
     client: ai.ModelClient,
     cancellation: ?Cancellation = null,
+    manual_driver: ?ManualDriver = null,
+    manual_cancelled: bool = false,
     entered: bool = false,
     observed: Observation = .not_invoked,
 
@@ -50,11 +92,111 @@ pub const Adapter = struct {
 
     fn cancelled(ctx: ?*anyopaque) bool {
         const self: *const Adapter = @ptrCast(@alignCast(ctx.?));
+        if (self.manual_cancelled) return true;
         return if (self.cancellation) |signal| signal.check(signal.context) else false;
     }
 
     fn checkCancelled(self: *const Adapter) !void {
+        if (self.manual_cancelled) return error.Aborted;
         if (self.cancellation) |signal| if (signal.check(signal.context)) return error.Aborted;
+    }
+
+    fn observeResponse(self: *Adapter, response: ai.ModelResponse) void {
+        self.observed = .{ .response_observed = .{ .usage = response.usage, .image_output_split = response.image_output_split } };
+    }
+
+    fn observeNoResponse(self: *Adapter, request: *const ManualRequest) void {
+        if (request.admission.load(.acquire) == .invoked) self.observed = .client_invoked_response_unknown;
+    }
+
+    fn pollManual(self: *Adapter, monitor: ?ManualMonitor) !void {
+        self.checkCancelled() catch {
+            self.manual_cancelled = true;
+            return error.Aborted;
+        };
+        if (monitor) |driver| if (try driver.poll(driver.context)) {
+            self.manual_cancelled = true;
+            return error.Aborted;
+        };
+    }
+
+    fn requestTick(io: Io, until: Io.Timeout) Io.Timeout {
+        const quantum = Io.Duration.fromMilliseconds(50);
+        if (until.toDurationFromNow(io)) |left| {
+            if (left.raw.toNanoseconds() <= quantum.toNanoseconds()) return until;
+        }
+        return .{ .duration = .{ .raw = quantum, .clock = .awake } };
+    }
+
+    fn dispatchManual(self: *Adapter, driver: ManualDriver, messages: []const ai.ChatMessage, timeout: Io.Timeout) !ai.ModelResponse {
+        const io = driver.io;
+        try self.pollManual(driver.monitor);
+        const until = timeout.toDeadline(io);
+        var request: ManualRequest = .{ .io = io, .allocator = self.allocator, .client = self.client, .messages = messages };
+        var future = try io.concurrent(ManualRequest.perform, .{&request});
+        var joined = false;
+        // Only this owner ever calls await or cancel on this future. Borrowed
+        // messages/client and the request event remain alive until it joins.
+        defer if (!joined) {
+            const protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(protection);
+            _ = request.admission.cmpxchgStrong(.ready, .stopped, .acq_rel, .acquire);
+            if (future.cancel(io)) |response| {
+                // Cancel can race a winning response. Retain its numeric
+                // observation before freeing text/tools and refusing output.
+                self.observeResponse(response);
+                var rejected = response;
+                rejected.deinit(self.allocator);
+            } else |_| self.observeNoResponse(&request);
+        };
+        while (true) {
+            try self.pollManual(driver.monitor);
+            if (request.completed.isSet()) {
+                joined = true;
+                const response = future.await(io) catch |err| {
+                    self.observeNoResponse(&request);
+                    return err;
+                };
+                self.observeResponse(response);
+                return response;
+            }
+            if (until == .deadline and until.deadline.durationFromNow(io).raw.toNanoseconds() <= 0) return error.ProviderTimeout;
+            request.completed.waitTimeout(io, requestTick(io, until)) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => {
+                    self.manual_cancelled = true;
+                    return error.Aborted;
+                },
+            };
+        }
+    }
+
+    fn manualComplete(self: *Adapter, driver: ManualDriver, messages: []const ai.ChatMessage) !ai.ModelResponse {
+        const timeout: Io.Timeout = if (driver.timeout_ms) |ms| blk: {
+            if (ms == 0 or ms > 3_600_000) return error.InvalidRequestTimeout;
+            break :blk .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(@intCast(ms)) } };
+        } else .none;
+        try self.checkCancelled();
+        if (driver.monitor) |monitor| {
+            if (!monitor.enter(monitor.context, driver.io)) return error.SummaryMonitorUnavailable;
+        }
+        const outcome = self.dispatchManual(driver, messages, timeout);
+        // The inner request has joined on every return path. Restore on the
+        // owner even on cancellation, failed spawn, timeout or poll error.
+        if (driver.monitor) |monitor| {
+            const protection = driver.io.swapCancelProtection(.blocked);
+            defer _ = driver.io.swapCancelProtection(protection);
+            monitor.leave(monitor.context) catch {
+                if (outcome) |response| {
+                    // The numeric observation was saved at join, unaffected
+                    // by inability to safely resume terminal interaction.
+                    var rejected = response;
+                    rejected.deinit(self.allocator);
+                } else |_| {}
+                return error.TerminalRestoreFailed;
+            };
+        }
+        return outcome;
     }
 
     fn summarize(ctx: ?*anyopaque, request: summary.Request, output: []u8) !usize {
@@ -82,13 +224,15 @@ pub const Adapter = struct {
             .{ .role = "user", .content = writer.buffered() },
         };
         try self.checkCancelled();
-        self.observed = .client_invoked_response_unknown;
-        var response = self.client.complete(self.allocator, &messages, "[]") catch |err| {
-            try self.checkCancelled();
-            return err;
+        var response = if (self.manual_driver) |driver| try self.manualComplete(driver, &messages) else completed: {
+            self.observed = .client_invoked_response_unknown;
+            break :completed self.client.complete(self.allocator, &messages, "[]") catch |err| {
+                try self.checkCancelled();
+                return err;
+            };
         };
         defer response.deinit(self.allocator);
-        self.observed = .{ .response_observed = .{ .usage = response.usage, .image_output_split = response.image_output_split } };
+        if (self.manual_driver == null) self.observeResponse(response);
         try self.checkCancelled();
         if (response.tool_calls.len != 0 or response.image_output_split != null or
             (if (response.usage) |usage| (usage.imageOutput orelse 0) != 0 else false)) return error.NonTextSummaryResponse;
@@ -207,6 +351,322 @@ fn expectUsage(observed: Observation) !void {
     try t.expect(observed == .response_observed);
     try t.expect(std.meta.eql(Fictional.reported_usage, observed.response_observed.usage.?));
     try t.expect(observed.response_observed.image_output_split == null);
+}
+
+const ManualFictional = struct {
+    const Mode = enum { waiting_failure, waiting_usage, waiting_zero, waiting_missing, waiting_image, immediate_usage, immediate_failure };
+    io: Io,
+    mode: Mode,
+    blocked: Io.Event = .unset,
+    calls: std.atomic.Value(usize) = .init(0),
+    exits: std.atomic.Value(usize) = .init(0),
+    cancel_seen: std.atomic.Value(bool) = .init(false),
+
+    fn waiting(self: *const ManualFictional) bool {
+        // Require a genuine wait on the test-owned unset event, not simply
+        // a fictional cancellation flag set after completing a response.
+        return @atomicLoad(Io.Event, &self.blocked, .acquire) == .waiting;
+    }
+
+    fn cancelWhenWaiting(ctx: ?*anyopaque) bool {
+        const self: *const ManualFictional = @ptrCast(@alignCast(ctx.?));
+        return self.waiting();
+    }
+
+    fn client(self: *ManualFictional) ai.ModelClient {
+        return .{ .ptr = self, .completeFn = complete };
+    }
+
+    fn complete(ctx: *anyopaque, a: Allocator, messages: []const ai.ChatMessage, tools: []const u8) !ai.ModelResponse {
+        const self: *ManualFictional = @ptrCast(@alignCast(ctx));
+        const t = std.testing;
+        _ = self.calls.fetchAdd(1, .release);
+        defer _ = self.exits.fetchAdd(1, .release);
+        try t.expectEqual(@as(usize, 2), messages.len);
+        try t.expectEqualStrings(system_instruction, messages[0].content);
+        try t.expectEqualStrings("user", messages[1].role);
+        try t.expectEqualStrings("[]", tools);
+        if (self.mode == .immediate_failure) return error.FictionalClientFailure;
+        if (self.mode != .immediate_usage) {
+            self.blocked.wait(self.io) catch |err| {
+                if (err != error.Canceled) return err;
+                self.cancel_seen.store(true, .release);
+                if (self.mode == .waiting_failure) return err;
+                return self.response(a);
+            };
+            return error.UnexpectedFictionalWake;
+        }
+        return self.response(a);
+    }
+
+    fn response(self: *const ManualFictional, a: Allocator) !ai.ModelResponse {
+        var usage = Fictional.reported_usage;
+        if (self.mode == .waiting_image) usage.imageOutput = 2;
+        const content = try a.dupe(u8, Fictional.text);
+        errdefer a.free(content);
+        return .{
+            .content = content,
+            .tool_calls = try a.alloc(ai.ToolCall, 0),
+            .usage = switch (self.mode) {
+                .waiting_zero => ai.Usage{},
+                .waiting_missing => null,
+                else => usage,
+            },
+            .image_output_split = if (self.mode == .waiting_image) .{ .non_image_tokens = 5, .image_tokens = 2 } else null,
+        };
+    }
+};
+
+const ManualMonitorWitness = struct {
+    client: *ManualFictional,
+    entry_ok: bool = true,
+    cancel_now: bool = false,
+    cancel_waiting: bool = false,
+    fail_waiting: bool = false,
+    restore_fails: bool = false,
+    entries: usize = 0,
+    polls: usize = 0,
+    leaves: usize = 0,
+    left_after_join: bool = false,
+
+    fn monitor(self: *ManualMonitorWitness) ManualMonitor {
+        return .{ .context = self, .enter = enter, .poll = poll, .leave = leave };
+    }
+
+    fn enter(ctx: *anyopaque, _: Io) bool {
+        const self: *ManualMonitorWitness = @ptrCast(@alignCast(ctx));
+        self.entries += 1;
+        return self.entry_ok;
+    }
+
+    fn poll(ctx: *anyopaque) !bool {
+        const self: *ManualMonitorWitness = @ptrCast(@alignCast(ctx));
+        self.polls += 1;
+        if (self.fail_waiting and self.client.waiting()) return error.FictionalMonitorFailure;
+        return self.cancel_now or (self.cancel_waiting and self.client.waiting());
+    }
+
+    fn leave(ctx: *anyopaque) !void {
+        const self: *ManualMonitorWitness = @ptrCast(@alignCast(ctx));
+        self.leaves += 1;
+        self.left_after_join = self.client.calls.load(.acquire) == self.client.exits.load(.acquire);
+        if (self.restore_fails) return error.FictionalMonitorRestoreFailure;
+    }
+};
+
+const manual_fixture_request: summary.Request = .{
+    .purpose = .compaction,
+    .rows = &.{.{ .role = "user", .text = "fictional manual request" }},
+    .custom_instructions = "fictional local review",
+};
+
+test "manual summary driver returns a normal joined response without changing its text or usage" {
+    const t = std.testing;
+    var fake: ManualFictional = .{ .io = t.io, .mode = .immediate_usage };
+    var monitor: ManualMonitorWitness = .{ .client = &fake };
+    var adapter: Adapter = .{ .allocator = t.allocator, .client = fake.client(), .manual_driver = .{ .io = t.io, .monitor = monitor.monitor(), .timeout_ms = 5000 } };
+    var output: [64]u8 = undefined;
+    try t.expectEqualStrings(Fictional.text, try adapter.provider().generate(manual_fixture_request, &output));
+    try expectUsage(adapter.observation());
+    try t.expectEqual(@as(usize, 1), fake.calls.load(.acquire));
+    try t.expectEqual(@as(usize, 1), fake.exits.load(.acquire));
+    try t.expect(!fake.cancel_seen.load(.acquire));
+    try t.expectEqual(@as(usize, 1), monitor.entries);
+    try t.expectEqual(@as(usize, 1), monitor.leaves);
+    try t.expect(monitor.left_after_join);
+}
+
+test "manual summary driver cancels an actually waiting request without changing queued drafts" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const inbox = @import("inbox.zig");
+    var queue: inbox.Inbox = .{ .gpa = a, .io = io };
+    defer queue.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    var image: ai.images.Builder = .{};
+    try image.add(scratch.allocator(), "GIF89a0000");
+    const picture = image.items.items[0];
+    queue.begin(37);
+    defer queue.finish();
+    queue.setMode(.steer, .all);
+    queue.setMode(.followUp, .all);
+    try queue.push(.steer, "fictional earlier draft", true);
+    try queue.pushInput(.steer, "fictional caption", image.items.items, true);
+    try queue.push(.followUp, "fictional following draft", true);
+    try queue.pushInput(.followUp, "", image.items.items, true);
+    const before = queue.inspect(null).?;
+    const before_bytes = queue.bytes;
+    const drafts = try queue.snapshot(scratch.allocator(), false);
+
+    var fake: ManualFictional = .{ .io = io, .mode = .waiting_failure };
+    var adapter: Adapter = .{
+        .allocator = a,
+        .client = fake.client(),
+        .cancellation = .{ .context = &fake, .check = ManualFictional.cancelWhenWaiting },
+        .manual_driver = .{ .io = io, .timeout_ms = 5000 },
+    };
+    var output: [64]u8 = undefined;
+    try t.expectError(error.Aborted, adapter.provider().generate(manual_fixture_request, &output));
+    try t.expect(fake.cancel_seen.load(.acquire));
+    try t.expectEqual(@as(usize, 1), fake.calls.load(.acquire));
+    try t.expectEqual(@as(usize, 1), fake.exits.load(.acquire));
+    try t.expect(adapter.observation() == .client_invoked_response_unknown);
+    for (output) |byte| try t.expectEqual(@as(u8, 0), byte);
+
+    try t.expect(queue.busy() and !queue.aborted());
+    try t.expectEqualDeep(before, queue.inspect(null).?);
+    try t.expectEqual(before_bytes, queue.bytes);
+    try t.expectEqual(@as(usize, 37), queue.message_count.load(.acquire));
+    const unchanged = try queue.snapshot(scratch.allocator(), false);
+    try t.expectEqualDeep(drafts, unchanged);
+    // Claim only our fictional test drafts after proving their preservation.
+    const steering = (try queue.pop(false)).?;
+    defer steering.deinit();
+    const follow = (try queue.pop(true)).?;
+    defer follow.deinit();
+    try t.expectEqual(@as(usize, 2), steering.items.len);
+    try t.expectEqual(@as(usize, 2), follow.items.len);
+    try t.expectEqualStrings("fictional earlier draft", steering.items[0].text);
+    try t.expectEqualStrings("fictional caption", steering.items[1].text);
+    try t.expectEqualStrings("fictional following draft", follow.items[0].text);
+    try t.expectEqualStrings("", follow.items[1].text);
+    try t.expectEqual(@as(usize, 0), steering.items[0].images.len);
+    try t.expectEqual(@as(usize, 0), follow.items[0].images.len);
+    for ([_]inbox.Pending{ steering.items[1], follow.items[1] }) |draft| {
+        try t.expectEqual(@as(usize, 1), draft.images.len);
+        try t.expectEqual(picture.format, draft.images[0].format);
+        try t.expectEqualStrings(picture.data, draft.images[0].data);
+    }
+}
+
+test "manual summary driver retains an actual cancel-race response before freeing it including zero and missing usage" {
+    const t = std.testing;
+    for ([_]ManualFictional.Mode{ .waiting_usage, .waiting_zero, .waiting_missing, .waiting_image }) |mode| {
+        var fake: ManualFictional = .{ .io = t.io, .mode = mode };
+        var monitor: ManualMonitorWitness = .{ .client = &fake, .cancel_waiting = true };
+        var adapter: Adapter = .{ .allocator = t.allocator, .client = fake.client(), .manual_driver = .{ .io = t.io, .monitor = monitor.monitor(), .timeout_ms = 5000 } };
+        var output: [64]u8 = undefined;
+        try t.expectError(error.Aborted, adapter.provider().generate(manual_fixture_request, &output));
+        try t.expect(fake.cancel_seen.load(.acquire));
+        try t.expectEqual(@as(usize, 1), fake.calls.load(.acquire));
+        try t.expectEqual(@as(usize, 1), fake.exits.load(.acquire));
+        try t.expectEqual(@as(usize, 1), monitor.entries);
+        try t.expectEqual(@as(usize, 1), monitor.leaves);
+        try t.expect(monitor.left_after_join);
+        const observation = adapter.observation();
+        try t.expect(observation == .response_observed);
+        switch (mode) {
+            .waiting_zero => try t.expect(std.meta.eql(ai.Usage{}, observation.response_observed.usage.?)),
+            .waiting_missing => try t.expect(observation.response_observed.usage == null),
+            .waiting_image => {
+                var expected = Fictional.reported_usage;
+                expected.imageOutput = 2;
+                try t.expect(std.meta.eql(expected, observation.response_observed.usage.?));
+                try t.expectEqual(@as(u64, 2), observation.response_observed.image_output_split.?.image_tokens);
+            },
+            .waiting_usage => try expectUsage(observation),
+            else => unreachable,
+        }
+        for (output) |byte| try t.expectEqual(@as(u8, 0), byte);
+    }
+}
+
+test "manual summary driver times out an actual waiting client and restores after the exact join" {
+    const t = std.testing;
+    for ([_]ManualFictional.Mode{ .waiting_failure, .waiting_usage }) |mode| {
+        var fake: ManualFictional = .{ .io = t.io, .mode = mode };
+        var monitor: ManualMonitorWitness = .{ .client = &fake };
+        var adapter: Adapter = .{ .allocator = t.allocator, .client = fake.client(), .manual_driver = .{ .io = t.io, .monitor = monitor.monitor(), .timeout_ms = 1500 } };
+        var output: [64]u8 = undefined;
+        try t.expectError(error.ProviderTimeout, adapter.provider().generate(manual_fixture_request, &output));
+        try t.expect(fake.cancel_seen.load(.acquire));
+        try t.expectEqual(@as(usize, 1), fake.calls.load(.acquire));
+        try t.expectEqual(@as(usize, 1), fake.exits.load(.acquire));
+        try t.expectEqual(@as(usize, 1), monitor.entries);
+        try t.expectEqual(@as(usize, 1), monitor.leaves);
+        try t.expect(monitor.left_after_join);
+        if (mode == .waiting_usage) try expectUsage(adapter.observation()) else try t.expect(adapter.observation() == .client_invoked_response_unknown);
+    }
+}
+
+test "manual summary driver refuses failed monitor entry and predispatch cancellation and restores on failure" {
+    const t = std.testing;
+    const Scenario = struct {
+        mode: ManualFictional.Mode,
+        entry_ok: bool = true,
+        cancel_now: bool = false,
+        fail_waiting: bool = false,
+        cause: anyerror,
+        calls: usize,
+    };
+    for ([_]Scenario{
+        .{ .mode = .immediate_usage, .entry_ok = false, .cause = error.SummaryMonitorUnavailable, .calls = 0 },
+        .{ .mode = .waiting_failure, .cancel_now = true, .cause = error.Aborted, .calls = 0 },
+        .{ .mode = .immediate_failure, .cause = error.FictionalClientFailure, .calls = 1 },
+        .{ .mode = .waiting_usage, .fail_waiting = true, .cause = error.FictionalMonitorFailure, .calls = 1 },
+    }) |scenario| {
+        var fake: ManualFictional = .{ .io = t.io, .mode = scenario.mode };
+        var monitor: ManualMonitorWitness = .{ .client = &fake, .entry_ok = scenario.entry_ok, .cancel_now = scenario.cancel_now, .fail_waiting = scenario.fail_waiting };
+        var adapter: Adapter = .{ .allocator = t.allocator, .client = fake.client(), .manual_driver = .{ .io = t.io, .monitor = monitor.monitor(), .timeout_ms = 5000 } };
+        var output: [64]u8 = undefined;
+        try t.expectError(scenario.cause, adapter.provider().generate(manual_fixture_request, &output));
+        try t.expectEqual(scenario.calls, fake.calls.load(.acquire));
+        try t.expectEqual(scenario.calls, fake.exits.load(.acquire));
+        try t.expectEqual(@as(usize, 1), monitor.entries);
+        try t.expectEqual(@as(usize, if (scenario.entry_ok) 1 else 0), monitor.leaves);
+        if (scenario.entry_ok) try t.expect(monitor.left_after_join);
+        if (scenario.calls == 0) try t.expect(adapter.observation() == .not_invoked) else if (scenario.fail_waiting) {
+            try t.expect(fake.cancel_seen.load(.acquire));
+            try expectUsage(adapter.observation());
+        } else try t.expect(adapter.observation() == .client_invoked_response_unknown);
+    }
+}
+
+test "manual summary driver preserves observed usage and leaves in-memory compaction unchanged when canceled or restoration fails" {
+    const t = std.testing;
+    const a = t.allocator;
+    const session = @import("session.zig");
+    const compaction = @import("compaction.zig");
+    // No named archive: only a fictional in-memory store is used here.
+    var store: session.Store = .{ .session = try session.Session.init(a, "fictional-manual-summary", "."), .dir = "." };
+    defer store.deinit();
+    for (0..4) |_| {
+        const user = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional historical question", null, null);
+        _ = try store.session.append(.{ .id = "", .parent_id = user, .role = "assistant", .content = "fictional historical answer", .usage = .{ .input = 5, .output = 3 } });
+    }
+    const original = try store.session.toJsonl(a);
+    defer a.free(original);
+    const original_usage = store.session.usageTotals();
+    const original_count = store.session.entries.items.len;
+    const original_sequence = store.session.next_seq;
+    const original_dirty = store.session.dirty;
+    for ([_]struct { mode: ManualFictional.Mode, cancel: bool, restore_fails: bool, cause: anyerror }{
+        .{ .mode = .waiting_usage, .cancel = true, .restore_fails = false, .cause = error.Aborted },
+        .{ .mode = .immediate_usage, .cancel = false, .restore_fails = true, .cause = error.TerminalRestoreFailed },
+        .{ .mode = .waiting_usage, .cancel = true, .restore_fails = true, .cause = error.TerminalRestoreFailed },
+    }) |scenario| {
+        var fake: ManualFictional = .{ .io = t.io, .mode = scenario.mode };
+        var monitor: ManualMonitorWitness = .{ .client = &fake, .cancel_waiting = scenario.cancel, .restore_fails = scenario.restore_fails };
+        var adapter: Adapter = .{ .allocator = a, .client = fake.client(), .manual_driver = .{ .io = t.io, .monitor = monitor.monitor(), .timeout_ms = 5000 } };
+        try t.expectError(scenario.cause, compaction.compactGeneratedStored(&store, t.io, .{ .keep_recent = 2, .max_summary_bytes = 256 }, 42, adapter.provider()));
+        try t.expectEqual(@as(usize, 1), fake.calls.load(.acquire));
+        try t.expectEqual(@as(usize, 1), fake.exits.load(.acquire));
+        try t.expectEqual(scenario.cancel, fake.cancel_seen.load(.acquire));
+        try t.expectEqual(@as(usize, 1), monitor.entries);
+        try t.expectEqual(@as(usize, 1), monitor.leaves);
+        try t.expect(monitor.left_after_join);
+        try expectUsage(adapter.observation());
+        const unchanged = try store.session.toJsonl(a);
+        defer a.free(unchanged);
+        try t.expectEqualStrings(original, unchanged);
+        try t.expectEqual(original_count, store.session.entries.items.len);
+        try t.expectEqual(original_sequence, store.session.next_seq);
+        try t.expectEqual(original_dirty, store.session.dirty);
+        try t.expect(std.meta.eql(original_usage, store.session.usageTotals()));
+        try t.expect(store.path == null and !store.exists);
+    }
 }
 
 test "isolated summary client uses data-only messages for both purposes and observes usage once" {

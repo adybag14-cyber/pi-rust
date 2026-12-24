@@ -178,7 +178,7 @@ pub fn build(b: *std.Build) void {
     if (b.graph.host.result.os.tag == .linux) cli_native_mod.linkSystemLibrary("util", .{});
     // The in-process MCP transport case uses the public SDK, only in the host test runner.
     cli_native_mod.addImport("pi_zig", b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
+        .root_source_file = b.path("src/native_fixture_root.zig"),
         .target = b.graph.host,
         .optimize = optimize,
     }));
