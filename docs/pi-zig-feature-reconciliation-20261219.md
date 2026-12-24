@@ -306,3 +306,16 @@ The final Windows local root (28 named/36 total) and actual earlier WSL root on 
 This entry covers local supported-cycle guidance, not provider-side reasoning, broader catalogue or provider transport parity, separate SDK or TUI behavior, or new CMD-004 evidence.
 
 Reconciliation after this second append: **193 Verified / 333 Partial / 231 Missing / 14 Not applicable**, with the original 771 rows unchanged.
+
+
+### RPC-006: typed local new_session and inert parent metadata
+
+The original typed local new_session is demonstrated by [#307](https://github.com/adybag14-cyber/pi-rust/pull/307), independently accepted as 6e189d83bd9b1fff8ef8b501d2b848d668ed87a8 (tree 608230d4da242ba27c41bc22bab2258e61c2fb04). Ordinary exact zero-byte parent metadata with omitted switch policy matches omission; null, mistyped, whitespace and explicit guarded empty cases remain refused. Collision retains dirty source and bytes, and successful ordinary replacement plus first conversation persists explicit inert parent metadata without opening or sharing the referenced path.
+
+The four exact local native controls ran on both Windows and genuine Linux WSL on the historical corrected source f06f717989c89e10205e45bf2d55f8337ba34f06 (tree add8d4663e84c74040c4a9b66c0a653a73122156). The primary named raw SHA256 is B23E71C6C185689E42325AC3261312D1B7578BB22FE8DE360652EAE461CC803A Windows and 01A49EBD29C24E096CB1E0704373BCAA496D6BF0D1F5C8911C7BCDBBD2220711 WSL, each actual PASS line 5 with one selected in line 6. The current [protected CI](https://github.com/adybag14-cyber/pi-rust/actions/runs/51523249276) and [independent main](https://github.com/adybag14-cyber/pi-rust/actions/runs/51524585562) Windows/Ubuntu logged all five exact named controls and matching 581 native outcomes. Current stock roots 946/948 Windows and 947/948 Ubuntu are aggregate only.
+
+The existing pinned RPC commands round-trip test independently checks that a successful new_session response has a present Boolean cancelled:false. Its actual protected Windows/Ubuntu lines are 772/758, independent lines 756/747. The primary omitted-versus-empty fixture checks successful matching JSON data, not a separate explicit cancellation assertion in each response. Successful variants share the same response, and this existing direct check completes the original admitted criterion without a redundant fixture or new authority.
+
+This evidence remains limited to typed local new_session and inert parent metadata; it does not grade broader navigation/switch/clone/export, provider behavior or access permissions.
+
+Reconciliation after this single append: **194 Verified / 332 Partial / 231 Missing / 14 Not applicable**, with the original 771 rows unchanged.
