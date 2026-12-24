@@ -307,6 +307,8 @@ fn start(init: std.process.Init) !void {
                 if (std.ascii.endsWithIgnoreCase(path, ".jsonl")) {
                     if (cli.export_omit_hidden_custom) {
                         try coding.pi_archive.writeFileOmittingHiddenCustom(gpa, io, &archived, path, null);
+                    } else if (!selector and cli.session_leaf != null and !cli.resume_session) {
+                        try coding.pi_archive.writeNamedActiveFile(gpa, io, &archived, path);
                     } else try coding.pi_archive.writeFile(gpa, io, &archived, path);
                 } else try coding.export_html.writeFile(gpa, io, &archived, input, path);
                 break :blk path;
