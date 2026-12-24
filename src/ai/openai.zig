@@ -743,6 +743,14 @@ pub fn buildRequestBody(
 ) ![]u8 {
     return requestBody(gpa, model, messages, tools_json, false, null, .standard);
 }
+/// Pure canonical collected Chat text serialization with a finite explicit
+/// output cap. No client state, endpoint, credentials, retry or transport.
+pub fn buildCollectedTextBodyLimited(gpa: std.mem.Allocator, model: []const u8, messages: []const ai.ChatMessage, max_output: usize) ![]u8 {
+    if (max_output == 0 or max_output > 1_000_000_000) return error.InvalidSummaryOutputLimit;
+    try requireTextTranscript(messages, error.ProviderTextOnlyTranscript);
+    return requestBody(gpa, model, messages, "[]", false, max_output, .standard);
+}
+
 const ChatFlavor = enum { standard, deepseek, scoped, scoped_completion, mimo, ant_ling };
 
 fn requireTextTranscript(messages: []const ai.ChatMessage, issue: anyerror) !void {
