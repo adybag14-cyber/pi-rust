@@ -5210,7 +5210,8 @@ fn terminalClipboardCopy(ctx: *Case) !void {
             .stages = &.{
                 .{ .keys = "/tree\r" },
                 .{ .wait_for = .{ .saw = "f6 copy selected message" }, .keys = "\x1b[17~" },
-                .{ .wait_for = .{ .saw = "Clipboard request sent to this terminal." }, .keys = "/copy\r" },
+                .{ .wait_for = .{ .saw = "Clipboard request sent to this terminal." }, .keys = "\x03" },
+                .{ .wait_for = .prompt, .keys = "/copy\r" },
                 .{ .wait_for = .{ .saw = "Clipboard request sent to this terminal." }, .keys = "/quit\r" },
             },
         }));
@@ -5266,7 +5267,8 @@ fn treeCopyDistinctShortcut(ctx: *Case) !void {
             .{ .keys = "/tree\r" },
             .{ .wait_for = .{ .saw = "[2/3] all Filter:" }, .keys = "\x1b[B" },
             .{ .wait_for = .{ .saw = "[3/3] all Filter:" }, .keys = "\x1b[17~" },
-            .{ .wait_for = .{ .saw = "Clipboard request sent to this terminal." }, .keys = "/copy\r" },
+            .{ .wait_for = .{ .saw = "Clipboard request sent to this terminal." }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = "/copy\r" },
             .{ .wait_for = .{ .saw = "Clipboard request sent to this terminal." }, .keys = "/quit\r" },
         },
     }));

@@ -154,6 +154,7 @@ pub const cases = .{
     .{ "test_owned_tree_initial_focus_nearest_or_last", ownedTreeInitialFocus },
     .{ "test_owned_tree_effective_backward_query_delete", ownedTreeQueryDeletion },
     .{ "test_owned_tree_label_confirm_cancel_aliases", ownedTreeLabelAliases },
+    .{ "test_posix_owned_tree_copy_retains_query_filter_folds", ownedTreeCopyFocus },
 };
 
 fn realTerminalDispatch(ctx: *Case) !void {
@@ -984,6 +985,95 @@ fn ownedTreeLabelAliases(ctx: *Case) !void {
         try std.testing.expectEqualStrings(disabled, try ctx.read("tree-label-confirm-disabled.json"));
         try std.testing.expectEqual(before_files, (try ctx.sessionFiles()).len);
     }
+}
+
+fn capturedTreeCopy(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    const encoder = std.base64.standard.Encoder;
+    const encoded = try a.alloc(u8, encoder.calcSize(text.len));
+    _ = encoder.encode(encoded, text);
+    return std.mem.concat(a, u8, &.{ "\x1b]52;c;", encoded, "\x1b\\" });
+}
+
+fn ownedTreeCopyFocus(ctx: *Case) !void {
+    // Positive witnesses are captured bytes in an exclusive POSIX PTY, not
+    // actual operating-system clipboard reads/writes or Windows delivery.
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    const archive = "owned-tree-copy-focus.jsonl";
+    const query = "copy-needle";
+    const root_body = "copy-needle fictional root";
+    const inactive_body = "copy-needle fictional inactive";
+    const tool_body = "copy-needle fictional tool";
+    const hidden_body = "PRIVATE-HIDDEN-COPY-BODY";
+    const source = "{\"type\":\"header\",\"id\":\"fictional-tree-copy-focus\",\"cwd\":\".\",\"tipId\":\"m2\",\"next_seq\":7}\n" ++
+        "{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"role\":\"user\",\"content\":\"" ++ root_body ++ "\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"m1\",\"role\":\"assistant\",\"content\":\"copy-needle fictional active\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m3\",\"parentId\":\"m1\",\"role\":\"assistant\",\"content\":\"" ++ inactive_body ++ "\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"m4\",\"parentId\":\"m3\",\"role\":\"tool\",\"content\":\"" ++ tool_body ++ "\",\"toolCallId\":\"fictional-owned\"}\n" ++
+        "{\"type\":\"message\",\"id\":\"copy-needle-hidden\",\"parentId\":\"m3\",\"role\":\"custom\",\"content\":\"" ++ hidden_body ++ "\",\"customType\":\"fictional\",\"display\":false}\n" ++
+        "{\"type\":\"message\",\"id\":\"m6\",\"parentId\":null,\"role\":\"user\",\"content\":\"copy-needle other root\"}\n";
+    const profile = "{}";
+    const bindings = "{\"app.message.copy\":[\"f6\",\"ctrl+x\"]}";
+    try ctx.write(archive, source);
+    try ctx.write("agent/settings.json", profile);
+    try ctx.write("agent/keybindings.json", bindings);
+    try ctx.answers(&.{});
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    try ctx.env.put("PI_CLIPBOARD_OSC52", "1");
+    const before_files = (try ctx.sessionFiles()).len;
+    const f6 = "\x1b[17~";
+    const focused_root = "[1/2] all Filter: " ++ query;
+    const focused_inactive = "[3/6] all Filter: " ++ query;
+    const focused_tool = "[4/6] all Filter: " ++ query;
+    const focused_hidden = "[5/6] all Filter: " ++ query;
+    const result = try terminal.run(ctx, .{
+        .session = archive,
+        .flags = &.{ "--no-tools", "--no-mcp" },
+        .timeout_ms = 20_000,
+        .report_timeout_state = true,
+        .stages = &.{
+            .{ .keys = "/tree\r" },
+            .{ .wait_for = .{ .saw = "[2/5] default Filter:" }, .keys = "\x01" ++ query },
+            .{ .wait_for = .{ .saw = "[2/6] all Filter: " ++ query }, .keys = "\x1b[A" },
+            .{ .wait_for = .{ .saw = "[1/6] all Filter: " ++ query }, .keys = "\x1b[1;5D" },
+            .{ .wait_for = .{ .saw = focused_root }, .keys = f6 },
+            // Same filtered folded original must still be focused after
+            // both the encoded F-key copy and a raw explicitly bound alias.
+            .{ .wait_for = .{ .saw = focused_root }, .keys = "\x18" },
+            .{ .wait_for = .{ .saw = focused_root }, .keys = "\x1b[1;5C" },
+            .{ .wait_for = .{ .saw = "[1/6] all Filter: " ++ query }, .keys = "\x1b[B\x1b[B" },
+            .{ .wait_for = .{ .saw = focused_inactive }, .keys = f6 },
+            .{ .wait_for = .{ .saw = focused_inactive }, .keys = "\x1b[B" },
+            .{ .wait_for = .{ .saw = focused_tool }, .keys = f6 },
+            .{ .wait_for = .{ .saw = focused_tool }, .keys = "\x1b[B" },
+            .{ .wait_for = .{ .saw = focused_hidden }, .keys = f6 },
+            .{ .wait_for = .{ .saw = focused_hidden }, .keys = "\x1b[A\x1b[A" },
+            .{ .wait_for = .{ .saw = focused_inactive }, .keys = f6 },
+            .{ .wait_for = .{ .saw = focused_inactive }, .keys = "\x03" },
+            .{ .wait_for = .prompt, .keys = "/session\r" },
+            .{ .wait_for = .prompt, .keys = "/quit\r" },
+        },
+    });
+    if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+    const output = result.output;
+    const root_copy = try capturedTreeCopy(ctx.a, root_body);
+    const inactive_copy = try capturedTreeCopy(ctx.a, inactive_body);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, root_copy));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, inactive_copy));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, output, "\x1b]52;"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, output, "No eligible plain text copied."));
+    try std.testing.expect(std.mem.indexOf(u8, output, root_copy).? < std.mem.indexOf(u8, output, inactive_copy).?);
+    try Case.absent(output, try capturedTreeCopy(ctx.a, tool_body));
+    try Case.absent(output, try capturedTreeCopy(ctx.a, hidden_body));
+    try Case.absent(output, hidden_body);
+    try Case.absent(output, "Branch selected");
+    try Case.absent(output, "Summarize branch?");
+    try Case.contains(output, "tip=m2");
+    try std.testing.expectEqualStrings(source, try ctx.read(archive));
+    try std.testing.expectEqualStrings(profile, try ctx.read("agent/settings.json"));
+    try std.testing.expectEqualStrings(bindings, try ctx.read("agent/keybindings.json"));
+    try std.testing.expectEqual(before_files, (try ctx.sessionFiles()).len);
 }
 
 const SlashContext = pi.coding_agent.slash.SlashContext;

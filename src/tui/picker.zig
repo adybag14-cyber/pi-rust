@@ -3050,6 +3050,82 @@ test "owned tree query keeps an explicitly moved original and never chooses hidd
     }
 }
 
+test "owned tree authorized copy callback retains exact query filter folds and original focus" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bindings = try keymap.Bindings.parse(a, "{\"app.message.copy\":[\"f6\",\"ctrl+x\"]}");
+    const Probe = struct {
+        rows: [4]usize = undefined,
+        count: usize = 0,
+
+        fn apply(raw: *anyopaque, row: usize) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.count >= self.rows.len) return error.UnexpectedFixtureCopy;
+            self.rows[self.count] = row;
+            self.count += 1;
+            // A refused eligible-copy request has the same no-navigation
+            // result as a successful request. Product eligibility is tested
+            // separately with genuinely captured, fictional OSC 52 output.
+        }
+    };
+    const labels = [_][]const u8{ "needle root", "needle child", "needle tool", "needle peer", "needle refusal" };
+    const initial = [_]Node{
+        .{ .parent = null, .end = 3, .user_turn = true },
+        .{ .parent = 0, .end = 2 },
+        .{ .parent = 0, .end = 3, .tool_result = true },
+        .{ .parent = null, .end = 4 },
+        .{ .parent = null, .end = 5 },
+    };
+    var nodes = initial;
+    var matches: [labels.len]usize = undefined;
+    var branch_view: [labels.len]VisibleBranch = undefined;
+    var projected: [labels.len]bool = @splat(false);
+    var copied = false;
+    var probe: Probe = .{};
+    var menu: Menu = .{
+        .labels = &labels,
+        .matches = &matches,
+        .tree = &nodes,
+        .branch_view = &branch_view,
+        .projected_folds = &projected,
+        .initial_mode = .all,
+        .configured_tree = true,
+        .direct_tree_filter_toggles = true,
+        .owned_tree_all_toggle = true,
+        .tree_copy = .{ .bindings = &bindings, .selected = &copied, .retained = .{ .context = &probe, .apply = Probe.apply } },
+    };
+    var reader = Io.Reader.fixed("needle\x1b[1;5D\x1b[17~\x18\x1b[B\x1b[17~\x1b[B\x1b[17~\x03Z");
+    try t.expect((try menu.choose(a, &reader, null, 80, 0)) == null);
+    try t.expectEqual(@as(usize, 4), probe.count);
+    try t.expectEqualSlices(usize, &.{ 0, 0, 3, 4 }, &probe.rows);
+    try t.expect(!copied);
+    try t.expectEqual(.all, menu.mode);
+    try t.expectEqualStrings("needle", menu.query[0..menu.len]);
+    try t.expectEqualSlices(usize, &.{ 0, 3, 4 }, menu.matches[0..menu.count]);
+    try t.expectEqual(@as(usize, 4), menu.matches[menu.pos]);
+    try t.expect(projected[0]);
+    try t.expectEqualDeep(initial, nodes);
+    try t.expectEqual(@as(u8, 'Z'), try reader.takeByte());
+
+    // A nonowned/parked picker must continue to use its original selection
+    // receipt even if a test supplies a retained callback.
+    nodes = initial;
+    var legacy: Menu = .{
+        .labels = &labels,
+        .matches = &matches,
+        .tree = &nodes,
+        .initial_mode = .all,
+        .tree_copy = .{ .bindings = &bindings, .selected = &copied, .retained = .{ .context = &probe, .apply = Probe.apply } },
+    };
+    var legacy_reader = Io.Reader.fixed("\x1b[17~Z");
+    try t.expectEqual(@as(?usize, 2), try legacy.choose(a, &legacy_reader, null, 80, 2));
+    try t.expect(copied);
+    try t.expectEqual(@as(usize, 4), probe.count);
+    try t.expectEqual(@as(u8, 'Z'), try legacy_reader.takeByte());
+}
+
 test "tree segment projection skips hidden parents without folding search hits" {
     const t = std.testing;
     var nodes = [_]Node{
