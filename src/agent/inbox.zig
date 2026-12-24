@@ -11,7 +11,7 @@ const max_pending_bytes: usize = 8 * 1024 * 1024;
 pub const Pending = struct {
     text: []const u8,
     images: []const media.Image,
-    // Only the explicit SDK follow-up admission may populate this field.
+    // Only an explicit typed SDK queue admission may populate this field.
     custom_type: ?[]const u8 = null,
     display: bool = true,
 
@@ -134,6 +134,7 @@ pub const Inbox = struct {
     follow: Channel = .{},
     bytes: usize = 0,
     typed_follow_up_enabled: bool = false,
+    typed_steering_enabled: bool = false,
     // Cumulative over one explicit run, including claimed rows.
     typed_follow_up_count: usize = 0,
     typed_follow_up_content_bytes: usize = 0,
@@ -245,10 +246,20 @@ pub const Inbox = struct {
     }
     /// Enabled only by the serialized, explicitly opted-in SDK prompt owner.
     pub fn beginTypedFollowUp(self: *Inbox) void {
+        self.beginTypedRun(false);
+    }
+
+    /// The separate both-lane SDK prompt grants steering as well as follow-up.
+    pub fn beginTypedQueuedCustomMessages(self: *Inbox) void {
+        self.beginTypedRun(true);
+    }
+
+    fn beginTypedRun(self: *Inbox, allow_steering: bool) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        std.debug.assert(self.busy() and !self.typed_follow_up_enabled);
+        std.debug.assert(self.busy() and !self.typed_follow_up_enabled and !self.typed_steering_enabled);
         self.typed_follow_up_enabled = true;
+        self.typed_steering_enabled = allow_steering;
         self.typed_follow_up_count = 0;
         self.typed_follow_up_content_bytes = 0;
     }
@@ -259,19 +270,21 @@ pub const Inbox = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         std.debug.assert(!self.busy());
-        const lane = &self.follow.pending;
-        var kept: usize = 0;
-        for (lane.items) |item| {
-            if (item.isDraft()) {
-                lane.items[kept] = item;
-                kept += 1;
-            } else {
-                self.bytes -= item.size();
-                item.deinit(self.gpa);
+        for ([_]*List{ &self.steering.pending, &self.follow.pending }) |lane| {
+            var kept: usize = 0;
+            for (lane.items) |item| {
+                if (item.isDraft()) {
+                    lane.items[kept] = item;
+                    kept += 1;
+                } else {
+                    self.bytes -= item.size();
+                    item.deinit(self.gpa);
+                }
             }
+            lane.shrinkRetainingCapacity(kept);
         }
-        lane.shrinkRetainingCapacity(kept);
         self.typed_follow_up_enabled = false;
+        self.typed_steering_enabled = false;
         self.typed_follow_up_count = 0;
         self.typed_follow_up_content_bytes = 0;
     }
@@ -459,9 +472,18 @@ pub const Inbox = struct {
     /// Private SDK admission after its typed message validation. Count and
     /// byte bounds include all queued items, plus cumulative opted-in limits.
     pub fn pushTypedFollowUp(self: *Inbox, custom_type: []const u8, content: []const u8, display: bool) !void {
+        return self.pushTyped(.followUp, custom_type, content, display);
+    }
+
+    pub fn pushTypedSteering(self: *Inbox, custom_type: []const u8, content: []const u8, display: bool) !void {
+        return self.pushTyped(.steer, custom_type, content, display);
+    }
+
+    fn pushTyped(self: *Inbox, kind: Kind, custom_type: []const u8, content: []const u8, display: bool) !void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         if (!self.busy() or !self.typed_follow_up_enabled) return error.TurnAlreadyFinished;
+        if (kind == .steer and !self.typed_steering_enabled) return error.TypedSteeringNotEnabled;
         if (self.aborted()) return error.Aborting;
         if (self.typed_follow_up_count == 8) return error.TooManyTypedFollowUpMessages;
         if (content.len > 64 * 1024 - self.typed_follow_up_content_bytes) return error.TypedFollowUpBatchTooLarge;
@@ -471,7 +493,7 @@ pub const Inbox = struct {
         errdefer self.gpa.free(owned_content);
         const owned_type = try self.gpa.dupe(u8, custom_type);
         errdefer self.gpa.free(owned_type);
-        try self.follow.pending.append(self.gpa, .{ .text = owned_content, .images = &.{}, .custom_type = owned_type, .display = display });
+        try self.channel(kind).pending.append(self.gpa, .{ .text = owned_content, .images = &.{}, .custom_type = owned_type, .display = display });
         self.bytes += amount;
         self.typed_follow_up_count += 1;
         self.typed_follow_up_content_bytes += content.len;
@@ -717,6 +739,95 @@ pub const Inbox = struct {
         return .{ .allocator = self.gpa, .items = batch };
     }
 };
+
+test "typed both-lane admission shares capacity and keeps private rows out of ordinary takes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var queue: Inbox = .{ .gpa = a, .io = t.io };
+    defer queue.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    defer {
+        queue.finish();
+        if (queue.typed_follow_up_enabled) queue.endTypedFollowUp();
+    }
+
+    queue.begin(0);
+    queue.beginTypedFollowUp();
+    try t.expectError(error.TypedSteeringNotEnabled, queue.pushTypedSteering("steer", "", false));
+    try queue.pushTypedFollowUp("old", "", false);
+    queue.finish();
+    queue.endTypedFollowUp();
+    try t.expectEqual(@as(usize, 0), queue.count());
+
+    queue.begin(0);
+    queue.beginTypedQueuedCustomMessages();
+    const before = queue.inspect(null).?.revision;
+    try queue.pushTypedFollowUp("follow", "late", false);
+    try queue.pushTypedSteering("steer", "first", true);
+    try t.expect(queue.inspect(before) == null);
+    try t.expectEqual(@as(usize, 0), queue.draftCount());
+    try t.expectEqual(@as(usize, 0), (try queue.previewPendingLane(.steer, 16)).count);
+    try t.expectEqual(@as(usize, 0), (try queue.previewPendingLane(.followUp, 16)).count);
+    try queue.push(.steer, "old steer", true);
+    try queue.push(.followUp, "old follow", true);
+    const text = try queue.snapshot(scratch, false);
+    try t.expectEqual(@as(usize, 1), text.steering.len);
+    try t.expectEqual(@as(usize, 1), text.followUp.len);
+    try t.expectEqualStrings("old steer", text.steering[0]);
+    try t.expectEqualStrings("old follow", text.followUp[0]);
+    const inventory = queue.inspect(null).?;
+    try t.expectEqual(@as(usize, 1), inventory.steering.text_only);
+    try t.expectEqual(@as(usize, 1), inventory.follow_up.text_only);
+    const both = try queue.takeAllPlainDrafts(scratch);
+    try t.expectEqualStrings("old steer", both.steering[0]);
+    try t.expectEqualStrings("old follow", both.followUp[0]);
+    try t.expectEqual(@as(usize, 0), queue.discardPendingLane(.steer));
+    try t.expectEqual(@as(usize, 0), queue.discardPendingLane(.followUp));
+    try t.expectEqual(@as(usize, 0), (try queue.takeTextDrafts(scratch, .steer)).len);
+    try t.expectEqual(@as(usize, 0), (try queue.takeTextDrafts(scratch, .followUp)).len);
+    try t.expectError(error.AgentBusy, queue.movePendingLane(.steer, .followUp));
+    try queue.push(.steer, "take steering", true);
+    try queue.push(.followUp, "take follow", true);
+    const recovered = try queue.snapshot(scratch, true);
+    try t.expectEqualStrings("take steering", recovered.steering[0]);
+    try t.expectEqualStrings("take follow", recovered.followUp[0]);
+    try t.expectEqual(@as(usize, 2), queue.count());
+
+    // Both typed lanes count toward the old aggregate even though the
+    // ordinary draft views omit them.
+    for (0..62) |_| try queue.push(.followUp, "capacity", true);
+    try t.expectError(error.QueueFull, queue.pushTypedSteering("excess", "", false));
+    try t.expectEqual(@as(usize, 62), queue.discardPendingLane(.followUp));
+    const claimed = (try queue.pop(false)).?;
+    defer claimed.deinit();
+    try t.expectEqualStrings("steer", claimed.items[0].custom_type.?);
+    try t.expectEqualStrings("first", claimed.items[0].text);
+    try t.expect(try queue.pop(false) == null);
+    const remaining = 64 * 1024 - "late".len - "first".len;
+    try t.expectError(error.TypedFollowUpBatchTooLarge, queue.pushTypedSteering("too-large", "z" ** (remaining + 1), false));
+    try queue.pushTypedSteering("large", "z" ** remaining, false);
+    for (0..5) |slot| {
+        if (slot % 2 == 0) try queue.pushTypedFollowUp("empty", "", false) else try queue.pushTypedSteering("empty", "", true);
+    }
+    try t.expectError(error.TooManyTypedFollowUpMessages, queue.pushTypedSteering("ninth", "", false));
+    try t.expectError(error.TooManyTypedFollowUpMessages, queue.pushTypedFollowUp("ninth", "", false));
+    try t.expectEqual(@as(usize, 8), queue.typed_follow_up_count);
+    try t.expectEqual(@as(usize, 64 * 1024), queue.typed_follow_up_content_bytes);
+
+    try queue.push(.steer, "retained steering draft", true);
+    try queue.push(.followUp, "retained follow draft", true);
+    queue.finish();
+    queue.endTypedFollowUp();
+    try t.expect(!queue.typed_follow_up_enabled and !queue.typed_steering_enabled);
+    try t.expectEqual(@as(usize, 0), queue.typed_follow_up_count);
+    try t.expectEqual(@as(usize, 2), queue.count());
+    const left = try queue.snapshot(scratch, false);
+    try t.expectEqualStrings("retained steering draft", left.steering[0]);
+    try t.expectEqualStrings("retained follow draft", left.followUp[0]);
+    try t.expectEqual(@as(usize, "retained steering draft".len + "retained follow draft".len), queue.bytes);
+}
 
 test "typed follow-up has bounded private ownership and preserves ordinary draft FIFO operations" {
     const t = std.testing;

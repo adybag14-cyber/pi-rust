@@ -1020,6 +1020,7 @@ const CallListener = union(enum) {
     legacy: Listener,
     controlled: PerCallListener,
     typed_follow_up: Listener,
+    typed_queued_custom: Listener,
     deferred_custom: struct { listener: Listener, stage: *DeferredCustomStage },
 
     fn deliver(self: CallListener, owner: *AgentSession, value: agent.AgentEvent) PerCallListenerDecision {
@@ -1033,6 +1034,17 @@ const CallListener = union(enum) {
                 std.debug.assert(!owner.typed_follow_up_delivery);
                 owner.typed_follow_up_delivery = true;
                 defer owner.typed_follow_up_delivery = false;
+                local.deliver(value);
+                break :blk .continue_receiving;
+            },
+            .typed_queued_custom => |local| blk: {
+                std.debug.assert(!owner.typed_follow_up_delivery and !owner.typed_steering_delivery);
+                owner.typed_follow_up_delivery = true;
+                owner.typed_steering_delivery = true;
+                defer {
+                    owner.typed_steering_delivery = false;
+                    owner.typed_follow_up_delivery = false;
+                }
                 local.deliver(value);
                 break :blk .continue_receiving;
             },
@@ -2950,6 +2962,7 @@ pub const AgentSession = struct {
     next_turn_custom: NextTurnCustomQueue = .{},
     next_turn_commit_delivery: bool = false,
     typed_follow_up_delivery: bool = false,
+    typed_steering_delivery: bool = false,
 
     pub fn deinit(self: *AgentSession) void {
         std.debug.assert(!self.running);
@@ -3096,8 +3109,13 @@ pub const AgentSession = struct {
             self.deferred_custom_delivery = slot;
         };
         const prior_typed_delivery = self.typed_follow_up_delivery;
+        const prior_steering_delivery = self.typed_steering_delivery;
         self.typed_follow_up_delivery = false;
-        defer self.typed_follow_up_delivery = prior_typed_delivery;
+        self.typed_steering_delivery = false;
+        defer {
+            self.typed_steering_delivery = prior_steering_delivery;
+            self.typed_follow_up_delivery = prior_typed_delivery;
+        }
         listener.receive(listener.context, .{ .steering = text.steering, .follow_up = text.followUp });
     }
 
@@ -3203,7 +3221,7 @@ pub const AgentSession = struct {
         try self.next_turn_custom.admit(self, message);
     }
 
-    /// Only this explicit admission consumes the owner-bound next-turn FIFO.
+    /// Explicitly consume the owner-bound next-turn FIFO with a user prompt.
     /// Its rows follow the ordinary starting user entry, before the existing
     /// model request. Pairs describe only successfully committed records.
     pub fn promptInputWithNextTurnCustomMessages(self: *AgentSession, input: Input, listener: ?Listener, commits: CustomCommitListener) !agent.RunResult {
@@ -3214,6 +3232,48 @@ pub const AgentSession = struct {
             if (next_run.binding) |binding| {
                 if (binding.sameOwner(self)) self.deliverNextTurnCustomPairs(&next_run.block, commits);
             }
+        }
+        return result;
+    }
+
+    /// Explicit idle host trigger. This starts a real custom-role message,
+    /// never a synthetic user prompt. A valid retained next-turn FIFO must
+    /// be consumed only through one of the separate explicit admissions.
+    pub fn promptCustomMessage(self: *AgentSession, message: CustomMessage, listener: ?Listener, commits: CustomCommitListener) !agent.RunResult {
+        return self.runPromptCustom(message, listener, commits, false);
+    }
+
+    /// Explicit custom trigger followed by the existing owner-bound FIFO.
+    /// The trigger's per-message allowance is separate from that FIFO's
+    /// eight-message / 64 KiB cumulative allowance.
+    pub fn promptCustomMessageWithNextTurnCustomMessages(self: *AgentSession, message: CustomMessage, listener: ?Listener, commits: CustomCommitListener) !agent.RunResult {
+        return self.runPromptCustom(message, listener, commits, true);
+    }
+
+    fn runPromptCustom(self: *AgentSession, message: CustomMessage, listener: ?Listener, commits: CustomCommitListener, consume_staged: bool) !agent.RunResult {
+        try self.ensureSwitchable();
+        try self.queue.requireIdleModes();
+        try self.next_turn_custom.checkOwner(self);
+        if (!consume_staged and self.next_turn_custom.fifo.count != 0) return error.PendingNextTurnCustomMessages;
+        try message.validateForStorage();
+        // Retain the actual submitted type and literal content before any
+        // native activity or listener can run; no user/image admission.
+        var memory = std.heap.ArenaAllocator.init(self.gpa);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        var next_run: NextTurnCustomRun = .{};
+        defer next_run.fifo.clear(self.gpa);
+        next_run.block.trigger = .{
+            .custom_type = try arena.dupe(u8, message.custom_type),
+            .content = try arena.dupe(u8, message.content),
+            .display = message.display,
+        };
+        const result = self.runPromptInputWithNextTurn(.{}, if (listener) |local| CallListener{ .legacy = local } else null, null, &next_run, null);
+        if (next_run.block.committed) {
+            // A nonempty consumed FIFO retains its exact prior selection
+            // binding. A trigger alone was admitted on this same idle owner.
+            const same = if (next_run.binding) |binding| binding.sameOwner(self) else true;
+            if (same) self.deliverNextTurnCustomPairs(&next_run.block, commits);
         }
         return result;
     }
@@ -3236,6 +3296,27 @@ pub const AgentSession = struct {
         if (!self.typed_follow_up_delivery or self.reading_archive) return error.TypedFollowUpNotInLocalListener;
         try message.validateForStorage();
         try self.queue.pushTypedFollowUp(message.custom_type, message.content, message.display);
+    }
+
+    /// Explicitly opt in to typed messages in both active queue lanes.
+    /// Only this synchronous local listener can stage typed steering. The
+    /// original follow-up-only prompt does not gain steering permission.
+    /// Both typed lanes share the same eight-message / 64 KiB allowance.
+    /// Receipts follow actual durable delivery order, not staging order.
+    pub fn promptInputWithTypedQueuedCustomMessages(self: *AgentSession, input: Input, listener: Listener, commits: CustomCommitListener) !agent.RunResult {
+        var queued: agent.loop.TypedFollowUpRun = .{};
+        const result = self.runPromptInputWithNextTurn(input, .{ .typed_queued_custom = listener }, null, null, &queued);
+        self.deliverTypedFollowUpPairs(&queued, commits);
+        return result;
+    }
+
+    /// Copy into this active prompt's steering lane. Steering retains the
+    /// existing priority and may enter context only after a complete tool
+    /// batch or a settled model response, just like ordinary steering.
+    pub fn stageTypedSteeringCustomMessage(self: *AgentSession, message: CustomMessage) !void {
+        if (!self.typed_steering_delivery or !self.typed_follow_up_delivery or self.reading_archive) return error.TypedSteeringNotInLocalListener;
+        try message.validateForStorage();
+        try self.queue.pushTypedSteering(message.custom_type, message.content, message.display);
     }
 
     fn deliverTypedFollowUpPairs(self: *AgentSession, follow_up: *const agent.loop.TypedFollowUpRun, listener: CustomCommitListener) void {
@@ -3274,14 +3355,24 @@ pub const AgentSession = struct {
         // Projections normally retain original stored IDs. Verify the whole
         // bounded receipt before publishing any pair; never substitute a
         // projected copy or describe an unexpected missing record.
-        var rows: [8]*const agent.SessionEntry = undefined;
+        var rows: [9]*const agent.SessionEntry = undefined;
+        var offset: usize = 0;
+        if (block.trigger) |message| {
+            const row = self.store.session.entry(block.triggerId()) orelse return;
+            const kind = row.custom_type orelse return;
+            if (row.kind != .message or !std.mem.eql(u8, row.role, "custom") or
+                !std.mem.eql(u8, kind, message.custom_type) or !std.mem.eql(u8, row.content, message.content) or
+                row.display != message.display) return;
+            rows[0] = row;
+            offset = 1;
+        }
         for (block.messages, 0..) |message, i| {
             const row = self.store.session.entry(block.customIdAt(i)) orelse return;
             const kind = row.custom_type orelse return;
             if (row.kind != .message or !std.mem.eql(u8, row.role, "custom") or
                 !std.mem.eql(u8, kind, message.custom_type) or !std.mem.eql(u8, row.content, message.content) or
                 row.display != message.display) return;
-            rows[i] = row;
+            rows[offset + i] = row;
         }
         self.running = true;
         self.reading_archive = true;
@@ -3291,7 +3382,7 @@ pub const AgentSession = struct {
             self.reading_archive = false;
             self.running = false;
         }
-        for (rows[0..block.messages.len]) |committed| {
+        for (rows[0 .. offset + block.messages.len]) |committed| {
             var event: CustomCommitEvent = .{
                 .kind = .message_start,
                 .entry_id = committed.id,
@@ -3422,10 +3513,12 @@ pub const AgentSession = struct {
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
         const arena = scratch.allocator();
-        const images = try self.prepare(arena, caller_input);
+        const custom_trigger = if (next_run) |next| next.block.trigger != null else false;
+        const images: []const ai.images.Image = if (custom_trigger) &.{} else try self.prepare(arena, caller_input);
         // The submitted text must not change during pre-input notifications.
+        // Custom triggers were already copied by their separate admission.
         var input = caller_input;
-        input.text = try arena.dupe(u8, caller_input.text);
+        if (!custom_trigger) input.text = try arena.dupe(u8, caller_input.text);
         self.running = true;
         defer self.finishDelivery();
         var outcome: ?NativePromptOutcome = null;
@@ -3435,7 +3528,13 @@ pub const AgentSession = struct {
             }
         };
         self.queue.begin(try self.store.session.branchEntryCountAt(null));
-        if (typed != null) self.queue.beginTypedFollowUp();
+        if (typed != null) {
+            const both_lanes = if (listener) |local| switch (local) {
+                .typed_queued_custom => true,
+                else => false,
+            } else false;
+            if (both_lanes) self.queue.beginTypedQueuedCustomMessages() else self.queue.beginTypedFollowUp();
+        }
         defer {
             self.queue.finish();
             if (typed != null) self.queue.endTypedFollowUp();
@@ -6843,6 +6942,899 @@ test "SDK explicit deferred custom FIFO commits owned ordered pairs atomically a
     try t.expect(untouched.count == 0 and guard_mock.index == 0);
     try t.expectEqual(@as(usize, 0), try first.getEntryCount());
     try t.expectEqual(@as(usize, 0), try foreign.getEntryCount());
+}
+
+test "SDK explicit idle custom trigger refuses staged context and consumes it only by opt-in" {
+    const t = std.testing;
+    const a = t.allocator;
+    const kinds = [_][]const u8{ "one", "two", "three", "four", "five", "six", "seven", "eight" };
+    const contents = [_][]const u8{ "x", "", " \t", "", "", "", "", "z" ** (64 * 1024 - 3) };
+    const large = "T" ** (64 * 1024);
+    const Fixture = struct {
+        owner: *AgentSession = undefined,
+        mock: *ai.mock.MockModel,
+        pairs: usize = 0,
+        user_events: usize = 0,
+        clean: bool = true,
+
+        fn complete(raw: *anyopaque, allocator: Allocator, messages: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.mock.index == 0) {
+                try t.expectEqual(@as(usize, 2), messages.len);
+                try t.expectEqualStrings("user", messages[1].role);
+                try t.expectEqualStrings("", messages[1].content);
+            } else {
+                const tail = messages[messages.len - 9 ..];
+                try t.expectEqualStrings("user", tail[0].role);
+                try t.expectEqualStrings(large, tail[0].content);
+                for (tail[1..], contents) |row, body| {
+                    try t.expectEqualStrings("user", row.role);
+                    try t.expectEqualStrings(body, row.content);
+                }
+            }
+            return self.mock.client().complete(allocator, messages, tools_json);
+        }
+        fn event(raw: ?*anyopaque, value: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (value.kind == .user) self.user_events += 1;
+        }
+        fn receipt(raw: ?*anyopaque, value: CustomCommitEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const i = self.pairs / 2;
+            const expected: @FieldType(CustomCommitEvent, "kind") = if (self.pairs % 2 == 0) .message_start else .message_end;
+            const row = self.owner.store.session.entry(value.entry_id) orelse {
+                self.clean = false;
+                return;
+            };
+            if (i > 9) {
+                self.clean = false;
+                return;
+            }
+            const kind = if (i == 0) "blank" else if (i == 1) "trigger" else kinds[i - 2];
+            const body = if (i == 0) "" else if (i == 1) large else contents[i - 2];
+            const display = i == 1 or (i >= 2 and i % 2 == 0);
+            if (value.kind != expected or !self.owner.reading_archive or self.owner.queue.busy() or !std.mem.eql(u8, row.role, "custom") or
+                !std.mem.eql(u8, value.message.custom_type, kind) or !std.mem.eql(u8, value.message.content, body) or
+                value.message.content.ptr != row.content.ptr or value.message.display != display) self.clean = false;
+            self.pairs += 1;
+            t.expectError(error.AgentBusy, self.owner.promptCustomMessage(value.message, null, .{ .context = self, .receive = receipt })) catch {
+                self.clean = false;
+            };
+            t.expectError(error.TurnAlreadyFinished, self.owner.followUp("not a commit action")) catch {
+                self.clean = false;
+            };
+        }
+    };
+    var mock = try ai.mock.MockModel.loadFromJson(a,
+        \\[{"content":"blank answer"},{"content":"explicit answer"}]
+    );
+    defer mock.deinit(a);
+    var fixture: Fixture = .{ .mock = &mock };
+    const client: ai.ModelClient = .{ .ptr = &fixture, .completeFn = Fixture.complete };
+    var live = try createAgentSession(a, t.io, .{ .client = client, .id = "idle-custom-trigger", .stream = false });
+    defer live.deinit();
+    fixture.owner = &live;
+    const local: Listener = .{ .context = &fixture, .receive = Fixture.event };
+    const commits: CustomCommitListener = .{ .context = &fixture, .receive = Fixture.receipt };
+    var blank = try live.promptCustomMessage(.{ .custom_type = "blank", .content = "", .display = false }, local, commits);
+    defer blank.deinit(a);
+    try t.expectEqualStrings("blank answer", blank.final_text);
+    try t.expectEqual(@as(usize, 2), live.store.session.entries.items.len);
+    try t.expectEqualStrings("custom", live.store.session.entries.items[0].role);
+    try t.expectEqualStrings("", live.store.session.entries.items[0].content);
+    try t.expect(fixture.clean and fixture.pairs == 2 and fixture.user_events == 0);
+
+    for (kinds, contents, 0..) |kind, content, i| try live.stageNextTurnCustomMessage(.{ .custom_type = kind, .content = content, .display = i % 2 == 0 });
+    const staged = &live.next_turn_custom;
+    try t.expectEqual(@as(usize, 8), staged.fifo.count);
+    try t.expectEqual(@as(usize, 64 * 1024), staged.fifo.content_bytes);
+    const old_sequence = live.store.session.next_seq;
+    try t.expectError(error.PendingNextTurnCustomMessages, live.promptCustomMessage(.{ .custom_type = "trigger", .content = large, .display = true }, local, commits));
+    try t.expectEqual(@as(usize, 8), staged.fifo.count);
+    try t.expectEqual(@as(usize, 64 * 1024), staged.fifo.content_bytes);
+    try t.expectEqual(old_sequence, live.store.session.next_seq);
+    try t.expectError(error.CustomMessageTooLarge, live.promptCustomMessageWithNextTurnCustomMessages(.{ .custom_type = "trigger", .content = "T" ** (64 * 1024 + 1), .display = true }, local, commits));
+    try t.expectEqual(@as(usize, 8), staged.fifo.count);
+    try t.expect(mock.index == 1 and fixture.pairs == 2);
+
+    var explicit = try live.promptCustomMessageWithNextTurnCustomMessages(.{ .custom_type = "trigger", .content = large, .display = true }, local, commits);
+    defer explicit.deinit(a);
+    try t.expectEqualStrings("explicit answer", explicit.final_text);
+    try t.expect(fixture.clean and fixture.pairs == 20 and fixture.user_events == 0 and mock.index == 2);
+    try t.expectEqual(@as(usize, 0), staged.fifo.count);
+    const rows = live.store.session.entries.items;
+    try t.expectEqual(@as(usize, 12), rows.len);
+    try t.expectEqualStrings("custom", rows[2].role);
+    try t.expectEqualStrings("trigger", rows[2].custom_type.?);
+    try t.expectEqualStrings(large, rows[2].content);
+    for (rows[3..11], kinds, contents, 0..) |row, kind, content, i| {
+        try t.expectEqualStrings("custom", row.role);
+        try t.expectEqualStrings(kind, row.custom_type.?);
+        try t.expectEqualStrings(content, row.content);
+        try t.expectEqual(i % 2 == 0, row.display);
+        try t.expectEqualStrings(rows[2 + i].id, row.parent_id.?);
+    }
+    try t.expectEqualStrings("assistant", rows[11].role);
+    try live.stageNextTurnCustomMessage(.{ .custom_type = "stale-selection", .content = "not rerouted", .display = false });
+    try live.selectLeaf(rows[0].id);
+    try t.expectError(error.NextTurnCustomOwnerChanged, live.promptCustomMessageWithNextTurnCustomMessages(.{ .custom_type = "new", .content = "", .display = true }, local, commits));
+    try t.expectEqual(@as(usize, 0), staged.fifo.count);
+    try live.stageNextTurnCustomMessage(.{ .custom_type = "stale-owner", .content = "not moved", .display = false });
+    try live.newSession();
+    try t.expectError(error.NextTurnCustomOwnerChanged, live.promptCustomMessageWithNextTurnCustomMessages(.{ .custom_type = "new", .content = "", .display = true }, local, commits));
+    try t.expect(mock.index == 2 and fixture.pairs == 20 and staged.fifo.count == 0);
+}
+
+test "SDK genuine custom trigger refusal and abort restore exact prior history without resending staged rows" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Mode = enum { refused_single, refused_block, canceled_block };
+    const Witness = struct {
+        owner: *AgentSession,
+        cancel: bool,
+        canceled: bool = false,
+        users: usize = 0,
+        pairs: usize = 0,
+
+        fn event(raw: ?*anyopaque, value: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (value.kind == .user) self.users += 1;
+            if (self.cancel and value.kind == .text_delta and !self.canceled) self.canceled = self.owner.abort();
+        }
+        fn receipt(raw: ?*anyopaque, _: CustomCommitEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.pairs += 1;
+        }
+    };
+    for ([_]Mode{ .refused_single, .refused_block, .canceled_block }) |mode| {
+        var mock = try ai.mock.MockModel.loadFromJson(a, switch (mode) {
+            .refused_single =>
+            \\[{"failure":"unavailable","expect":{"roles":["assistant","user"],"last_contains":"custom trigger"}},
+            \\ {"content":"recovered","expect":{"roles":["assistant","user"],"last_contains":"ordinary recovery"}}]
+            ,
+            .refused_block =>
+            \\[{"failure":"unavailable","expect":{"roles":["assistant","user","user","user"],"last_contains":"last staged"}},
+            \\ {"content":"recovered","expect":{"roles":["assistant","user"],"last_contains":"ordinary recovery"}}]
+            ,
+            .canceled_block =>
+            \\[{"chunks":["tentative"],"expect":{"roles":["assistant","user","user","user"],"last_contains":"last staged"}},
+            \\ {"content":"recovered","expect":{"roles":["assistant","user"],"last_contains":"ordinary recovery"}}]
+            ,
+        });
+        defer mock.deinit(a);
+        var faults = t.FailingAllocator.init(a, .{});
+        var live = try createAgentSession(faults.allocator(), t.io, .{ .client = mock.client(), .id = "idle-custom-refusal", .stream = mode == .canceled_block });
+        defer live.deinit();
+        const stored = &live.store.session;
+        const old_tip = try stored.append(.{
+            .id = "",
+            .parent_id = null,
+            .role = "assistant",
+            .content = "prior useful response",
+            .usage = .{ .input = 7, .output = 2 },
+        });
+        var prior_cursor = try stored.originalActiveCursor();
+        prior_cursor.complete = false;
+        stored.retainOriginalActiveCursor(prior_cursor);
+        stored.dirty = false;
+        const prior = try live.originalActiveUsageEvidence();
+        const selected = stored.original_usage.selected;
+        const unbound = stored.original_usage.first_unbound;
+        const anchors = stored.original_usage.anchors.count();
+        const nodes = stored.original_usage.nodes.items.len;
+        const old_next = stored.next_seq;
+        var witness: Witness = .{ .owner = &live, .cancel = mode == .canceled_block };
+        const trigger: CustomMessage = .{ .custom_type = "trigger", .content = "custom trigger", .display = false };
+        const local: Listener = .{ .context = &witness, .receive = Witness.event };
+        const commits: CustomCommitListener = .{ .context = &witness, .receive = Witness.receipt };
+        if (mode != .refused_single) {
+            try live.stageNextTurnCustomMessage(.{ .custom_type = "first", .content = "", .display = true });
+            try live.stageNextTurnCustomMessage(.{ .custom_type = "last", .content = "last staged", .display = false });
+            const saved_failure = faults.fail_index;
+            faults.fail_index = faults.alloc_index;
+            try t.expectError(error.OutOfMemory, live.promptCustomMessageWithNextTurnCustomMessages(trigger, local, commits));
+            faults.fail_index = saved_failure;
+            try t.expectEqual(@as(usize, 2), live.next_turn_custom.fifo.count);
+            try t.expectEqual(old_next, stored.next_seq);
+            try t.expect(mock.index == 0 and witness.pairs == 0 and witness.users == 0 and !witness.canceled);
+        }
+        const result = if (mode == .refused_single)
+            live.promptCustomMessage(trigger, local, commits)
+        else
+            live.promptCustomMessageWithNextTurnCustomMessages(trigger, local, commits);
+        if (mode == .canceled_block) try t.expectError(error.Aborted, result) else try t.expectError(error.ProviderUnavailable, result);
+        try t.expectEqual(mode == .canceled_block, witness.canceled);
+        try t.expect(mock.index == 1 and witness.pairs == 0 and witness.users == 0);
+        try t.expectEqual(@as(usize, 0), live.next_turn_custom.fifo.count);
+        try t.expectEqual(@as(usize, 1), stored.entries.items.len);
+        try t.expectEqualStrings(old_tip, stored.lastEntryId().?);
+        try t.expectEqualStrings("prior useful response", stored.entries.items[0].content);
+        try t.expectEqual(old_next + @as(u64, if (mode == .refused_single) 1 else 3), stored.next_seq);
+        try t.expect(!stored.dirty and !live.running and !live.queue.busy());
+        try t.expectEqualDeep(selected, stored.original_usage.selected);
+        try t.expectEqual(unbound, stored.original_usage.first_unbound);
+        try t.expectEqual(anchors, stored.original_usage.anchors.count());
+        try t.expectEqual(nodes, stored.original_usage.nodes.items.len);
+        try t.expectEqualDeep(prior, try live.originalActiveUsageEvidence());
+        const next_id = stored.next_seq;
+        var recovered = try live.prompt("ordinary recovery", null);
+        defer recovered.deinit(faults.allocator());
+        try t.expectEqualStrings("recovered", recovered.final_text);
+        var id: [32]u8 = undefined;
+        try t.expectEqualStrings(try std.fmt.bufPrint(&id, "m{d}", .{next_id}), stored.entries.items[1].id);
+        try t.expectEqual(@as(usize, 3), stored.entries.items.len);
+        try t.expect(witness.pairs == 0 and live.next_turn_custom.fifo.count == 0);
+    }
+}
+
+test "SDK idle custom receipts follow actual saves and survive a completed tool checkpoint" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Mode = enum { stale_single, stale_block, checkpoint };
+    const Witness = struct {
+        owner: *AgentSession,
+        alternate: ?*AgentSession,
+        winner: bool = false,
+        clean: bool = true,
+        users: usize = 0,
+        pairs: usize = 0,
+
+        fn event(raw: ?*anyopaque, value: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (value.kind == .user) self.users += 1;
+            if (value.kind == .assistant) if (self.alternate) |alternate| {
+                alternate.sendCustomMessage(.{ .custom_type = "winner", .content = "independent saved row", .display = false }) catch {
+                    self.clean = false;
+                    return;
+                };
+                self.winner = true;
+            };
+            if (value.kind == .tool_result) {
+                if (!value.is_error) self.clean = false;
+                self.owner.followUp("retained ordinary draft") catch {
+                    self.clean = false;
+                };
+            }
+        }
+        fn receipt(raw: ?*anyopaque, value: CustomCommitEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const i = self.pairs / 2;
+            const expected: @FieldType(CustomCommitEvent, "kind") = if (self.pairs % 2 == 0) .message_start else .message_end;
+            if (self.alternate != null or i >= 2 or value.kind != expected or
+                !std.mem.eql(u8, value.message.custom_type, if (i == 0) "trigger" else "staged") or
+                !std.mem.eql(u8, value.message.content, if (i == 0) "real custom trigger" else "staged context") or
+                value.message.display != (i == 0) or self.owner.queue.busy() or !self.owner.reading_archive or self.owner.pending() != 1)
+                self.clean = false;
+            self.pairs += 1;
+            if (self.owner.abort() or self.owner.discardPendingLane(.followUp) != 0) self.clean = false;
+            var taken = self.owner.takePendingPlainTextDrafts(a) catch {
+                self.clean = false;
+                return;
+            };
+            defer taken.deinit();
+            if (taken.follow_up.len != 0 or self.owner.pending() != 1) self.clean = false;
+        }
+    };
+    for ([_]Mode{ .stale_single, .stale_block, .checkpoint }) |mode| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const directory = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+        var mock = try ai.mock.MockModel.loadFromJson(a, switch (mode) {
+            .stale_single =>
+            \\[{"content":"unsaved response","expect":{"roles":["user","user"],"last_contains":"real custom trigger"}}]
+            ,
+            .stale_block =>
+            \\[{"content":"unsaved response","expect":{"roles":["user","user","user"],"last_contains":"staged context"}}]
+            ,
+            .checkpoint =>
+            \\[{"content":"tool attempt","tool_calls":[{"id":"excluded","name":"fixture-disabled","arguments":{}}],"expect":{"roles":["user","user","user"],"last_contains":"staged context","tools":[]}},
+            \\ {"failure":"unavailable","expect":{"roles":["user","user","assistant","tool"],"last_tool_call_id":"excluded","tools":[]}}]
+            ,
+        });
+        defer mock.deinit(a);
+        const options: Options = .{ .client = mock.client(), .id = "idle-trigger-checkpoint", .cwd = directory, .directory = directory, .stream = false };
+        var live = try createAgentSession(a, t.io, options);
+        defer live.deinit();
+        try live.sendCustomMessage(.{ .custom_type = "seed", .content = "prior saved row", .display = true });
+        var alternate = try createAgentSession(a, t.io, options);
+        defer alternate.deinit();
+        var witness: Witness = .{ .owner = &live, .alternate = if (mode == .checkpoint) null else &alternate };
+        if (mode != .stale_single) try live.stageNextTurnCustomMessage(.{ .custom_type = "staged", .content = "staged context", .display = false });
+        const trigger: CustomMessage = .{ .custom_type = "trigger", .content = "real custom trigger", .display = true };
+        const local: Listener = .{ .context = &witness, .receive = Witness.event };
+        const commits: CustomCommitListener = .{ .context = &witness, .receive = Witness.receipt };
+        const result = if (mode == .stale_single)
+            live.promptCustomMessage(trigger, local, commits)
+        else
+            live.promptCustomMessageWithNextTurnCustomMessages(trigger, local, commits);
+        if (mode == .checkpoint) {
+            try t.expectError(error.ProviderUnavailable, result);
+            try t.expect(!witness.winner and witness.pairs == 4 and mock.index == 2 and live.pending() == 1);
+            try t.expect(!live.store.session.dirty and live.store.session.entries.items.len == 5);
+            try t.expectEqualStrings("custom", live.store.session.entries.items[1].role);
+            try t.expectEqualStrings("real custom trigger", live.store.session.entries.items[1].content);
+            try t.expectEqualStrings("custom", live.store.session.entries.items[2].role);
+            try t.expectEqualStrings("assistant", live.store.session.entries.items[3].role);
+            try t.expectEqualStrings("tool", live.store.session.entries.items[4].role);
+            const saved = try live.store.session.toJsonl(a);
+            defer a.free(saved);
+            const raw = try Io.Dir.cwd().readFileAlloc(t.io, live.store.path.?, a, .limited(64 * 1024));
+            defer a.free(raw);
+            try t.expectEqualStrings(saved, raw);
+            try live.clearQueue();
+        } else {
+            try t.expectError(error.SessionChanged, result);
+            try t.expect(witness.winner and witness.pairs == 0 and mock.index == 1);
+            try t.expect(live.store.session.dirty and live.store.session.entries.items.len == (if (mode == .stale_single) @as(usize, 3) else 4));
+            try t.expectEqualStrings("custom", live.store.session.entries.items[1].role);
+            try t.expectEqualStrings("real custom trigger", live.store.session.entries.items[1].content);
+            try t.expectEqual(@as(usize, 2), alternate.store.session.entries.items.len);
+            const saved = try alternate.store.session.toJsonl(a);
+            defer a.free(saved);
+            const raw = try Io.Dir.cwd().readFileAlloc(t.io, alternate.store.path.?, a, .limited(64 * 1024));
+            defer a.free(raw);
+            try t.expectEqualStrings(saved, raw);
+        }
+        try t.expect(witness.clean and witness.users == 0 and !live.running and !live.reading_archive and live.next_turn_custom.fifo.count == 0);
+    }
+}
+
+test "SDK genuine custom trigger budgets all staged context and protects its own first-entry projection fence" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Observer = struct {
+        mock: *ai.mock.MockModel,
+        mutable_kind: ?[]u8 = null,
+        mutable_content: ?[]u8 = null,
+        before_input: usize = 0,
+        after_tools: usize = 0,
+        tool_results: usize = 0,
+        user_events: usize = 0,
+        pairs: usize = 0,
+        clean: bool = true,
+
+        fn complete(raw: *anyopaque, allocator: Allocator, messages: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try t.expectEqualStrings("copied trigger", messages[messages.len - 2].content);
+            try t.expectEqualStrings("user", messages[messages.len - 2].role);
+            try t.expectEqualStrings("pending-large-context " ++ "x" ** 3300, messages[messages.len - 1].content);
+            return self.mock.client().complete(allocator, messages, tools_json);
+        }
+        fn event(raw: ?*anyopaque, value: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (value.kind == .user) self.user_events += 1;
+            if (value.kind == .tool_result) self.tool_results += 1;
+            if (value.kind == .compaction_start) {
+                if (self.mutable_kind) |kind| @memset(kind, 'x');
+                if (self.mutable_content) |body| @memset(body, 'x');
+            }
+            if (value.kind == .compaction_end and value.compaction != null and !value.is_error) {
+                if (self.tool_results != 0) self.after_tools += 1 else self.before_input += 1;
+            }
+        }
+        fn receipt(raw: ?*anyopaque, value: CustomCommitEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.mutable_kind != null and self.pairs < 2) {
+                if (!std.mem.eql(u8, value.message.custom_type, "copied-kind") or !std.mem.eql(u8, value.message.content, "copied trigger")) self.clean = false;
+            }
+            self.pairs += 1;
+        }
+    };
+    {
+        const custom_text = "pending-large-context " ++ "x" ** 3300;
+        var mock = try ai.mock.MockModel.loadFromJson(a,
+            \\[{"content":"final","expect":{"roles":["user","user"],"last_contains":"pending-large-context","tools":[]}}]
+        );
+        defer mock.deinit(a);
+        var kind = "copied-kind".*;
+        var content = "copied trigger".*;
+        var observed: Observer = .{ .mock = &mock, .mutable_kind = &kind, .mutable_content = &content };
+        const client: ai.ModelClient = .{ .ptr = &observed, .completeFn = Observer.complete };
+        var live = try createAgentSession(a, t.io, .{
+            .client = client,
+            .system = "fixture",
+            .auto_compact = true,
+            .stream = false,
+            .compaction = .{ .context_window = 1024, .reserve_tokens = 64, .keep_recent_tokens = 8 },
+        });
+        defer live.deinit();
+        const stored = &live.store.session;
+        for (0..6) |i| {
+            _ = try stored.appendMessage(stored.lastEntryId(), if (i % 2 == 0) "user" else "assistant", "older " ++ "y" ** 96, null, null);
+        }
+        const trigger_pending = agent.budget.pendingTokens(&content, 0);
+        try t.expect((try live.forecastAutomaticCompaction(trigger_pending)) == .policy_did_not_select);
+        try t.expect((try live.forecastAutomaticCompaction(trigger_pending +| agent.budget.pendingTokens(custom_text, 0))) == .would_project);
+        try live.stageNextTurnCustomMessage(.{ .custom_type = "budget", .content = custom_text, .display = false });
+        var result = try live.promptCustomMessageWithNextTurnCustomMessages(.{ .custom_type = &kind, .content = &content, .display = true }, .{ .context = &observed, .receive = Observer.event }, .{ .context = &observed, .receive = Observer.receipt });
+        defer result.deinit(a);
+        try t.expectEqualStrings("final", result.final_text);
+        try t.expect(observed.clean and observed.before_input == 1 and observed.user_events == 0 and observed.pairs == 4 and mock.index == 1);
+        try t.expect(!std.mem.eql(u8, &content, "copied trigger"));
+    }
+    {
+        var mock = try ai.mock.MockModel.loadFromJson(a,
+            \\[{"content":"historical answer"},
+            \\ {"content":"tool round","usage":{"input":1100,"output":5},"expect":{"roles":["user","user"],"last_contains":"staged fence context","tools":[]},
+            \\  "tool_calls":[{"id":"denied","name":"fixture-disabled","arguments":{}}]},
+            \\ {"content":"done","usage":{"input":58,"output":4},
+            \\  "expect":{"roles":["user","user","assistant","tool"],"last_tool_call_id":"denied","tools":[]}}]
+        );
+        defer mock.deinit(a);
+        var live = try createAgentSession(a, t.io, .{
+            .client = mock.client(),
+            .system = "fixture",
+            .auto_compact = true,
+            .stream = false,
+            .compaction = .{ .context_window = 1024, .reserve_tokens = 64, .keep_recent_tokens = 8 },
+        });
+        defer live.deinit();
+        var seeded = try live.prompt("historical " ++ "x" ** 1400, null);
+        defer seeded.deinit(a);
+        try live.stageNextTurnCustomMessage(.{ .custom_type = "fence", .content = "staged fence context", .display = true });
+        var observed: Observer = .{ .mock = &mock };
+        var result = try live.promptCustomMessageWithNextTurnCustomMessages(.{ .custom_type = "trigger-fence", .content = "current custom request", .display = false }, .{ .context = &observed, .receive = Observer.event }, .{ .context = &observed, .receive = Observer.receipt });
+        defer result.deinit(a);
+        try t.expectEqualStrings("done", result.final_text);
+        try t.expectEqual(@as(usize, 2), result.turns);
+        try t.expect(observed.before_input == 0 and observed.after_tools == 1 and observed.user_events == 0 and observed.pairs == 4 and mock.index == 3);
+        const active = try live.store.session.branchEntries(a);
+        defer a.free(active);
+        var trigger_at: ?usize = null;
+        var staged_at: ?usize = null;
+        for (active, 0..) |entry, i| {
+            if (!std.mem.eql(u8, entry.role, "custom")) continue;
+            if (std.mem.eql(u8, entry.content, "current custom request")) trigger_at = i;
+            if (std.mem.eql(u8, entry.content, "staged fence context")) staged_at = i;
+        }
+        try t.expect(trigger_at != null and staged_at != null);
+        try t.expectEqual(trigger_at.? + 1, staged_at.?);
+    }
+}
+
+test "SDK typed both-lane queue keeps steering priority after two tools and separates draft observer lanes" {
+    const t = std.testing;
+    const a = t.allocator;
+    const kinds = [_][]const u8{ "steer-first", "steer-second", "follow-first", "follow-second" };
+    const contents = [_][]const u8{ "steering context", " \t", "follow context", "" };
+    const Fixture = struct {
+        owner: *AgentSession = undefined,
+        mock: *ai.mock.MockModel,
+        all: bool,
+        admitted: bool = false,
+        clean: bool = true,
+        pairs: usize = 0,
+        observations: usize = 0,
+        tool_results: usize = 0,
+
+        fn complete(raw: *anyopaque, allocator: Allocator, messages: []const ai.ChatMessage, tools_json: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const step = self.mock.index;
+            if (step == 0) {
+                try t.expectEqualStrings("both-lane request", messages[messages.len - 1].content);
+            } else if (step == 1) {
+                try t.expectEqual(@as(usize, 2), self.tool_results);
+                const cap: usize = if (self.all) 3 else 1;
+                const first_tool = messages[messages.len - cap - 2];
+                const second_tool = messages[messages.len - cap - 1];
+                try t.expectEqualStrings("tool", first_tool.role);
+                try t.expectEqualStrings("tool", second_tool.role);
+                try t.expectEqualStrings("pair-a", first_tool.tool_call_id.?);
+                try t.expectEqualStrings("pair-b", second_tool.tool_call_id.?);
+                const expected = [_][]const u8{ contents[0], "ordinary steer", contents[1] };
+                for (messages[messages.len - cap ..], expected[0..cap]) |row, body| {
+                    try t.expectEqualStrings("user", row.role);
+                    try t.expectEqualStrings(body, row.content);
+                }
+            } else if (self.all and step == 2) {
+                for (messages[messages.len - 3 ..], [_][]const u8{ contents[2], "ordinary follow", contents[3] }) |row, body| {
+                    try t.expectEqualStrings("user", row.role);
+                    try t.expectEqualStrings(body, row.content);
+                }
+            } else if (!self.all and step < 7) {
+                const expected = [_][]const u8{ "ordinary steer", contents[1], contents[2], "ordinary follow", contents[3] };
+                const row = messages[messages.len - 1];
+                try t.expectEqualStrings("user", row.role);
+                try t.expectEqualStrings(expected[step - 2], row.content);
+            } else {
+                try t.expectEqualStrings("old follow-up-only request", messages[messages.len - 1].content);
+            }
+            return self.mock.client().complete(allocator, messages, tools_json);
+        }
+        fn fail(self: *@This()) void {
+            self.clean = false;
+        }
+        fn local(raw: ?*anyopaque, value: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (value.kind == .tool_result) {
+                if (!value.is_error) self.fail();
+                self.tool_results += 1;
+            }
+            if (value.kind != .user or self.admitted) return;
+            self.admitted = true;
+            self.admit() catch self.fail();
+        }
+        fn admit(self: *@This()) !void {
+            const owner = self.owner;
+            const old_revision = owner.inspectPendingQueue(null).?.revision;
+            // Follow-up is admitted first but must not overtake steering.
+            try owner.stageTypedFollowUpCustomMessage(.{ .custom_type = kinds[2], .content = contents[2], .display = false });
+            var kind = "steer-first".*;
+            var content = "steering context".*;
+            try owner.stageTypedSteeringCustomMessage(.{ .custom_type = &kind, .content = &content, .display = true });
+            @memset(&kind, 'x');
+            @memset(&content, 'x');
+            try t.expect(owner.inspectPendingQueue(old_revision) == null);
+            try t.expectEqual(@as(usize, 0), self.observations);
+            try t.expectEqual(@as(usize, 0), owner.pending());
+            try owner.steer("ordinary steer");
+            try owner.followUp("ordinary follow");
+            try owner.stageTypedSteeringCustomMessage(.{ .custom_type = kinds[1], .content = contents[1], .display = false });
+            try owner.stageTypedFollowUpCustomMessage(.{ .custom_type = kinds[3], .content = contents[3], .display = true });
+            try t.expectError(error.InvalidCustomType, owner.stageTypedSteeringCustomMessage(.{ .custom_type = "", .content = "", .display = true }));
+            try t.expectError(error.BinaryInputNotSupported, owner.stageTypedSteeringCustomMessage(.{ .custom_type = "binary", .content = "bad\x00", .display = true }));
+            var snapshot = try owner.getQueue(a);
+            defer snapshot.deinit();
+            try t.expectEqual(@as(usize, 1), snapshot.steering.len);
+            try t.expectEqual(@as(usize, 1), snapshot.follow_up.len);
+            try t.expectEqualStrings("ordinary steer", snapshot.steering[0]);
+            try t.expectEqualStrings("ordinary follow", snapshot.follow_up[0]);
+            const inv = owner.inspectPendingQueue(null).?;
+            try t.expectEqual(@as(usize, 1), inv.steering.text_only);
+            try t.expectEqual(@as(usize, 1), inv.follow_up.text_only);
+            try t.expectEqual(@as(usize, 1), (try owner.previewPendingLane(.steer, 16)).count);
+            try t.expectEqual(@as(usize, 1), (try owner.previewPendingLane(.followUp, 16)).count);
+        }
+        fn verifyNoAuthority(self: *@This()) void {
+            const attempted: CustomMessage = .{ .custom_type = "refused observer", .content = "", .display = false };
+            t.expectError(error.TypedSteeringNotInLocalListener, self.owner.stageTypedSteeringCustomMessage(attempted)) catch self.fail();
+            t.expectError(error.TypedFollowUpNotInLocalListener, self.owner.stageTypedFollowUpCustomMessage(attempted)) catch self.fail();
+        }
+        fn observer(raw: ?*anyopaque, _: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.verifyNoAuthority();
+        }
+        fn previousApi(raw: ?*anyopaque, _: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            t.expectError(error.TypedSteeringNotInLocalListener, self.owner.stageTypedSteeringCustomMessage(.{ .custom_type = "not granted", .content = "", .display = false })) catch self.fail();
+        }
+        fn drafts(raw: ?*anyopaque, value: PendingQueueText) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const steering: []const []const u8 = if (self.observations < 2) &.{"ordinary steer"} else &.{};
+            const follow: []const []const u8 = if (self.observations == 1 or self.observations == 2) &.{"ordinary follow"} else &.{};
+            t.expectEqualDeep(steering, value.steering) catch self.fail();
+            t.expectEqualDeep(follow, value.follow_up) catch self.fail();
+            self.observations += 1;
+            self.verifyNoAuthority();
+        }
+        fn receipt(raw: ?*anyopaque, value: CustomCommitEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const i = self.pairs / 2;
+            const expected: @FieldType(CustomCommitEvent, "kind") = if (self.pairs % 2 == 0) .message_start else .message_end;
+            const row = self.owner.store.session.entry(value.entry_id) orelse {
+                self.fail();
+                return;
+            };
+            if (i >= kinds.len or value.kind != expected or !self.owner.reading_archive or self.owner.queue.busy() or self.owner.store.session.dirty or
+                !std.mem.eql(u8, row.role, "custom") or
+                !std.mem.eql(u8, value.message.custom_type, kinds[i]) or !std.mem.eql(u8, value.message.content, contents[i]) or value.message.content.ptr != row.content.ptr or
+                value.message.display != (i == 0 or i == 3)) self.fail();
+            self.pairs += 1;
+            self.verifyNoAuthority();
+            if (self.owner.abort() or self.owner.discardPendingLane(.steer) != 0 or self.owner.discardPendingLane(.followUp) != 0) self.fail();
+        }
+    };
+    for ([_]bool{ true, false }) |all| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const directory = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+        var mock = try ai.mock.MockModel.loadFromJson(a, if (all)
+            \\[{"content":"tool pair","tool_calls":[{"id":"pair-a","name":"fixture-disabled-a","arguments":{}},{"id":"pair-b","name":"fixture-disabled-b","arguments":{}}]},
+            \\ {"content":"steering all"},{"content":"follow all"},{"content":"old API answer"}]
+        else
+            \\[{"content":"tool pair","tool_calls":[{"id":"pair-a","name":"fixture-disabled-a","arguments":{}},{"id":"pair-b","name":"fixture-disabled-b","arguments":{}}]},
+            \\ {"content":"steer first"},{"content":"steer draft"},{"content":"steer second"},
+            \\ {"content":"follow first"},{"content":"follow draft"},{"content":"follow second"},{"content":"old API answer"}]
+        );
+        defer mock.deinit(a);
+        var fixture: Fixture = .{ .mock = &mock, .all = all };
+        const client: ai.ModelClient = .{ .ptr = &fixture, .completeFn = Fixture.complete };
+        const mode: QueueMode = if (all) .all else .@"one-at-a-time";
+        var live = try createAgentSession(a, t.io, .{ .client = client, .id = "typed-both-modes", .cwd = directory, .directory = directory, .stream = false, .steering_mode = mode, .follow_up_mode = mode });
+        defer live.deinit();
+        fixture.owner = &live;
+        fixture.verifyNoAuthority();
+        _ = try live.subscribe(.{ .context = &fixture, .receive = Fixture.observer });
+        try live.subscribePendingQueue(.{ .context = &fixture, .receive = Fixture.drafts });
+        var result = try live.promptInputWithTypedQueuedCustomMessages(.{ .text = "both-lane request" }, .{ .context = &fixture, .receive = Fixture.local }, .{ .context = &fixture, .receive = Fixture.receipt });
+        defer result.deinit(a);
+        try t.expect(fixture.clean and fixture.admitted and fixture.observations == 4 and fixture.pairs == 8 and fixture.tool_results == 2);
+        try t.expectEqual(@as(usize, if (all) 3 else 7), mock.index);
+        const rows = live.store.session.entries.items;
+        var typed_count: usize = 0;
+        for (rows) |row| {
+            if (!std.mem.eql(u8, row.role, "custom")) continue;
+            try t.expect(typed_count < kinds.len);
+            try t.expectEqualStrings(kinds[typed_count], row.custom_type.?);
+            try t.expectEqualStrings(contents[typed_count], row.content);
+            typed_count += 1;
+        }
+        try t.expectEqual(@as(usize, 4), typed_count);
+        try t.expectEqual(@as(usize, 0), live.pending());
+        try t.expect(!live.running and !live.typed_steering_delivery and !live.typed_follow_up_delivery and !live.queue.typed_steering_enabled and !live.queue.typed_follow_up_enabled);
+        var previous = try live.promptInputWithTypedFollowUp(.{ .text = "old follow-up-only request" }, .{ .context = &fixture, .receive = Fixture.previousApi }, .{ .context = &fixture, .receive = Fixture.receipt });
+        defer previous.deinit(a);
+        try t.expectEqualStrings("old API answer", previous.final_text);
+        try t.expect(fixture.clean and fixture.pairs == 8 and fixture.observations == 4);
+        const saved = try live.store.session.toJsonl(a);
+        defer a.free(saved);
+        const raw = try Io.Dir.cwd().readFileAlloc(t.io, live.store.path.?, a, .limited(64 * 1024));
+        defer a.free(raw);
+        try t.expectEqualStrings(saved, raw);
+    }
+}
+
+test "SDK rejected or canceled typed steering restores the prior saved tool pair and exact usage frontier" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Witness = struct {
+        owner: *AgentSession = undefined,
+        cancel: bool,
+        first: bool = false,
+        canceled: bool = false,
+        clean: bool = true,
+        tool_results: usize = 0,
+        pairs: usize = 0,
+        prior: ?OriginalUsageEvidence = null,
+        next_seq: u64 = 0,
+        selected: ?agent.session.Session.OriginalUsageCursor = null,
+        checkpoint_bytes: ?[]u8 = null,
+
+        fn event(raw: ?*anyopaque, value: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (value.kind == .user and !self.first) {
+                self.first = true;
+                self.stage() catch {
+                    self.clean = false;
+                };
+            } else if (value.kind == .user and std.mem.eql(u8, value.text, "mixed steering draft")) {
+                // The preceding complete tool batch has actually saved.
+                // Capture its durable bytes before this claimed input is
+                // canceled or refused, not the later live ID frontier.
+                if (self.checkpoint_bytes != null) {
+                    self.clean = false;
+                    return;
+                }
+                self.checkpoint_bytes = Io.Dir.cwd().readFileAlloc(t.io, self.owner.store.path.?, a, .limited(64 * 1024)) catch {
+                    self.clean = false;
+                    return;
+                };
+                if (self.cancel) self.canceled = self.owner.abort();
+            } else if (value.kind == .tool_result) {
+                self.tool_results += 1;
+                if (!value.is_error) self.clean = false;
+                if (self.tool_results == 2) {
+                    const stored = &self.owner.store.session;
+                    self.prior = stored.originalActiveUsageEvidence() catch {
+                        self.clean = false;
+                        return;
+                    };
+                    self.selected = stored.originalActiveCursor() catch {
+                        self.clean = false;
+                        return;
+                    };
+                    self.next_seq = stored.next_seq;
+                }
+            }
+        }
+        fn stage(self: *@This()) !void {
+            try self.owner.stageTypedFollowUpCustomMessage(.{ .custom_type = "unclaimed", .content = "never delivered", .display = false });
+            try self.owner.stageTypedSteeringCustomMessage(.{ .custom_type = "steer-one", .content = "unaccepted context", .display = false });
+            try self.owner.steer("mixed steering draft");
+            try self.owner.stageTypedSteeringCustomMessage(.{ .custom_type = "steer-two", .content = "unaccepted tail", .display = true });
+            try self.owner.followUp("ordinary retained");
+        }
+        fn receipt(raw: ?*anyopaque, _: CustomCommitEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.pairs += 1;
+        }
+    };
+    for ([_]bool{ false, true }) |cancel| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const directory = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+        var mock = try ai.mock.MockModel.loadFromJson(a, if (cancel)
+            \\[{"content":"saved pair","usage":{"input":7,"output":2},"tool_calls":[{"id":"old-a","name":"fixture-disabled-a","arguments":{}},{"id":"old-b","name":"fixture-disabled-b","arguments":{}}]},
+            \\ {"content":"recovered","expect":{"roles":["tool","user"],"last_contains":"ordinary recovery"}}]
+        else
+            \\[{"content":"saved pair","usage":{"input":7,"output":2},"tool_calls":[{"id":"old-a","name":"fixture-disabled-a","arguments":{}},{"id":"old-b","name":"fixture-disabled-b","arguments":{}}]},
+            \\ {"failure":"unavailable","expect":{"roles":["tool","tool","user","user","user"],"last_contains":"unaccepted tail"}},
+            \\ {"content":"recovered","expect":{"roles":["tool","user"],"last_contains":"ordinary recovery"}}]
+        );
+        defer mock.deinit(a);
+        var live = try createAgentSession(a, t.io, .{ .client = mock.client(), .id = "typed-steering-rejected", .cwd = directory, .directory = directory, .stream = false, .steering_mode = .all });
+        defer live.deinit();
+        var witness: Witness = .{ .owner = &live, .cancel = cancel };
+        defer if (witness.checkpoint_bytes) |bytes| a.free(bytes);
+        const result = live.promptInputWithTypedQueuedCustomMessages(.{ .text = "prior tool request" }, .{ .context = &witness, .receive = Witness.event }, .{ .context = &witness, .receive = Witness.receipt });
+        if (cancel) try t.expectError(error.Aborted, result) else try t.expectError(error.ProviderUnavailable, result);
+        try t.expect(witness.clean and witness.canceled == cancel and witness.pairs == 0 and witness.tool_results == 2 and witness.prior != null and witness.selected != null and witness.checkpoint_bytes != null);
+        try t.expectEqual(@as(usize, if (cancel) 1 else 2), mock.index);
+        const stored = &live.store.session;
+        try t.expectEqual(@as(usize, 4), stored.entries.items.len);
+        try t.expectEqualStrings("assistant", stored.entries.items[1].role);
+        try t.expectEqualStrings("tool", stored.entries.items[2].role);
+        try t.expectEqualStrings("old-a", stored.entries.items[2].tool_call_id.?);
+        try t.expectEqualStrings("tool", stored.entries.items[3].role);
+        try t.expectEqualStrings("old-b", stored.entries.items[3].tool_call_id.?);
+        try t.expectEqualStrings("m4", stored.entries.items[3].id);
+        try t.expectEqualStrings(stored.entries.items[3].id, stored.lastEntryId().?);
+        try t.expectEqual(@as(u64, 5), witness.next_seq);
+        try t.expectEqual(witness.next_seq + 3, stored.next_seq);
+        try t.expectEqual(@as(u64, 8), stored.next_seq);
+        try t.expectEqualDeep(witness.prior.?, try live.originalActiveUsageEvidence());
+        try t.expectEqualDeep(witness.selected.?, try stored.originalActiveCursor());
+        try t.expect(!stored.dirty and !live.running and !live.queue.typed_steering_enabled and !live.queue.typed_follow_up_enabled);
+        try t.expectEqual(@as(usize, if (cancel) 0 else 1), live.pending());
+        try t.expectEqual(live.pending(), live.queue.count());
+        const raw = try Io.Dir.cwd().readFileAlloc(t.io, live.store.path.?, a, .limited(64 * 1024));
+        defer a.free(raw);
+        try t.expectEqualStrings(witness.checkpoint_bytes.?, raw);
+        var durable = try agent.session.Session.load(a, t.io, live.store.path.?);
+        defer durable.deinit();
+        try t.expectEqual(@as(usize, 4), durable.entries.items.len);
+        try t.expectEqual(@as(u64, 5), durable.next_seq);
+        try t.expectEqualStrings("m4", durable.lastEntryId().?);
+        try t.expectEqualStrings("typed-steering-rejected", stored.id);
+        try t.expectEqualStrings(stored.id, durable.id);
+        for (stored.entries.items, durable.entries.items) |current, saved| {
+            try t.expectEqualStrings(current.id, saved.id);
+            try t.expectEqualStrings(current.role, saved.role);
+            try t.expectEqualStrings(current.content, saved.content);
+            try t.expectEqualDeep(current.usage, saved.usage);
+        }
+        if (!cancel) try live.clearQueue();
+        const recovery_id = stored.next_seq;
+        try t.expectEqual(@as(u64, 8), recovery_id);
+        var recovery = try live.prompt("ordinary recovery", null);
+        defer recovery.deinit(a);
+        try t.expectEqualStrings("recovered", recovery.final_text);
+        var id: [32]u8 = undefined;
+        try t.expectEqualStrings(try std.fmt.bufPrint(&id, "m{d}", .{recovery_id}), stored.entries.items[4].id);
+        try t.expectEqualStrings("m8", stored.entries.items[4].id);
+        try t.expectEqual(@as(usize, 6), stored.entries.items.len);
+        try t.expect(witness.pairs == 0);
+    }
+}
+
+test "SDK typed steering receipts survive an earlier tool checkpoint and a later refused save" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Witness = struct {
+        owner: *AgentSession = undefined,
+        directory: []const u8,
+        stale: bool,
+        first: bool = false,
+        assistants: usize = 0,
+        tools: usize = 0,
+        clean: bool = true,
+        winner: bool = false,
+        pairs: usize = 0,
+
+        fn event(raw: ?*anyopaque, value: Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (value.kind == .user and !self.first) {
+                self.first = true;
+                self.stage() catch {
+                    self.clean = false;
+                };
+            } else if (value.kind == .assistant) {
+                self.assistants += 1;
+                if (self.stale and self.assistants == 3) {
+                    self.replaceAfterCheckpoint() catch {
+                        self.clean = false;
+                    };
+                }
+            } else if (value.kind == .tool_result) {
+                self.tools += 1;
+                if (!value.is_error) self.clean = false;
+                if (!self.stale and self.tools == 2) {
+                    self.owner.stageTypedFollowUpCustomMessage(.{ .custom_type = "late-unclaimed", .content = "never sent", .display = false }) catch {
+                        self.clean = false;
+                    };
+                    self.owner.followUp("retained follow draft") catch {
+                        self.clean = false;
+                    };
+                }
+            }
+        }
+        fn stage(self: *@This()) !void {
+            try self.owner.stageTypedSteeringCustomMessage(.{ .custom_type = "durable-one", .content = "durable first", .display = true });
+            try self.owner.steer("ordinary steering companion");
+            try self.owner.stageTypedSteeringCustomMessage(.{ .custom_type = "durable-two", .content = "durable second", .display = false });
+        }
+        fn replaceAfterCheckpoint(self: *@This()) !void {
+            // A separate ordinary owner opens the existing successful tool
+            // checkpoint and wins the subsequent save, never invoking a model.
+            var alternate = try createAgentSession(a, t.io, .{ .client = self.owner.client, .id = "typed-steering-save", .cwd = self.directory, .directory = self.directory, .stream = false });
+            defer alternate.deinit();
+            try t.expectEqual(@as(usize, 8), alternate.store.session.entries.items.len);
+            try alternate.sendCustomMessage(.{ .custom_type = "winner", .content = "independent saved row", .display = true });
+            self.winner = true;
+        }
+        fn receipt(raw: ?*anyopaque, value: CustomCommitEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const i = self.pairs / 2;
+            const expected: @FieldType(CustomCommitEvent, "kind") = if (self.pairs % 2 == 0) .message_start else .message_end;
+            const row = self.owner.store.session.entry(value.entry_id) orelse {
+                self.clean = false;
+                return;
+            };
+            if (i >= 2 or value.kind != expected or
+                !std.mem.eql(u8, value.message.custom_type, if (i == 0) "durable-one" else "durable-two") or
+                !std.mem.eql(u8, value.message.content, if (i == 0) "durable first" else "durable second") or
+                value.message.content.ptr != row.content.ptr or
+                value.message.display != (i == 0) or self.owner.queue.busy() or !self.owner.reading_archive or
+                self.owner.pending() != (if (self.stale) @as(usize, 0) else 1)) self.clean = false;
+            self.pairs += 1;
+            if (self.owner.abort() or self.owner.discardPendingLane(.followUp) != 0) self.clean = false;
+            var taken = self.owner.takePendingPlainTextDrafts(a) catch {
+                self.clean = false;
+                return;
+            };
+            defer taken.deinit();
+            if (taken.follow_up.len != 0 or taken.steering.len != 0) self.clean = false;
+        }
+    };
+    for ([_]bool{ false, true }) |stale| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const directory = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+        var mock = try ai.mock.MockModel.loadFromJson(a, if (stale)
+            \\[{"content":"initial tool","tool_calls":[{"id":"first-tool","name":"fixture-disabled","arguments":{}}]},
+            \\ {"content":"durable tool","tool_calls":[{"id":"second-tool","name":"fixture-disabled","arguments":{}}],"expect":{"roles":["tool","user","user","user"],"last_contains":"durable second"}},
+            \\ {"content":"later unsaved assistant","expect":{"roles":["assistant","tool"],"last_tool_call_id":"second-tool"}}]
+        else
+            \\[{"content":"initial tool","tool_calls":[{"id":"first-tool","name":"fixture-disabled","arguments":{}}]},
+            \\ {"content":"durable tool","tool_calls":[{"id":"second-tool","name":"fixture-disabled","arguments":{}}],"expect":{"roles":["tool","user","user","user"],"last_contains":"durable second"}},
+            \\ {"failure":"unavailable","expect":{"roles":["assistant","tool"],"last_tool_call_id":"second-tool"}}]
+        );
+        defer mock.deinit(a);
+        const options: Options = .{ .client = mock.client(), .id = "typed-steering-save", .cwd = directory, .directory = directory, .stream = false, .steering_mode = .all };
+        var live = try createAgentSession(a, t.io, options);
+        defer live.deinit();
+        var witness: Witness = .{ .owner = &live, .directory = directory, .stale = stale };
+        const result = live.promptInputWithTypedQueuedCustomMessages(.{ .text = "initial request" }, .{ .context = &witness, .receive = Witness.event }, .{ .context = &witness, .receive = Witness.receipt });
+        if (stale) {
+            try t.expectError(error.SessionChanged, result);
+            try t.expect(witness.winner and live.store.session.dirty);
+            try t.expectEqual(@as(usize, 9), live.store.session.entries.items.len);
+            var reopened = try createAgentSession(a, t.io, options);
+            defer reopened.deinit();
+            try t.expectEqual(@as(usize, 9), reopened.store.session.entries.items.len);
+            try t.expectEqualStrings("independent saved row", reopened.store.session.entries.items[8].content);
+            try t.expectEqualStrings("durable first", reopened.store.session.entries.items[3].content);
+            try t.expectEqualStrings("durable second", reopened.store.session.entries.items[5].content);
+        } else {
+            try t.expectError(error.ProviderUnavailable, result);
+            try t.expect(!witness.winner and !live.store.session.dirty);
+            try t.expectEqual(@as(usize, 8), live.store.session.entries.items.len);
+            try t.expectEqual(@as(usize, 1), live.pending());
+            const saved = try live.store.session.toJsonl(a);
+            defer a.free(saved);
+            const raw = try Io.Dir.cwd().readFileAlloc(t.io, live.store.path.?, a, .limited(64 * 1024));
+            defer a.free(raw);
+            try t.expectEqualStrings(saved, raw);
+            try live.clearQueue();
+        }
+        try t.expect(witness.clean and witness.pairs == 4 and witness.tools == 2 and mock.index == 3);
+        try t.expect(!live.running and !live.typed_steering_delivery and !live.typed_follow_up_delivery and !live.queue.typed_steering_enabled and !live.queue.typed_follow_up_enabled);
+        try t.expectEqual(@as(usize, 0), live.queue.count());
+    }
 }
 
 test "SDK typed active follow-up preserves lane order modes and private copied drafts" {
