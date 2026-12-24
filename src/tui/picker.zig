@@ -1130,11 +1130,20 @@ const Menu = struct {
         return hintLine(io, width, if (hint[hint.len - 1] == '|') hint[0 .. hint.len - 2] else "No tree shortcuts are bound.");
     }
 
-    fn shortcutCopy(self: *const Menu, key: Key) ?usize {
-        const copy = self.tree_copy orelse return null;
-        if (self.count == 0 or !copy.bindings.copiesMessage(key)) return null;
+    const CopyOutcome = union(enum) { ignored, selected: usize, retained };
+
+    fn shortcutCopy(self: *const Menu, key: Key) !CopyOutcome {
+        const copy = self.tree_copy orelse return .ignored;
+        if (self.count == 0 or !copy.bindings.copiesMessage(key)) return .ignored;
+        const original = self.matches[self.pos];
+        if (self.owned_tree_all_toggle and self.tree != null) if (copy.retained) |action| {
+            // Status and OSC 52 output do not re-filter, move focus or
+            // relinquish this picker. The caller owns the same copy policy.
+            try action.apply(action.context, original);
+            return .retained;
+        };
         copy.selected.* = true;
-        return self.matches[self.pos];
+        return .{ .selected = original };
     }
 
     fn printTreeCopyKeys(self: *const Menu, a: Allocator, io: Io, width: usize) !void {
@@ -1595,7 +1604,14 @@ const Menu = struct {
                     else => Key.control(b),
                 };
                 if (direct) |key| {
-                    if (self.shortcutCopy(key)) |row| return row;
+                    switch (try self.shortcutCopy(key)) {
+                        .ignored => {},
+                        .selected => |row| return row,
+                        .retained => {
+                            first = true;
+                            continue;
+                        },
+                    }
                     if (self.treeShortcut(key)) continue;
                     if (self.treeQueryDeleteShortcut(key)) continue;
                     // Displaced tree filter chords do not fall through to
@@ -1643,7 +1659,14 @@ const Menu = struct {
                     }
                     if (shortcut) |key| {
                         if (self.shortcutSave(key)) |choice| return choice;
-                        if (self.shortcutCopy(key)) |row| return row;
+                        switch (try self.shortcutCopy(key)) {
+                            .ignored => {},
+                            .selected => |row| return row,
+                            .retained => {
+                                first = true;
+                                continue;
+                            },
+                        }
                         if (self.transcript_moves) |bindings| {
                             if (bindings.get(key)) |movement| {
                                 self.transcriptMotion(movement);
@@ -1966,6 +1989,12 @@ pub const StartupSaveGesture = struct {
 pub const TreeCopyGesture = struct {
     bindings: *const keymap.Bindings,
     selected: *bool,
+    // The ordinary owned tree may retain the picker after the exact same
+    // authorized copy action. Other routes retain the selected-row receipt.
+    retained: ?struct {
+        context: *anyopaque,
+        apply: *const fn (*anyopaque, usize) anyerror!void,
+    } = null,
 };
 
 pub const SavedTitleEditor = struct {
