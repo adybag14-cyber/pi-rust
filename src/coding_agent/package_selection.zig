@@ -389,6 +389,9 @@ fn subtractPersonalPaletteMembers(a: Allocator, plan: RegisteredPlan, path: []co
     for (value.array.items) |item| {
         if (item != .string or item.string.len < 2 or (item.string[0] != '-' and !(allow_bang and item.string[0] == '!'))) return error.InvalidPackagePaletteFilter;
         const member = try packages.literalPaletteMember(item.string[1..]);
+        // A bang exclusion is a literal relative member with a parent;
+        // the optional "./" spelling cannot turn a bare filename into one.
+        if (item.string[0] == '!' and std.mem.indexOfScalar(u8, member, '/') == null) return error.InvalidPackagePaletteFilter;
         const index = for (inherited, 0..) |name, i| {
             if (std.mem.eql(u8, name, member)) break i;
         } else return error.InvalidPackagePaletteFilter;
@@ -654,6 +657,9 @@ fn parseMarkdownDenialsWithBang(a: Allocator, value: std.json.Value, comptime sk
         const spelling = if (std.mem.startsWith(u8, path, "./")) path[2..] else path;
         if (!std.mem.eql(u8, spelling, literal)) return invalid;
         if (item.string[0] == '!') {
+            // The bounded bang lane requires a slash after normalization.
+            // Preserve the old minus behavior for typed bare filenames.
+            if (std.mem.indexOfScalar(u8, literal, '/') == null) return invalid;
             const inherited = switch (bang.?) {
                 .unbound => return error.UnboundPersonalPackageDelta,
                 .untyped => return error.ProjectPackageDeltaRequiresTypedMembers,
@@ -3145,6 +3151,43 @@ test "held personal bang subtractions require exact retained typed members in ev
         try t.expectError(attempt.failure, Fixture.combined(a, palette_delta, cwd, base, attempt.selected, true));
         try t.expectError(attempt.failure, Fixture.colors(a, palette_delta, cwd, base, attempt.selected));
     }
+    // A retained bare filename is valid in the prior minus lane but is
+    // outside the bounded bang spelling, even with a portable dot prefix.
+    var bare_plan = plan;
+    bare_plan.personal_filters = &.{.{
+        .path = personal.path,
+        .members = &.{"color.json"},
+        .skill_members = &.{"skill.md"},
+        .prompt_members = &.{"prompt.md"},
+        .exact_registry_path = true,
+    }};
+    for ([_][]const u8{ "!", "!./" }) |marker| {
+        const skill_name = try std.fmt.allocPrint(a, "{s}skill.md", .{marker});
+        const prompt_name = try std.fmt.allocPrint(a, "{s}prompt.md", .{marker});
+        const theme_name = try std.fmt.allocPrint(a, "{s}color.json", .{marker});
+        const bare_skill = try Fixture.settings(a, .{ .source = source, .skills = &.{skill_name} });
+        const bare_prompt = try Fixture.settings(a, .{ .source = source, .prompts = &.{prompt_name} });
+        const bare_theme = try Fixture.settings(a, .{ .source = source, .themes = &.{theme_name} });
+        try t.expectError(error.InvalidPackageSkillFilter, Fixture.combined(a, bare_skill, cwd, base, bare_plan, false));
+        try t.expectError(error.InvalidPackagePromptFilter, Fixture.combined(a, bare_prompt, cwd, base, bare_plan, false));
+        try t.expectError(error.InvalidPackagePaletteFilter, Fixture.combined(a, bare_theme, cwd, base, bare_plan, true));
+        try t.expectError(error.InvalidPackagePaletteFilter, Fixture.colors(a, bare_theme, cwd, base, bare_plan));
+    }
+    for ([_][]const u8{ "-", "-./" }) |marker| {
+        const skill_name = try std.fmt.allocPrint(a, "{s}skill.md", .{marker});
+        const prompt_name = try std.fmt.allocPrint(a, "{s}prompt.md", .{marker});
+        const theme_name = try std.fmt.allocPrint(a, "{s}color.json", .{marker});
+        const bare_minus = try Fixture.settings(a, .{ .source = source, .skills = &.{skill_name}, .prompts = &.{prompt_name}, .themes = &.{theme_name} });
+        for ([_]?[]const u8{ null, base }) |scope| {
+            const denied = (try Fixture.combined(a, bare_minus, cwd, scope, bare_plan, true)).personalDenials(personal.path);
+            try t.expectEqual(@as(usize, 1), denied.skills.len);
+            try t.expectEqual(@as(usize, 1), denied.prompts.len);
+            try t.expectEqualStrings("skill.md", denied.skills[0]);
+            try t.expectEqualStrings("prompt.md", denied.prompts[0]);
+            try t.expectEqual(@as(usize, 0), (try Fixture.colors(a, bare_minus, cwd, scope, bare_plan)).forPersonalPath(bare_plan, personal.path).?.len);
+        }
+    }
+
     // Empty typed lists are not a wildcard membership proof.
     var empty = plan;
     empty.personal_filters = &.{.{ .path = personal.path, .members = &.{}, .skill_members = &.{}, .prompt_members = &.{}, .exact_registry_path = true }};
