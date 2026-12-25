@@ -561,7 +561,12 @@ fn parseInstalledProjectMembers(a: Allocator, value: std.json.Value, comptime ki
             continue;
         }
         const member = switch (kind) {
-            .skill => if (subtract and !literal_only) try literalInstalledSkillExclusion(raw) else try packages.literalSkillMember(raw),
+            .skill => if (subtract and !literal_only) try literalInstalledSkillExclusion(raw) else packages.literalSkillMember(raw) catch |err| parent: {
+                if (!restore) return err;
+                const path = try literalInstalledSkillExclusion(raw);
+                if (std.mem.indexOfScalar(u8, path, '/') == null) return err;
+                break :parent path;
+            },
             .prompt => try packages.literalPromptMember(raw),
             .palette => try packages.literalPaletteMember(raw),
         };
@@ -619,11 +624,15 @@ fn parseInstalledProjectMembers(a: Allocator, value: std.json.Value, comptime ki
 
     var restored = [_]bool{false} ** max;
     for (restorations[0..restoration_count]) |member| {
-        // '+' may only restore one of the explicitly positive file
-        // literals in this category. It cannot discover or add a member.
-        const index: usize = for (positives[0..positive_count], 0..) |name, i| {
+        // Exact listed files win, including an otherwise ambiguous .md
+        // spelling. A held skill parent can restore only its listed marker.
+        const exact: ?usize = for (positives[0..positive_count], 0..) |name, i| {
             if (std.mem.eql(u8, member, name)) break i;
-        } else return invalid_path;
+        } else null;
+        const index = exact orelse if (kind == .skill and std.mem.indexOfScalar(u8, member, '/') != null)
+            (try installedSkillMarkerParent(positives[0..positive_count], member)) orelse return invalid_path
+        else
+            return invalid_path;
         if (restored[index]) return duplicate;
         restored[index] = true;
     }
