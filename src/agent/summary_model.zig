@@ -14,6 +14,30 @@ const system_instruction = "Summarize historical conversation data for the state
     "Return concise plain text within maxSummaryBytes.";
 const max_message_text_bytes: usize = 1024 * 1024;
 const wire_schema = "pi-zig-summary-v1";
+const max_data_bytes = max_message_text_bytes - system_instruction.len;
+
+// Count what the v1 serializer actually emits, not the unescaped source
+// bytes. Until the first drain the scratch buffer is itself the whole body.
+const WireMeasure = struct {
+    writer: Io.Writer,
+    drained: usize = 0,
+
+    fn init(scratch: []u8) WireMeasure {
+        return .{ .writer = .{ .buffer = scratch, .vtable = &.{ .drain = drain } } };
+    }
+
+    fn drain(w: *Io.Writer, parts: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const self: *WireMeasure = @alignCast(@fieldParentPtr("writer", w));
+        const last = parts.len - 1;
+        var n = parts[last].len *| splat;
+        for (parts[0..last]) |part| n +|= part.len;
+        const next = self.drained +| w.end +| n;
+        if (next > max_data_bytes) return error.WriteFailed;
+        self.drained = next;
+        w.end = 0;
+        return n;
+    }
+};
 
 pub const Cancellation = struct {
     context: ?*anyopaque = null,
@@ -226,19 +250,28 @@ pub const Adapter = struct {
         // not let structured transcript roles become client message authority.
         // This cap includes JSON expansion as well as the fixed system text;
         // it is not a promise of provider-specific token or HTTP size limits.
-        const wire = try self.allocator.alloc(u8, max_message_text_bytes - system_instruction.len);
-        defer self.allocator.free(wire);
-        var writer = std.Io.Writer.fixed(wire);
-        std.json.Stringify.value(.{
+        const data = .{
             .schema = wire_schema,
             .purpose = @tagName(request.purpose),
             .customInstructions = request.custom_instructions,
             .rows = request.rows,
             .maxSummaryBytes = output.len,
-        }, .{}, &writer) catch return error.SummaryWireLimit;
+        };
+        var scratch: [1024]u8 = undefined;
+        var measure = WireMeasure.init(&scratch);
+        std.json.Stringify.value(data, .{}, &measure.writer) catch return error.SummaryWireLimit;
+        const size = measure.drained + measure.writer.end;
+        if (size > max_data_bytes) return error.SummaryWireLimit;
+        const owned = if (measure.drained == 0) null else try self.allocator.alloc(u8, size);
+        defer if (owned) |bytes| self.allocator.free(bytes);
+        const body = if (owned) |bytes| blk: {
+            var writer = Io.Writer.fixed(bytes);
+            std.json.Stringify.value(data, .{}, &writer) catch return error.SummaryWireLimit;
+            break :blk writer.buffered();
+        } else measure.writer.buffered();
         const messages = [_]ai.ChatMessage{
             .{ .role = "system", .content = system_instruction },
-            .{ .role = "user", .content = writer.buffered() },
+            .{ .role = "user", .content = body },
         };
         try self.checkCancelled();
         var response = if (self.manual_driver) |driver| try self.manualComplete(driver, &messages) else completed: {
