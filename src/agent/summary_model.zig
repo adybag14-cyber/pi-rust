@@ -403,6 +403,104 @@ fn expectUsage(observed: Observation) !void {
     try t.expect(observed.response_observed.image_output_split == null);
 }
 
+const ExactWireWitness = struct {
+    expected: []const u8,
+    calls: usize = 0,
+
+    // Write the previous v1 envelope independently of the new size meter.
+    fn reference(a: Allocator, request: summary.Request) ![]u8 {
+        return std.json.Stringify.valueAlloc(a, .{
+            .schema = "pi-zig-summary-v1",
+            .purpose = @tagName(request.purpose),
+            .customInstructions = request.custom_instructions,
+            .rows = request.rows,
+            .maxSummaryBytes = @as(usize, 64),
+        }, .{});
+    }
+
+    fn complete(ctx: *anyopaque, a: Allocator, messages: []const ai.ChatMessage, tools: []const u8) !ai.ModelResponse {
+        const self: *ExactWireWitness = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        try std.testing.expectEqualStrings("[]", tools);
+        try std.testing.expectEqual(@as(usize, 2), messages.len);
+        try std.testing.expectEqualStrings("system", messages[0].role);
+        try std.testing.expectEqualStrings(system_instruction, messages[0].content);
+        try std.testing.expectEqualStrings("user", messages[1].role);
+        try std.testing.expectEqualStrings(self.expected, messages[1].content);
+        return .{ .content = try a.dupe(u8, "ok"), .tool_calls = &.{}, .usage = Fictional.reported_usage };
+    }
+
+    fn run(request: summary.Request, expected: []const u8, budget: usize, failure: ?anyerror) !void {
+        const t = std.testing;
+        const memory = try t.allocator.alloc(u8, budget);
+        defer t.allocator.free(memory);
+        var tiny = std.heap.FixedBufferAllocator.init(memory);
+        var fake: ExactWireWitness = .{ .expected = expected };
+        var adapter: Adapter = .{ .allocator = tiny.allocator(), .client = .{ .ptr = &fake, .completeFn = complete } };
+        var output: [64]u8 = undefined;
+        const result = adapter.provider().generate(request, &output);
+        if (failure) |err| {
+            try t.expectError(err, result);
+            try t.expectEqual(@as(usize, 0), fake.calls);
+            try t.expect(adapter.observation() == .not_invoked);
+        } else {
+            try t.expectEqualStrings("ok", try result);
+            try t.expectEqual(@as(usize, 1), fake.calls);
+            try expectUsage(adapter.observation());
+        }
+        try t.expectEqual(@as(usize, 0), tiny.end_index);
+    }
+};
+
+test "bounded v1 summary envelopes fit constrained embedders for both purposes" {
+    const t = std.testing;
+    const large = "quoted \"\n\\ \u{03bb}" ** 280;
+    for ([_]summary.Purpose{ .compaction, .branch }) |purpose| {
+        for ([_][]const u8{ "small \"\x01\" \u{03bb}", large }, 0..) |text, i| {
+            const request: summary.Request = .{
+                .purpose = purpose,
+                .custom_instructions = "line 1\n\"line 2\"",
+                .rows = &.{ .{ .role = "user", .text = text }, .{ .role = "assistant", .text = "reply" } },
+            };
+            const expected = try ExactWireWitness.reference(t.allocator, request);
+            defer t.allocator.free(expected);
+            // Exactly two bytes for the client's owned response. Only the
+            // larger body may consume its exact encoded size in addition.
+            try ExactWireWitness.run(request, expected, if (i == 0) 2 else expected.len + 2, null);
+            if (i != 0) try ExactWireWitness.run(request, expected, expected.len - 1, error.OutOfMemory);
+        }
+    }
+}
+
+test "expanded v1 summary enforces the exact system plus data byte boundary before allocation" {
+    const t = std.testing;
+    for ([_]summary.Purpose{ .compaction, .branch }) |purpose| {
+        var rows = [_]summary.Row{.{ .role = "user", .text = "" }};
+        const request: summary.Request = .{ .purpose = purpose, .custom_instructions = "", .rows = &rows };
+        const skeleton = try ExactWireWitness.reference(t.allocator, request);
+        defer t.allocator.free(skeleton);
+        for ([_]usize{ max_data_bytes - 1, max_data_bytes, max_data_bytes + 1 }) |size| {
+            const room = size - skeleton.len;
+            // Each byte 0x01 is a six-byte JSON escape. The unencoded
+            // fixture remains below the provider's separate input cap.
+            const escaped = room / 6;
+            const input = try t.allocator.alloc(u8, escaped + room % 6);
+            defer t.allocator.free(input);
+            @memset(input[0..escaped], 1);
+            @memset(input[escaped..], 'x');
+            rows[0].text = input;
+            const expected = try ExactWireWitness.reference(t.allocator, request);
+            defer t.allocator.free(expected);
+            try t.expectEqual(size, expected.len);
+            if (size > max_data_bytes) {
+                try ExactWireWitness.run(request, expected, 0, error.SummaryWireLimit);
+            } else {
+                try ExactWireWitness.run(request, expected, size + 2, null);
+            }
+        }
+    }
+}
+
 const ManualFictional = struct {
     const Mode = enum { waiting_failure, waiting_usage, waiting_zero, waiting_missing, waiting_image, immediate_usage, immediate_failure };
     io: Io,
