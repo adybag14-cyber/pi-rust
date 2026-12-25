@@ -1342,6 +1342,12 @@ const Menu = struct {
         }
     }
 
+    fn appendQuery(self: *Menu, bytes: []const u8) void {
+        if (bytes.len > self.query.len - self.len) return;
+        @memcpy(self.query[self.len..][0..bytes.len], bytes);
+        self.changeQueryLength(self.len + bytes.len);
+    }
+
     fn changeQueryLength(self: *Menu, next_len: usize) void {
         if (self.owned_tree_all_toggle and self.tree != null) {
             if (next_len == self.len) return;
@@ -1653,9 +1659,13 @@ const Menu = struct {
                         };
                     };
                     var shortcut: ?Key = null;
+                    var tree_literal: ?u8 = null;
                     var motion: ?@import("wheel.zig").Motion = null;
                     const action: editor.Action = switch (b) {
-                        0x1b => try editor.escapeWithWheel(reader, &shortcut, if (self.transcript_wheel != null) &motion else null),
+                        0x1b => if (self.owned_tree_all_toggle and self.tree != null)
+                            try editor.escapeOwnedTreeQuery(reader, &shortcut, &tree_literal)
+                        else
+                            try editor.escapeWithWheel(reader, &shortcut, if (self.transcript_wheel != null) &motion else null),
                         0x10 => .older,
                         else => .newer,
                     };
@@ -1710,6 +1720,10 @@ const Menu = struct {
                         // A removed modified chord does not fall back to the
                         // ordinary arrow behavior. Other surfaces stay unchanged.
                         if (self.tree != null and key.isTreeBranchChord()) continue;
+                    }
+                    if (tree_literal) |byte| {
+                        self.appendQuery(&.{byte});
+                        continue;
                     }
                     switch (action) {
                         .older => {
@@ -1768,9 +1782,7 @@ const Menu = struct {
                     bytes[0] = b;
                     for (bytes[1..n]) |*v| v.* = try reader.takeByte();
                     if (!std.unicode.utf8ValidateSlice(bytes[0..n])) return error.InvalidInput;
-                    if (self.len + n > self.query.len) continue;
-                    @memcpy(self.query[self.len..][0..n], bytes[0..n]);
-                    self.changeQueryLength(self.len + n);
+                    self.appendQuery(bytes[0..n]);
                 },
             }
         }

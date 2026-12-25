@@ -859,7 +859,21 @@ pub fn escape(reader: *Io.Reader, shortcut: *?keys.Key) !Action {
 }
 
 pub fn escapeWithWheel(reader: *Io.Reader, shortcut: *?keys.Key, motion: ?*?@import("wheel.zig").Motion) !Action {
-    return decodeEscape(reader, shortcut, motion, null);
+    return decodeEscape(reader, shortcut, motion, null, null);
+}
+
+pub fn escapeOwnedTreeQuery(reader: *Io.Reader, shortcut: *?keys.Key, literal: *?u8) !Action {
+    return decodeEscape(reader, shortcut, null, null, literal);
+}
+
+fn treeQueryAscii(sequence: []const u8) ?u8 {
+    var n: usize = 0;
+    while (n < sequence.len and std.ascii.isDigit(sequence[n])) n += 1;
+    if (n < 2 or n > 3 or sequence[0] == '0') return null;
+    const suffix = sequence[n..];
+    if (!eq(suffix, "u") and !eq(suffix, ";1u") and !eq(suffix, ";1:1u") and !eq(suffix, ";1:2u")) return null;
+    const byte = std.fmt.parseInt(u8, sequence[0..n], 10) catch return null;
+    return if (byte >= ' ' and byte <= '~') byte else null;
 }
 
 fn decodeEscape(
@@ -867,6 +881,7 @@ fn decodeEscape(
     shortcut: *?keys.Key,
     motion: ?*?@import("wheel.zig").Motion,
     backward_released: ?*bool,
+    tree_literal: ?*?u8,
 ) !Action {
     const initial = try reader.takeByte();
     switch (initial) {
@@ -971,6 +986,9 @@ fn decodeEscape(
         }
         if (eq(key, "200~") and initial == '[') return .paste;
         if (eq(key, "201~")) return error.InvalidPaste;
+        if (initial == '[' and shortcut.* == null) {
+            if (tree_literal) |literal| literal.* = treeQueryAscii(key);
+        }
         return .ignore;
     }
     return error.InvalidInput;
@@ -1394,7 +1412,7 @@ pub fn editWithOwnedChooser(reader: *Io.Reader, a: Allocator, io: ?Io, initial_o
         }
         var shortcut = keys.Key.editorControl(raw);
         var backward_released = false;
-        const escaped: ?Action = if (raw == 0x1b) try decodeEscape(reader, &shortcut, null, &backward_released) else null;
+        const escaped: ?Action = if (raw == 0x1b) try decodeEscape(reader, &shortcut, null, &backward_released, null) else null;
         if (backward_released and jump != null and jump.? == .backward) {
             pending_jump = jump;
             edits.typed = prior_typed;
