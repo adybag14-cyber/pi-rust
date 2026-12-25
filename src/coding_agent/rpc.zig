@@ -10,6 +10,7 @@ const agent = @import("../agent/root.zig");
 const loop = @import("../agent/loop.zig");
 const summary_model = @import("../agent/summary_model.zig");
 const summary_attempt = @import("../agent/summary_attempt.zig");
+const rpc_confirmation = @import("summary_confirmation.zig");
 const session = agent.session;
 const live_state = @import("live_state.zig");
 const resources = @import("resources.zig");
@@ -830,6 +831,53 @@ pub const ScopedSubmission = struct {
     binding: ManualSummaryBinding,
 };
 
+/// A single owned presentation on the serialized RPC input thread. Neither the
+/// request text nor the one-shot capability escapes through this handle. The
+/// server, its live state and the confirmation owner must outlive the handle;
+/// borrowed details expire at deinit. Dispose exactly once.
+pub const PresentedManualSummary = opaque {
+    const Held = struct {
+        allocator: Allocator,
+        server: *Server,
+        live: *const live_state.LiveState,
+        binding: ManualSummaryBinding,
+        confirmation: *rpc_confirmation.Confirmation,
+    };
+
+    fn held(self: *PresentedManualSummary) *Held {
+        return @ptrCast(@alignCast(self));
+    }
+
+    pub fn details(self: *const PresentedManualSummary) rpc_confirmation.Details {
+        const state: *const Held = @ptrCast(@alignCast(self));
+        return state.confirmation.details();
+    }
+
+    pub fn decline(self: *PresentedManualSummary) void {
+        self.held().confirmation.decline();
+    }
+
+    /// Only the explicit affirmative UI action calls this. The original
+    /// frontier is immutable; the ordinary scoped dispatch checks it against
+    /// the command actually received. A bad owner consumes this offer too.
+    pub fn affirmAndSubmit(self: *PresentedManualSummary, server: *Server, text: []const u8) !bool {
+        const state = self.held();
+        defer state.confirmation.decline();
+        if (state.server != server or state.live != server.live or state.live != state.confirmation.owner.live)
+            return error.SummaryConfirmationOwnerMismatch;
+        const approval = try state.confirmation.affirm();
+        return server.lineConfirmed(text, .{ .approval = approval, .binding = state.binding });
+    }
+
+    pub fn deinit(self: *PresentedManualSummary) void {
+        const state = self.held();
+        const a = state.allocator;
+        state.confirmation.decline();
+        state.confirmation.deinit(a);
+        a.destroy(state);
+    }
+};
+
 const ManualSource = union(enum) {
     host: ManualSummaryHost,
     factory: ManualSummaryFactory,
@@ -1371,6 +1419,24 @@ pub const Server = struct {
             if (eq(id, m.id)) return m;
         }
         return .{ .provider = self.provider, .id = id, .name = id, .api = self.live.agent_cfg.api };
+    }
+
+    /// Prepare the request binding and inert, selected-model confirmation
+    /// together, before showing details or accepting an affirmative action.
+    /// No authorization or mutable offer slot is installed on the server.
+    pub fn prepareManualSummary(self: *Server, owner: *rpc_confirmation.Owner, id: ?ManualSummaryRequestId, literal_focus: ?[]const u8, purpose: agent.compaction.summary_provider.Purpose) !*PresentedManualSummary {
+        if (owner.live != self.live) return error.SummaryConfirmationOwnerMismatch;
+        if (purpose != .compaction or !self.concurrent) return error.SummaryConfirmationRequestMismatch;
+        const a = self.live.gpa;
+        const binding = try self.captureManualSummaryBinding(a, id, literal_focus, purpose);
+        const confirmation = try owner.prepare(a, purpose);
+        errdefer {
+            confirmation.decline();
+            confirmation.deinit(a);
+        }
+        const state = try a.create(PresentedManualSummary.Held);
+        state.* = .{ .allocator = a, .server = self, .live = self.live, .binding = binding, .confirmation = confirmation };
+        return @ptrCast(state);
     }
 
     /// Capture locally on the serialized input owner at affirmation.
