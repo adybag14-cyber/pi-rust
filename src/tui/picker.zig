@@ -210,6 +210,7 @@ const Menu = struct {
     fork_newest_matching: bool = false,
     fork_escape_timeout_ms: ?u16 = null,
     tree_escape_timeout_ms: ?u16 = null,
+    summary_question_escape_timeout_ms: ?u16 = null,
     tree_copy: ?TreeCopyGesture = null,
     picker_moves: keymap.PickerMoveBindings = .{},
     transcript_moves: ?keymap.TranscriptBindings = null,
@@ -1640,7 +1641,7 @@ const Menu = struct {
                 0x15 => self.changeQueryLength(0),
                 8, 127 => self.changeQueryLength(@import("grapheme.zig").previous(self.query[0..self.len], self.len)),
                 0x1b, '\t', 0x10, 0x0e => {
-                    const escape_timeout = if (self.tree_escape_timeout_ms != null) self.tree_escape_timeout_ms else self.fork_escape_timeout_ms;
+                    const escape_timeout = if (self.tree_escape_timeout_ms != null) self.tree_escape_timeout_ms else if (self.summary_question_escape_timeout_ms != null) self.summary_question_escape_timeout_ms else self.fork_escape_timeout_ms;
                     if (b == 0x1b) if (escape_timeout) |timeout_ms| {
                         if (io) |channel| switch (try tty.waitOwnedForkEscapeByte(reader, channel, timeout_ms)) {
                             .expired => {
@@ -2242,11 +2243,11 @@ test "owned tree Ctrl+B and Ctrl+F page using effective editor actions and retai
 }
 
 pub fn selectMenuWithKeys(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys) !?usize {
-    return selectMenuImpl(a, io, reader, title, labels, initial, layout, bindings, null, false, null);
+    return selectMenuImpl(a, io, reader, title, labels, initial, layout, bindings, null, false, null, null);
 }
 
 pub fn selectForkMenuWithEscapeTimeout(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, moves: keymap.PickerMoveBindings, timeout_ms: ?u16, cancelled: ?*bool) !?usize {
-    return selectMenuImpl(a, io, reader, title, labels, initial, .flat, .{ .moves = moves }, cancelled, true, timeout_ms);
+    return selectMenuImpl(a, io, reader, title, labels, initial, .flat, .{ .moves = moves }, cancelled, true, timeout_ms, null);
 }
 
 pub const OwnedPickerExit = union(enum) {
@@ -2265,12 +2266,22 @@ pub fn selectMenuWithOwnedCancel(a: Allocator, io: Io, reader: *Io.Reader, title
     if (bindings.transcript != null or bindings.startup_save != null or bindings.editable_saved != null)
         return error.InvalidPickerSelection;
     var cancelled = false;
-    if (try selectMenuImpl(a, io, reader, title, labels, initial, layout, bindings, &cancelled, false, null)) |choice|
+    if (try selectMenuImpl(a, io, reader, title, labels, initial, layout, bindings, &cancelled, false, null, null)) |choice|
         return .{ .selected = choice };
     return if (cancelled) .cancelled else .closed;
 }
 
-fn selectMenuImpl(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys, cancelled: ?*bool, fork_newest_matching: bool, fork_escape_timeout_ms: ?u16) !?usize {
+/// The ordinary owned tree's internal summary question is the only flat
+/// picker with this standalone-Escape cancellation path. Other flat menus,
+/// parked pickers and the existing fork route keep their previous semantics.
+pub fn selectOwnedBranchSummaryQuestion(a: Allocator, io: Io, reader: *Io.Reader, moves: keymap.PickerMoveBindings, timeout_ms: ?u16, cancelled: *bool) !?usize {
+    cancelled.* = false;
+    return selectMenuImpl(a, io, reader, "Summarize branch? (configured callback)", &.{
+        "No summary", "Summarize", "Summarize with custom prompt",
+    }, 0, .flat, .{ .moves = moves }, cancelled, false, null, timeout_ms);
+}
+
+fn selectMenuImpl(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: Layout, bindings: PickerKeys, cancelled: ?*bool, fork_newest_matching: bool, fork_escape_timeout_ms: ?u16, summary_question_escape_timeout_ms: ?u16) !?usize {
     if (bindings.startup_save) |save| {
         const expected: keymap.StartupSave = switch (layout) {
             .model_select, .models => .@"app.models.save",
@@ -2398,6 +2409,7 @@ fn selectMenuImpl(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
         .fork_newest_matching = fork_newest_matching,
         .fork_escape_timeout_ms = fork_escape_timeout_ms,
         .tree_escape_timeout_ms = if (tree != null and bindings.owned_tree_all_toggle and cancelled == null) bindings.tree_escape_timeout_ms else null,
+        .summary_question_escape_timeout_ms = summary_question_escape_timeout_ms,
         .tree_copy = bindings.tree_copy,
         .can_thread = layout == .saved and layout.saved.can_thread,
         .initial_threaded = layout == .saved and layout.saved.can_thread,
@@ -2408,49 +2420,201 @@ fn selectMenuImpl(a: Allocator, io: Io, reader: *Io.Reader, title: []const u8, l
     defer if (menu.threads) |rows| a.free(rows);
     const keyboard = Keyboard.enter(io) orelse return error.PickerUnavailable;
     menu.owned_wrapped_idle = tty.idle_composer_resize and bindings.owned_wrapped_idle and menu.transcript_originals != null;
-    var restore = true;
-    defer if (restore) keyboard.restore() catch {};
     menu.terminal_rows = keyboard.rows;
     menu.page = menu.pageFor(keyboard.rows);
-    try render.printLine(io, title);
-    if (order != null) {
-        try menu.printModelScopeKeys(a, io, keyboard.columns);
+    return runPickerTerminal(keyboard, PickerTerminalUI{
+        .a = a,
+        .io = io,
+        .reader = reader,
+        .title = title,
+        .initial = initial,
+        .width = keyboard.columns,
+        .menu = &menu,
+    }, menu.transcript_wheel != null);
+}
+
+const PickerTerminalUI = struct {
+    a: Allocator,
+    io: Io,
+    reader: *Io.Reader,
+    title: []const u8,
+    initial: usize,
+    width: usize,
+    menu: *Menu,
+
+    fn paint(self: PickerTerminalUI) !void {
+        const menu = self.menu;
+        try render.printLine(self.io, self.title);
+        if (menu.order != null) try menu.printModelScopeKeys(self.a, self.io, self.width);
+        if (menu.saved != null) try menu.printResumeKeys(self.a, self.io, self.width);
+        if (menu.tree != null) {
+            try render.printLine(self.io, "Left fold/parent | Right expand/child | * active tip");
+            try menu.printTreeKeys(self.a, self.io, self.width);
+            try menu.printTreeCopyKeys(self.a, self.io, self.width);
+        }
+        try menu.printSaveKeys(self.a, self.io, self.width);
+        const footer = if (menu.order != null)
+            (if (menu.scopeControlSApplies()) "Type to filter | Space toggle | Enter/Ctrl+S apply | Ctrl+C cancel" else "Type to filter | Space toggle | Enter apply | Ctrl+C cancel")
+        else if (menu.checked != null)
+            "Filter | Space toggle | Ctrl+A all | Ctrl+X none | Enter apply | Ctrl+C cancel"
+        else if (menu.editable_tree != null and menu.tree_keys.isDefault())
+            "Filter | Shift+L (encoded) edit label | Enter select | Ctrl+C cancel"
+        else if (menu.picker_moves.isDefault())
+            "Type to filter | Up/Down | Enter select | Ctrl+C cancel"
+        else
+            "Type to filter | Configured picker keys | Enter select | Ctrl+C cancel";
+        try Menu.hintLine(self.io, self.width, footer);
     }
-    if (saved != null) {
-        try menu.printResumeKeys(a, io, keyboard.columns);
+
+    fn enableMouse(self: PickerTerminalUI) !void {
+        try render.writeAll(self.io, "\x1b[?1000h\x1b[?1006h");
     }
-    if (tree != null) {
-        try render.printLine(io, "Left fold/parent | Right expand/child | * active tip");
-        try menu.printTreeKeys(a, io, keyboard.columns);
-        try menu.printTreeCopyKeys(a, io, keyboard.columns);
+
+    fn disableMouse(self: PickerTerminalUI) !void {
+        try render.writeAll(self.io, "\x1b[?1006l\x1b[?1000l");
     }
-    try menu.printSaveKeys(a, io, keyboard.columns);
-    const footer = if (order != null)
-        (if (menu.scopeControlSApplies()) "Type to filter | Space toggle | Enter/Ctrl+S apply | Ctrl+C cancel" else "Type to filter | Space toggle | Enter apply | Ctrl+C cancel")
-    else if (checked != null)
-        "Filter | Space toggle | Ctrl+A all | Ctrl+X none | Enter apply | Ctrl+C cancel"
-    else if (menu.editable_tree != null and menu.tree_keys.isDefault())
-        "Filter | Shift+L (encoded) edit label | Enter select | Ctrl+C cancel"
-    else if (menu.picker_moves.isDefault())
-        "Type to filter | Up/Down | Enter select | Ctrl+C cancel"
-    else
-        "Type to filter | Configured picker keys | Enter select | Ctrl+C cancel";
-    try Menu.hintLine(io, keyboard.columns, footer);
-    // Request mouse events only inside the explicitly opted-in transcript
-    // picker. Restore them before returning to the composer on every path.
-    var mouse = menu.transcript_wheel != null;
-    const disable_mouse = "\x1b[?1006l\x1b[?1000l";
-    defer if (mouse) render.writeAll(io, disable_mouse) catch {};
-    if (mouse) try render.writeAll(io, "\x1b[?1000h\x1b[?1006h");
-    const choice = try menu.choose(a, reader, io, keyboard.columns, initial);
-    if (mouse) {
-        try render.writeAll(io, disable_mouse);
-        mouse = false;
+
+    fn choose(self: PickerTerminalUI) !?usize {
+        return self.menu.choose(self.a, self.reader, self.io, self.width, self.initial);
     }
+
+    fn finish(self: PickerTerminalUI) !void {
+        try render.writeAll(self.io, "\n");
+    }
+};
+
+fn pickerTerminalBody(ui: anytype, wants_mouse: bool, mouse_attempted: *bool) !?usize {
+    try ui.paint();
+    if (wants_mouse) {
+        // A failed enable might have partially written the control sequence.
+        // From the first enable attempt onward, cleanup owns one disable.
+        mouse_attempted.* = true;
+        try ui.enableMouse();
+    }
+    return ui.choose();
+}
+
+// The acquired keyboard belongs to this single exit boundary. Capture all
+// body errors, clean up admitted mouse mode before restoring the keyboard,
+// and never perform another terminal operation after restoration fails.
+fn runPickerTerminal(keyboard: anytype, ui: anytype, wants_mouse: bool) !?usize {
+    var mouse_attempted = false;
+    const answer = pickerTerminalBody(ui, wants_mouse, &mouse_attempted);
+    const mouse_cleanup: anyerror!void = if (mouse_attempted) ui.disableMouse() else {};
     keyboard.restore() catch return error.TerminalRestoreFailed;
-    restore = false;
-    try render.writeAll(io, "\n");
+    const choice = try answer;
+    try mouse_cleanup;
+    try ui.finish();
     return choice;
+}
+
+test "shared picker restores once after body and mouse failures with fatal precedence" {
+    const t = std.testing;
+    const Event = enum { paint, enable_mouse, choose, disable_mouse, restore, finish };
+    const Mode = enum { normal, paint_failed, enable_failed, read_failed, nested_fatal };
+    const Trace = struct {
+        events: [8]Event = undefined,
+        len: usize = 0,
+
+        fn record(self: *@This(), event: Event) void {
+            self.events[self.len] = event;
+            self.len += 1;
+        }
+    };
+    const FakeKeyboard = struct {
+        trace: *Trace,
+        fails: bool,
+
+        fn restore(self: @This()) !void {
+            self.trace.record(.restore);
+            if (self.fails) return error.FictionalTerminalRestoreFailed;
+        }
+    };
+    const Fixture = struct {
+        trace: *Trace,
+        mode: Mode,
+        selected: ?usize,
+        cleanup_fails: bool,
+        finish_fails: bool,
+
+        fn paint(self: *@This()) !void {
+            self.trace.record(.paint);
+            if (self.mode == .paint_failed) return error.WriteFailed;
+        }
+
+        fn enableMouse(self: *@This()) !void {
+            self.trace.record(.enable_mouse);
+            if (self.mode == .enable_failed) return error.WriteFailed;
+        }
+
+        fn choose(self: *@This()) !?usize {
+            self.trace.record(.choose);
+            if (self.mode == .read_failed) return error.ReadFailed;
+            if (self.mode == .nested_fatal) return error.TerminalRestoreFailed;
+            return self.selected;
+        }
+
+        fn disableMouse(self: *@This()) !void {
+            self.trace.record(.disable_mouse);
+            if (self.cleanup_fails) return error.WriteFailed;
+        }
+
+        fn finish(self: *@This()) !void {
+            self.trace.record(.finish);
+            if (self.finish_fails) return error.WriteFailed;
+        }
+    };
+    const Case = struct {
+        mouse: bool = false,
+        mode: Mode = .normal,
+        selected: ?usize = 2,
+        cleanup_fails: bool = false,
+        finish_fails: bool = false,
+        prefix: []const Event,
+        expects_finish: bool = false,
+        expected_error: ?anyerror = null,
+    };
+    for ([_]Case{
+        .{ .prefix = &.{ .paint, .choose }, .expects_finish = true },
+        .{ .selected = null, .prefix = &.{ .paint, .choose }, .expects_finish = true },
+        .{ .mode = .paint_failed, .prefix = &.{.paint}, .expected_error = error.WriteFailed },
+        .{ .mode = .read_failed, .prefix = &.{ .paint, .choose }, .expected_error = error.ReadFailed },
+        .{ .mode = .nested_fatal, .prefix = &.{ .paint, .choose }, .expected_error = error.TerminalRestoreFailed },
+        .{ .mouse = true, .prefix = &.{ .paint, .enable_mouse, .choose, .disable_mouse }, .expects_finish = true },
+        .{ .mouse = true, .selected = null, .prefix = &.{ .paint, .enable_mouse, .choose, .disable_mouse }, .expects_finish = true },
+        .{ .mouse = true, .mode = .paint_failed, .prefix = &.{.paint}, .expected_error = error.WriteFailed },
+        .{ .mouse = true, .mode = .enable_failed, .prefix = &.{ .paint, .enable_mouse, .disable_mouse }, .expected_error = error.WriteFailed },
+        .{ .mouse = true, .mode = .enable_failed, .cleanup_fails = true, .prefix = &.{ .paint, .enable_mouse, .disable_mouse }, .expected_error = error.WriteFailed },
+        .{ .mouse = true, .mode = .read_failed, .prefix = &.{ .paint, .enable_mouse, .choose, .disable_mouse }, .expected_error = error.ReadFailed },
+        .{ .mouse = true, .mode = .read_failed, .cleanup_fails = true, .prefix = &.{ .paint, .enable_mouse, .choose, .disable_mouse }, .expected_error = error.ReadFailed },
+        .{ .mouse = true, .cleanup_fails = true, .prefix = &.{ .paint, .enable_mouse, .choose, .disable_mouse }, .expected_error = error.WriteFailed },
+        .{ .mouse = true, .mode = .nested_fatal, .cleanup_fails = true, .prefix = &.{ .paint, .enable_mouse, .choose, .disable_mouse }, .expected_error = error.TerminalRestoreFailed },
+        .{ .mouse = true, .finish_fails = true, .prefix = &.{ .paint, .enable_mouse, .choose, .disable_mouse }, .expects_finish = true, .expected_error = error.WriteFailed },
+    }) |scenario| {
+        for ([_]bool{ false, true }) |restore_fails| {
+            var trace: Trace = .{};
+            var fixture: Fixture = .{
+                .trace = &trace,
+                .mode = scenario.mode,
+                .selected = scenario.selected,
+                .cleanup_fails = scenario.cleanup_fails,
+                .finish_fails = scenario.finish_fails,
+            };
+            const outcome = runPickerTerminal(FakeKeyboard{ .trace = &trace, .fails = restore_fails }, &fixture, scenario.mouse);
+            if (restore_fails) {
+                try t.expectError(error.TerminalRestoreFailed, outcome);
+            } else if (scenario.expected_error) |err| {
+                try t.expectError(err, outcome);
+            } else {
+                try t.expectEqual(scenario.selected, try outcome);
+            }
+            const finishes = !restore_fails and scenario.expects_finish;
+            try t.expectEqual(scenario.prefix.len + 1 + @as(usize, @intFromBool(finishes)), trace.len);
+            try t.expectEqualSlices(Event, scenario.prefix, trace.events[0..scenario.prefix.len]);
+            try t.expectEqual(Event.restore, trace.events[scenario.prefix.len]);
+            if (finishes) try t.expectEqual(Event.finish, trace.events[scenario.prefix.len + 1]);
+        }
+    }
 }
 
 test "owned picker receipt distinguishes cancel from copy selection and raw close" {

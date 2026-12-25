@@ -70,13 +70,55 @@ fn selectFlatTracked(ctx: slash.SlashContext, reader: *Io.Reader, title: []const
 fn selectFlatTrackedWithForkEscapeTimeout(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, state: @import("../tui/capabilities.zig").ProgramState, cancelled: ?*bool, fork_rows: bool, fork_escape_timeout_ms: ?u16) !?usize {
     const status = if (labels.len != 0) ctx.program_status else null;
     if (status) |active| active.report(state);
-    defer if (status) |active| active.restoreSettled();
-    if (fork_rows) {
+    const outcome: anyerror!?usize = if (fork_rows) result: {
         std.debug.assert(fork_escape_timeout_ms == null or cancelled == null);
-        return picker.selectForkMenuWithEscapeTimeout(ctx.gpa, ctx.io, reader, title, labels, initial, profileMoves(ctx), fork_escape_timeout_ms, cancelled);
+        break :result picker.selectForkMenuWithEscapeTimeout(ctx.gpa, ctx.io, reader, title, labels, initial, profileMoves(ctx), fork_escape_timeout_ms, cancelled);
+    } else result: {
+        std.debug.assert(fork_escape_timeout_ms == null);
+        break :result selectTracked(ctx, reader, title, labels, initial, .flat, .{ .moves = profileMoves(ctx) }, cancelled);
+    };
+    return settlePickerStatus(status, outcome);
+}
+
+fn settlePickerStatus(status: anytype, outcome: anyerror!?usize) !?usize {
+    if (outcome) |choice| {
+        if (status) |active| active.restoreSettled();
+        return choice;
+    } else |err| {
+        // A failed keyboard restore is fatal. A lifecycle/status repaint
+        // after that failure would be another unsafe terminal write.
+        if (err != error.TerminalRestoreFailed) if (status) |active| active.restoreSettled();
+        return err;
     }
-    std.debug.assert(fork_escape_timeout_ms == null);
-    return selectTracked(ctx, reader, title, labels, initial, .flat, .{ .moves = profileMoves(ctx) }, cancelled);
+}
+
+test "picker settled status is never emitted after fatal terminal restoration" {
+    const t = std.testing;
+    const Status = struct {
+        restores: usize = 0,
+
+        fn restoreSettled(self: *@This()) void {
+            self.restores += 1;
+        }
+    };
+    for ([_]struct { outcome: anyerror!?usize, writes: usize }{
+        .{ .outcome = 2, .writes = 1 },
+        .{ .outcome = null, .writes = 1 },
+        .{ .outcome = error.ReadFailed, .writes = 1 },
+        .{ .outcome = error.WriteFailed, .writes = 1 },
+        .{ .outcome = error.PickerUnavailable, .writes = 1 },
+        .{ .outcome = error.TerminalRestoreFailed, .writes = 0 },
+    }) |scenario| {
+        var status: Status = .{};
+        const result = settlePickerStatus(@as(?*Status, &status), scenario.outcome);
+        if (scenario.outcome) |selected| {
+            try t.expectEqual(selected, try result);
+        } else |err| {
+            try t.expectError(err, result);
+        }
+        try t.expectEqual(scenario.writes, status.restores);
+    }
+    try t.expectError(error.TerminalRestoreFailed, settlePickerStatus(@as(?*Status, null), error.TerminalRestoreFailed));
 }
 
 fn selectTracked(ctx: slash.SlashContext, reader: *Io.Reader, title: []const u8, labels: []const []const u8, initial: usize, layout: picker.Layout, bindings: picker.PickerKeys, cancelled: ?*bool) !?usize {
@@ -721,9 +763,10 @@ const BranchSummaryChoice = union(enum) {
 const BranchSummarySelection = enum { closed, back, plain, generate, custom };
 const BranchSummaryInstructions = union(enum) { closed, retry, value: []const u8 };
 
-fn readBranchSummaryInstructions(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize) !BranchSummaryInstructions {
-    const field = @import("../tui/label_field.zig");
-    const answer = field.read(a, reader, io, width, "") catch |err| switch (err) {
+const summary_instruction_field = @import("../tui/label_field.zig");
+
+fn branchInstructionsResult(result: anyerror!summary_instruction_field.Result) !BranchSummaryInstructions {
+    const answer = result catch |err| switch (err) {
         error.EndOfStream => return .closed,
         else => return err,
     };
@@ -731,6 +774,14 @@ fn readBranchSummaryInstructions(a: Allocator, reader: *Io.Reader, io: ?Io, widt
         .cancelled, .rejected, .unchanged => .retry,
         .value => |text| .{ .value = text },
     };
+}
+
+fn readBranchSummaryInstructions(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize) !BranchSummaryInstructions {
+    return branchInstructionsResult(summary_instruction_field.read(a, reader, io, width, ""));
+}
+
+fn readOwnedBranchSummaryInstructions(a: Allocator, reader: *Io.Reader, io: ?Io, width: usize, moves: *const PickerMoveBindings, timeout_ms: ?u16) !BranchSummaryInstructions {
+    return branchInstructionsResult(summary_instruction_field.readOwnedTree(a, reader, io, width, "", moves, timeout_ms));
 }
 
 // Separately model the prompt transition: cancelling custom instructions
@@ -756,9 +807,10 @@ const BranchSummaryUI = struct {
 
     fn choose(self: BranchSummaryUI) !BranchSummarySelection {
         var cancelled = false;
-        const selected = try selectFlatTracked(self.ctx, self.reader, "Summarize branch? (configured callback)", &.{
-            "No summary", "Summarize", "Summarize with custom prompt",
-        }, 0, .blocked_question, &cancelled);
+        const status = self.ctx.program_status;
+        if (status) |active| active.report(.blocked_question);
+        const outcome = picker.selectOwnedBranchSummaryQuestion(self.ctx.gpa, self.ctx.io, self.reader, profileMoves(self.ctx), self.ctx.owned_tree_escape_timeout_ms, &cancelled);
+        const selected = try settlePickerStatus(status, outcome);
         if (cancelled) return .back;
         return switch (selected orelse return .closed) {
             0 => .plain,
@@ -777,10 +829,12 @@ const BranchSummaryUI = struct {
 
     fn paintCustom(self: BranchSummaryUI) !void {
         try render.printLine(self.ctx.io, "Custom summarization instructions (256 bytes max; Ctrl+C cancels)");
+        if (self.ctx.owned_tree_escape_timeout_ms != null) try render.printLine(self.ctx.io, "Esc cancels; configured selection F keys save or cancel.");
     }
 
     fn readCustom(self: BranchSummaryUI, width: usize) !BranchSummaryInstructions {
-        return readBranchSummaryInstructions(self.a, self.reader, self.ctx.io, width);
+        const moves = profileMoves(self.ctx);
+        return readOwnedBranchSummaryInstructions(self.a, self.reader, self.ctx.io, width, &moves, self.ctx.owned_tree_escape_timeout_ms);
     }
 };
 
@@ -968,6 +1022,47 @@ test "tree custom summary field remains literal bounded and preserves the next i
     }
     var eof = Io.Reader.fixed("");
     try t.expect((try readBranchSummaryInstructions(a, &eof, null, 80)) == .closed);
+}
+
+test "owned tree summary instruction aliases preserve literal refusal and next input" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const mapped = try keymap.Bindings.parse(arena.allocator(), "{\"tui.select.confirm\":\"f6\",\"tui.select.cancel\":\"f7\"}");
+    const disabled = try keymap.Bindings.parse(arena.allocator(), "{\"tui.select.confirm\":[],\"tui.select.cancel\":[]}");
+    const f6 = "\x1b[17~";
+    const f7 = "\x1b[18~";
+    for ([_]?u16{ null, 10, 35 }) |timeout| {
+        var accepted = Io.Reader.fixed("/quit literal focus" ++ f6 ++ "Z");
+        const value = try readOwnedBranchSummaryInstructions(t.allocator, &accepted, null, 80, &mapped.picker_moves, timeout);
+        try t.expect(value == .value);
+        defer t.allocator.free(value.value);
+        try t.expectEqualStrings("/quit literal focus", value.value);
+        try t.expectEqualStrings("Z", accepted.buffered());
+        for ([_][]const u8{
+            "discarded" ++ f7 ++ "Z",
+            "\x1b[200~/quit\r\x1b" ++ f6 ++ f7 ++ "\x03\x1b[201~" ++ f6 ++ "Z",
+            "x" ** 257 ++ f6 ++ "Z",
+            "/login fictional" ++ f6 ++ "Z",
+            f6 ++ "Z",
+        }) |bytes| {
+            var rejected = Io.Reader.fixed(bytes);
+            try t.expect((try readOwnedBranchSummaryInstructions(t.allocator, &rejected, null, 80, &mapped.picker_moves, timeout)) == .retry);
+            try t.expectEqualStrings("Z", rejected.buffered());
+        }
+        var raw = Io.Reader.fixed("literal raw" ++ f6 ++ f7 ++ "\rZ");
+        const raw_answer = try readOwnedBranchSummaryInstructions(t.allocator, &raw, null, 80, &disabled.picker_moves, timeout);
+        try t.expect(raw_answer == .value);
+        defer t.allocator.free(raw_answer.value);
+        try t.expectEqualStrings("literal raw", raw_answer.value);
+        try t.expectEqualStrings("Z", raw.buffered());
+        var raw_cancel = Io.Reader.fixed("discard\x03Z");
+        try t.expect((try readOwnedBranchSummaryInstructions(t.allocator, &raw_cancel, null, 80, &disabled.picker_moves, timeout)) == .retry);
+        try t.expectEqualStrings("Z", raw_cancel.buffered());
+        var incomplete = Io.Reader.fixed("\x1b");
+        // No real terminal/readiness witness: preserve decoder EOF.
+        try t.expect((try readOwnedBranchSummaryInstructions(t.allocator, &incomplete, null, 80, &mapped.picker_moves, timeout)) == .closed);
+    }
 }
 
 test "tree custom summary terminal restoration is attempted once and fatal takes precedence" {

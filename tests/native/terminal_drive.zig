@@ -32,6 +32,7 @@ pub const Options = struct {
     windows_fork_escape: bool = false,
     owned_tree_escape: bool = false,
     owned_tree_label_escape: bool = false,
+    owned_tree_summary_keys: bool = false,
     session: []const u8 = "windows.jsonl",
     no_session: bool = false,
     flags: []const []const u8 = &.{},
@@ -156,6 +157,86 @@ pub fn isOwnedTreeLabelEscapeFixture(options: Options) bool {
         std.mem.eql(u8, options.session, owned_tree_label_escape_archive) and
         options.flags.len == 2 and std.mem.eql(u8, options.flags[0], "--no-tools") and std.mem.eql(u8, options.flags[1], "--no-mcp") and
         options.timeout_ms == 20_000 and options.stage_timeout_ms == 5_000 and options.report_timeout_state;
+}
+
+pub const SummaryKeysArm = enum {
+    summary_keys_default_cancel,
+    summary_keys_override_cancel,
+    summary_keys_default_save,
+    summary_keys_override_save,
+
+    pub fn saves(self: SummaryKeysArm) bool {
+        return self == .summary_keys_default_save or self == .summary_keys_override_save;
+    }
+
+    pub fn timeout(self: SummaryKeysArm) u16 {
+        return if (self == .summary_keys_default_cancel or self == .summary_keys_default_save) 10 else 35;
+    }
+};
+
+pub const summary_keys_bindings = "{\"tui.select.confirm\":\"f6\",\"tui.select.cancel\":\"f7\"}";
+const summary_keys_target = "target-user-fixture-prompt";
+const summary_keys_modal = "Summarize branch? (configured callback)";
+const summary_keys_custom = "Custom summarization instructions (256 bytes max; Ctrl+C cancels)";
+const summary_keys_open_custom = "\x1b[B\x1b[B\x1b[17~";
+const summary_keys_select_target = [_]Stage{
+    .{ .wait_for = .{ .saw = "Select branch tip" }, .keys = summary_keys_target },
+    .{ .wait_for = .{ .saw = "[1/1] all Filter: " ++ summary_keys_target }, .keys = "\r" },
+};
+const summary_keys_cancel_tape = summary_keys_select_target ++ [_]Stage{
+    .{ .wait_for = .{ .saw = summary_keys_modal }, .keys = "\x1b" },
+    .{ .wait_for = .{ .saw = "[6/6] all Filter:" }, .keys = "\r" },
+    .{ .wait_for = .{ .saw = summary_keys_modal }, .keys = summary_keys_open_custom },
+    .{ .wait_for = .{ .saw = summary_keys_custom }, .keys = "DROP" },
+    .{ .wait_for = .{ .saw = "DROP" }, .keys = "\x1b" },
+    .{ .wait_for = .{ .saw = summary_keys_modal }, .keys = "\x1b[18~" },
+    .{ .wait_for = .{ .saw = "[6/6] all Filter:" }, .keys = "\x03" },
+};
+const summary_keys_save_tape = summary_keys_select_target ++ [_]Stage{
+    // Only the following exact static prefix can be held by the private
+    // driver. The modal must move to option two after the complete CSI.
+    .{ .wait_for = .{ .saw = summary_keys_modal }, .keys = "\x1b[B" },
+    .{ .wait_for = .{ .saw = "[2/3] Filter:" }, .keys = "\x1b[B" },
+    .{ .wait_for = .{ .saw = "[3/3] Filter:" }, .keys = "\x1b[17~" },
+    .{ .wait_for = .{ .saw = summary_keys_custom }, .keys = "SUM!\x1b[Dx\x05" },
+    // Complete and split Left both insert immediately before punctuation.
+    .{ .wait_for = .{ .saw = "SUMx!" }, .keys = "\x1b[Dy\x05" },
+    .{ .wait_for = .{ .saw = "SUMxy!" }, .keys = "\x1b" },
+    .{ .wait_for = .{ .saw = summary_keys_modal }, .keys = summary_keys_open_custom },
+    // A tainted paste contains Escape, Enter, F6/F7, and Ctrl+C. Only the
+    // following genuine F6 submits the tainted edit and returns to the modal.
+    .{ .wait_for = .{ .saw = summary_keys_custom }, .keys = "\x1b[200~/quit\r\x1b\x1b[17~\x1b[18~\x03\x1b[201~\x1b[17~" },
+    .{ .wait_for = .{ .saw = summary_keys_modal }, .keys = summary_keys_open_custom },
+    .{ .wait_for = .{ .saw = summary_keys_custom }, .keys = "discarded alias\x1b[18~" },
+    .{ .wait_for = .{ .saw = summary_keys_modal }, .keys = summary_keys_open_custom },
+    .{ .wait_for = .{ .saw = summary_keys_custom }, .keys = "focus on synthetic facts\x1b[17~" },
+};
+
+pub fn ownedTreeSummaryKeysStages(arm: SummaryKeysArm) []const Stage {
+    return if (arm.saves()) &summary_keys_save_tape else &summary_keys_cancel_tape;
+}
+
+pub fn isOwnedTreeSummaryKeysFixture(options: Options) bool {
+    if (!options.owned_tree_summary_keys or options.owned_tree_escape or options.owned_tree_label_escape or options.windows_fork_escape or
+        options.flags.len != 2 or !std.mem.eql(u8, options.flags[0], "--fixture-tree-summary-host")) return false;
+    const arm = std.meta.stringToEnum(SummaryKeysArm, options.flags[1]) orelse return false;
+    const tape = ownedTreeSummaryKeysStages(arm);
+    return options.stages.len == tape.len and options.stages.ptr == tape.ptr and
+        options.keys.len == 0 and !options.resume_mode and !options.force_stream and options.no_session and
+        std.mem.eql(u8, options.session, "windows.jsonl") and options.fixture_url == null and options.mapped_thinking_fixture == null and
+        options.timeout_ms == 20_000 and options.stage_timeout_ms == 5_000 and options.report_timeout_state;
+}
+
+pub const SummaryKeysSplit = struct { keys: []const u8, forbidden_frame: []const u8 };
+
+pub fn ownedTreeSummaryKeysSplit(options: Options, index: usize) ?SummaryKeysSplit {
+    const save_tape: []const Stage = &summary_keys_save_tape;
+    if (!isOwnedTreeSummaryKeysFixture(options) or options.stages.ptr != save_tape.ptr) return null;
+    return switch (index) {
+        2 => .{ .keys = "\x1b[B", .forbidden_frame = "[2/3] Filter:" },
+        6 => .{ .keys = "\x1b[Dy\x05", .forbidden_frame = summary_keys_modal },
+        else => null,
+    };
 }
 
 const mapped_thinking_runtime = [_]Stage{

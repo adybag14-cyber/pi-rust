@@ -4422,6 +4422,8 @@ test "held owner sibling identity preserves explicit membership across startup a
     const drop_prompt = "prompts/owner-sibling-drop.md";
     const keep_palette = "palettes/owner-sibling-keep.json";
     const drop_palette = "palettes/owner-sibling-drop.json";
+    const conventional_palette = "themes/owner-sibling-conventional.json";
+    const unlisted_palette = "palettes/owner-sibling-unlisted.json";
 
     const Owner = struct {
         source: []const u8,
@@ -4445,7 +4447,7 @@ test "held owner sibling identity preserves explicit membership across startup a
             return false;
         }
 
-        fn check(alloc: std.mem.Allocator, snap: *const resources.Snapshot, palettes: *const theme.Snapshot) !void {
+        fn checkMarkdown(alloc: std.mem.Allocator, snap: *const resources.Snapshot) !void {
             try t.expectEqualStrings("Explicit fictional sibling prompt.", (try snap.expand(alloc, "/owner-sibling-keep", "offline", "fixture")).?);
             const skill = (try snap.expand(alloc, "/skill:owner-sibling-keep-skill", "offline", "fixture")) orelse return error.TestUnexpectedResult;
             try t.expect(std.mem.indexOf(u8, skill, "Explicit fictional sibling skill.") != null);
@@ -4457,8 +4459,25 @@ test "held owner sibling identity preserves explicit membership across startup a
                 try t.expectEqualStrings("user", command.sourceInfo.scope);
                 try t.expectEqualStrings("package", command.sourceInfo.origin);
             }
+        }
+
+        fn check(alloc: std.mem.Allocator, snap: *const resources.Snapshot, palettes: *const theme.Snapshot) !void {
+            try checkMarkdown(alloc, snap);
             try t.expect(hasColor(palettes, "owner-sibling-keep-color"));
             try t.expect(!hasColor(palettes, "owner-sibling-drop-color"));
+            try t.expect(!hasColor(palettes, "owner-sibling-conventional-color"));
+            try t.expect(!hasColor(palettes, "owner-sibling-unlisted-color"));
+        }
+
+        fn omittedThemes(alloc: std.mem.Allocator, snap: *const resources.Snapshot, palettes: *const theme.Snapshot, markdown_empty: bool) !void {
+            if (markdown_empty) {
+                try t.expectEqual(@as(usize, 0), snap.found.len);
+                try t.expectEqual(@as(usize, 0), snap.commands.len);
+            } else try checkMarkdown(alloc, snap);
+            try t.expect(hasColor(palettes, "owner-sibling-keep-color"));
+            try t.expect(hasColor(palettes, "owner-sibling-drop-color"));
+            try t.expect(!hasColor(palettes, "owner-sibling-conventional-color"));
+            try t.expect(!hasColor(palettes, "owner-sibling-unlisted-color"));
         }
 
         fn empty(snap: *const resources.Snapshot, palettes: *const theme.Snapshot) !void {
@@ -4466,6 +4485,8 @@ test "held owner sibling identity preserves explicit membership across startup a
             try t.expectEqual(@as(usize, 0), snap.commands.len);
             try t.expect(!hasColor(palettes, "owner-sibling-keep-color"));
             try t.expect(!hasColor(palettes, "owner-sibling-drop-color"));
+            try t.expect(!hasColor(palettes, "owner-sibling-conventional-color"));
+            try t.expect(!hasColor(palettes, "owner-sibling-unlisted-color"));
         }
     };
     const Probe = struct {
@@ -4479,12 +4500,22 @@ test "held owner sibling identity preserves explicit membership across startup a
         threadlocal var total: usize = 0;
         threadlocal var denied: usize = 0;
         threadlocal var selected_ops: usize = 0;
+        threadlocal var palette_ops: usize = 0;
+        threadlocal var extra_palette_ops: usize = 0;
+        threadlocal var conventional_ops: usize = 0;
+        threadlocal var allow_declared_palette = false;
+        threadlocal var target_handle: ?Io.Dir = null;
 
         fn reset(all: bool) void {
             block_all = all;
             total = 0;
             denied = 0;
             selected_ops = 0;
+            palette_ops = 0;
+            extra_palette_ops = 0;
+            conventional_ops = 0;
+            allow_declared_palette = false;
+            target_handle = null;
         }
 
         fn under(path: []const u8, root: []const u8) bool {
@@ -4499,7 +4530,10 @@ test "held owner sibling identity preserves explicit membership across startup a
             const outside = (is_case_path and !admit_case) or under(path, withheld) or under(path, unknown) or under(path, inside) or
                 std.mem.eql(u8, leaf, "withheld-sibling") or std.mem.eql(u8, leaf, "unregistered-sibling") or (std.mem.eql(u8, leaf, "inside") and !is_case_sibling) or
                 std.mem.eql(u8, leaf, "withheld.md") or std.mem.eql(u8, leaf, "inside.md");
-            const owner_unselected = std.mem.eql(u8, leaf, std.fs.path.basename(drop_skill)) or std.mem.eql(u8, leaf, std.fs.path.basename(drop_prompt)) or std.mem.eql(u8, leaf, std.fs.path.basename(drop_palette));
+            const extra_palette = std.mem.eql(u8, leaf, std.fs.path.basename(drop_palette));
+            if (extra_palette or std.mem.eql(u8, leaf, std.fs.path.basename(keep_palette))) palette_ops += 1;
+            if (extra_palette) extra_palette_ops += 1;
+            const owner_unselected = std.mem.eql(u8, leaf, std.fs.path.basename(drop_skill)) or std.mem.eql(u8, leaf, std.fs.path.basename(drop_prompt)) or std.mem.eql(u8, leaf, std.fs.path.basename(unlisted_palette)) or (extra_palette and !allow_declared_palette);
             const selected = under(path, target) or is_case_sibling or std.mem.startsWith(u8, leaf, "owner-sibling-") or std.mem.eql(u8, leaf, "local-global-pkg");
             if (selected) selected_ops += 1;
             const observed = outside or owner_unselected or selected or std.mem.eql(u8, leaf, "package.json");
@@ -4511,19 +4545,36 @@ test "held owner sibling identity preserves explicit membership across startup a
             return observed and block_all;
         }
 
+        fn conventional(dir: Io.Dir, path: []const u8) bool {
+            const leaf = std.fs.path.basename(path);
+            var denied_conventional = std.mem.eql(u8, leaf, std.fs.path.basename(conventional_palette)) or
+                (under(path, target) and std.mem.eql(u8, leaf, "themes"));
+            if (std.mem.eql(u8, path, "themes")) {
+                if (target_handle) |held| {
+                    if (held.handle == dir.handle) denied_conventional = true;
+                }
+            }
+            if (denied_conventional) {
+                conventional_ops += 1;
+                total += 1;
+                denied += 1;
+            }
+            return denied_conventional;
+        }
+
         fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
-            if (blocked(path)) return error.AccessDenied;
+            if (conventional(dir, path) or blocked(path)) return error.AccessDenied;
             return t.io.vtable.dirStatFile(userdata, dir, path, opts);
         }
 
         fn openFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
-            if (blocked(path)) return error.AccessDenied;
+            if (conventional(dir, path) or blocked(path)) return error.AccessDenied;
             var file = try t.io.vtable.dirOpenFile(userdata, dir, path, opts);
             // Test-only exact native pinned Windows snapshot wrapper.
             if (comptime builtin.os.tag == .windows and std.mem.eql(u8, builtin.zig_version_string, "0.16.0")) {
                 const native_vtable = Io.Threaded.global_single_threaded.io().vtable;
                 const leaf = std.fs.path.basename(path);
-                if ((std.mem.eql(u8, leaf, "package.json") or std.mem.eql(u8, leaf, std.fs.path.basename(keep_palette))) and
+                if ((std.mem.eql(u8, leaf, "package.json") or std.mem.eql(u8, leaf, std.fs.path.basename(keep_palette)) or std.mem.eql(u8, leaf, std.fs.path.basename(drop_palette))) and
                     opts.mode == .read_only and !opts.allow_directory and !opts.follow_symlinks and opts.resolve_beneath and
                     t.io.vtable.dirOpenFile == native_vtable.dirOpenFile and t.io.vtable.fileReadPositional == native_vtable.fileReadPositional)
                     file.flags.nonblocking = true;
@@ -4532,14 +4583,23 @@ test "held owner sibling identity preserves explicit membership across startup a
         }
 
         fn openDir(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, opts: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
-            if (blocked(path)) return error.AccessDenied;
-            return t.io.vtable.dirOpenDir(userdata, dir, path, opts);
+            if (conventional(dir, path) or blocked(path)) return error.AccessDenied;
+            const opened = try t.io.vtable.dirOpenDir(userdata, dir, path, opts);
+            // Track the selected fixture root's held handle, including
+            // reuse after close, so a relative conventional themes stat or
+            // directory-open cannot escape the synthetic denial witness.
+            if (target_handle) |prior| {
+                if (prior.handle == opened.handle) target_handle = null;
+            }
+            if (std.mem.eql(u8, std.fs.path.basename(path), "local-global-pkg")) target_handle = opened;
+            return opened;
         }
     };
 
     try tmp.dir.createDirPath(plain, sibling_root ++ "/skills");
     try tmp.dir.createDirPath(plain, sibling_root ++ "/prompts");
     try tmp.dir.createDirPath(plain, sibling_root ++ "/palettes");
+    try tmp.dir.createDirPath(plain, sibling_root ++ "/themes");
     try tmp.dir.createDirPath(plain, withheld_root ++ "/prompts");
     try tmp.dir.createDirPath(plain, inside_root ++ "/prompts");
     try tmp.dir.createDirPath(plain, unknown_root);
@@ -4556,6 +4616,8 @@ test "held owner sibling identity preserves explicit membership across startup a
     try Fixture.write(tmp.dir, sibling_root ++ "/" ++ drop_prompt, "Unselected fictional prompt.");
     try Fixture.write(tmp.dir, sibling_root ++ "/" ++ keep_palette, "{\"name\":\"owner-sibling-keep-color\",\"colors\":{\"accent\":31}}");
     try Fixture.write(tmp.dir, sibling_root ++ "/" ++ drop_palette, "{\"name\":\"owner-sibling-drop-color\",\"colors\":{\"accent\":41}}");
+    try Fixture.write(tmp.dir, sibling_root ++ "/" ++ conventional_palette, "{\"name\":\"owner-sibling-conventional-color\",\"colors\":{\"accent\":51}}");
+    try Fixture.write(tmp.dir, sibling_root ++ "/" ++ unlisted_palette, "{\"name\":\"owner-sibling-unlisted-color\",\"colors\":{\"accent\":61}}");
     try Fixture.write(tmp.dir, withheld_root ++ "/package.json", "{\"name\":\"withheld-sibling\",\"pi\":{\"prompts\":[\"prompts/withheld.md\"]}}");
     try Fixture.write(tmp.dir, withheld_root ++ "/prompts/withheld.md", "Never selected sibling registration.");
     try Fixture.write(tmp.dir, inside_root ++ "/package.json", "{\"name\":\"inside-profile\",\"pi\":{\"prompts\":[\"prompts/inside.md\"]}}");
@@ -4669,7 +4731,8 @@ test "held owner sibling identity preserves explicit membership across startup a
 
     for ([_]struct { entries: []const Owner, failure: anyerror }{
         .{ .entries = &.{ .{ .source = portable }, .{ .source = exact } }, .failure = error.DuplicateFilteredPackageSelection },
-        .{ .entries = &.{.{ .source = portable, .themes = null }}, .failure = error.UnsupportedPackageSelectionSource },
+        .{ .entries = &.{.{ .source = portable, .skills = null, .themes = null }}, .failure = error.UnsupportedPackageSelectionSource },
+        .{ .entries = &.{.{ .source = portable, .prompts = null, .themes = null }}, .failure = error.UnsupportedPackageSelectionSource },
         .{ .entries = &.{.{ .source = "../agent/inside" }}, .failure = error.UnsupportedPackageSelectionSource },
     }) |attempt| {
         _ = try Fixture.policy(a, tmp.dir, attempt.entries);
@@ -4752,7 +4815,8 @@ test "held owner sibling identity preserves explicit membership across startup a
     for ([_]Owner{
         .{ .source = portable, .skills = null },
         .{ .source = portable, .prompts = null },
-        .{ .source = portable, .themes = null },
+        .{ .source = portable, .skills = null, .themes = null },
+        .{ .source = portable, .prompts = null, .themes = null },
         .{ .source = "../agent/inside" },
         .{ .source = "../../packages/local-global-pkg" },
         .{ .source = "../packages\\local-global-pkg" },
@@ -4874,6 +4938,145 @@ test "held owner sibling identity preserves explicit membership across startup a
     try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, owner_registry, a, .limited(16 * 1024)));
     try t.expectEqualStrings("[]", try tmp.dir.readFileAlloc(plain, project_registry, a, .limited(16 * 1024)));
     try t.expectEqualStrings("{}", try tmp.dir.readFileAlloc(plain, project_settings, a, .limited(16 * 1024)));
+
+    // Omitted themes alone may use the existing literal manifest palette
+    // list. Explicit Markdown selections stay narrow (or wholly empty),
+    // and the physically existing conventional palette stays hard-denied.
+    for (aliases) |identity| {
+        for ([_]bool{ false, true }) |markdown_empty| {
+            const skill_list: []const []const u8 = if (markdown_empty) &.{} else &.{keep_skill};
+            const prompt_list: []const []const u8 = if (markdown_empty) &.{} else &.{keep_prompt};
+            _ = try Fixture.policy(a, tmp.dir, &.{.{ .source = identity, .skills = skill_list, .prompts = prompt_list, .themes = null }});
+            Probe.reset(false);
+            Probe.allow_declared_palette = true;
+            var startup = try resources.Snapshot.load(gpa, io, cwd, profile, resource_opts);
+            defer startup.deinit();
+            if (markdown_empty) try t.expectEqual(@as(usize, 0), Probe.total + Probe.denied);
+            try t.expectEqual(@as(usize, 0), Probe.palette_ops);
+            var colors = try theme.Snapshot.init(gpa, io, theme_opts);
+            defer colors.deinit();
+            try Fixture.omittedThemes(a, &startup, &colors, markdown_empty);
+            try t.expect(Probe.extra_palette_ops > 0 and Probe.palette_ops > 0);
+            try t.expectEqual(@as(usize, 0), Probe.denied + Probe.conventional_ops);
+        }
+    }
+    const omitted_live = try Fixture.policy(a, tmp.dir, &.{.{ .source = portable, .themes = null }});
+    Probe.reset(false);
+    Probe.allow_declared_palette = true;
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try Fixture.omittedThemes(a, &snapshot, &themes, false);
+    try t.expectEqual(@as(usize, 0), Probe.denied + Probe.conventional_ops);
+    try t.expect(Probe.extra_palette_ops > 0);
+    try t.expectEqualStrings("owner-sibling-keep-color", themes.registry.get().name);
+
+    const last_omitted = .{ .commands = snapshot.commands.ptr, .system = cfg.system_prompt.ptr, .context = cfg.context_prompt.ptr, .theme_arena = themes.arena };
+    // JSON null is not omission, and a missing Markdown list or equivalent
+    // duplicate still refuses before touching either package projection.
+    for ([_]struct { raw: []const u8, failure: anyerror }{
+        .{ .raw = "{\"packages\":[{\"source\":\"../packages/local-global-pkg\",\"skills\":[],\"prompts\":[],\"themes\":null}]}", .failure = error.InvalidPackagePaletteFilter },
+        .{ .raw = "{\"packages\":[{\"source\":\"../packages/local-global-pkg\",\"prompts\":[]}]}", .failure = error.UnsupportedPackageSelectionSource },
+        .{ .raw = "{\"packages\":[{\"source\":\"../packages/local-global-pkg\",\"skills\":[]}]}", .failure = error.UnsupportedPackageSelectionSource },
+        .{ .raw = "{\"packages\":[\"../packages/local-global-pkg\"]}", .failure = error.UnsupportedPackageSelectionSource },
+        .{ .raw = try std.json.Stringify.valueAlloc(a, .{ .packages = [_]Owner{ .{ .source = portable, .themes = null }, .{ .source = exact } } }, .{ .emit_null_optional_fields = false }), .failure = error.DuplicateFilteredPackageSelection },
+    }) |attempt| {
+        try Fixture.write(tmp.dir, owner_path, attempt.raw);
+        Probe.reset(true);
+        try t.expectError(attempt.failure, handle(ctx, "/reload"));
+        try t.expectEqual(@as(usize, 0), Probe.total + Probe.denied + Probe.conventional_ops);
+        try t.expect(snapshot.commands.ptr == last_omitted.commands and cfg.system_prompt.ptr == last_omitted.system and cfg.context_prompt.ptr == last_omitted.context and themes.arena == last_omitted.theme_arena);
+        try Fixture.omittedThemes(a, &snapshot, &themes, false);
+        try t.expectEqualStrings("owner-sibling-keep-color", themes.registry.get().name);
+    }
+
+    // Use explicit empty Markdown lists while probing only the omitted
+    // palette route. A malformed or renamed manifest must abort atomically
+    // before any palette leaf or conventional directory is touched.
+    const omitted_empty_markdown = try Fixture.policy(a, tmp.dir, &.{.{ .source = portable, .skills = &.{}, .prompts = &.{}, .themes = null }});
+    for ([_]struct { bytes: []const u8, failure: anyerror }{
+        .{ .bytes = "{\"name\":\"owner-sibling\",\"pi\":{\"themes\":[\"palettes/*.json\"]}}", .failure = error.InvalidPackagePalettePath },
+        .{ .bytes = "{\"name\":\"changed-sibling\",\"pi\":{\"themes\":[\"palettes/owner-sibling-keep.json\"]}}", .failure = error.PackagePaletteIdentityChanged },
+    }) |attempt| {
+        try Fixture.write(tmp.dir, sibling_root ++ "/package.json", attempt.bytes);
+        Probe.reset(false);
+        Probe.allow_declared_palette = true;
+        try t.expectError(attempt.failure, theme.Snapshot.init(gpa, io, theme_opts));
+        try t.expect(Probe.selected_ops > 0);
+        try t.expectEqual(@as(usize, 0), Probe.palette_ops + Probe.denied + Probe.conventional_ops);
+        Probe.reset(false);
+        Probe.allow_declared_palette = true;
+        try t.expectError(attempt.failure, handle(ctx, "/reload"));
+        try t.expect(Probe.selected_ops > 0);
+        try t.expectEqual(@as(usize, 0), Probe.palette_ops + Probe.denied + Probe.conventional_ops);
+        try t.expect(snapshot.commands.ptr == last_omitted.commands and cfg.system_prompt.ptr == last_omitted.system and cfg.context_prompt.ptr == last_omitted.context and themes.arena == last_omitted.theme_arena);
+        try Fixture.omittedThemes(a, &snapshot, &themes, false);
+        try t.expectEqualStrings("owner-sibling-keep-color", themes.registry.get().name);
+    }
+
+    // No explicit palette declaration means none, even if a conventional
+    // themes directory with a real ordinary palette exists. The held
+    // manifest can be read, but the directory/leaf may not be probed.
+    for ([_][]const u8{
+        "{\"name\":\"owner-sibling\",\"pi\":{}}",
+        "{\"name\":\"owner-sibling\",\"pi\":{\"skills\":[],\"prompts\":[]}}",
+        "{\"name\":\"owner-sibling\",\"pi\":{\"themes\":[]}}",
+        "{\"name\":\"owner-sibling\"}",
+    }) |empty_manifest| {
+        try Fixture.write(tmp.dir, sibling_root ++ "/package.json", empty_manifest);
+        Probe.reset(false);
+        Probe.allow_declared_palette = true;
+        {
+            var empty_resources = try resources.Snapshot.load(gpa, io, cwd, profile, resource_opts);
+            defer empty_resources.deinit();
+            try t.expectEqual(@as(usize, 0), Probe.total);
+            var no_colors = try theme.Snapshot.init(gpa, io, theme_opts);
+            defer no_colors.deinit();
+            try Fixture.empty(&empty_resources, &no_colors);
+            try t.expect(Probe.selected_ops > 0);
+            try t.expectEqual(@as(usize, 0), Probe.palette_ops + Probe.denied + Probe.conventional_ops);
+        }
+        Probe.reset(false);
+        Probe.allow_declared_palette = true;
+        try t.expectEqual(.handled, try handle(ctx, "/reload"));
+        try Fixture.empty(&snapshot, &themes);
+        try t.expect(Probe.selected_ops > 0);
+        try t.expectEqual(@as(usize, 0), Probe.palette_ops + Probe.denied + Probe.conventional_ops);
+    }
+    try t.expectEqualStrings(omitted_empty_markdown, try tmp.dir.readFileAlloc(plain, owner_path, a, .limited(16 * 1024)));
+    try Fixture.write(tmp.dir, sibling_root ++ "/package.json", manifest);
+
+    // Explicit empty themes (and unknown sibling identity) remain wholly
+    // ineligible, not an implicit default. A disabled exact project row
+    // also shadows an owner sibling with omitted themes.
+    for ([_]Owner{
+        .{ .source = portable, .skills = &.{}, .prompts = &.{}, .themes = &.{} },
+        .{ .source = "../packages/unregistered-sibling", .themes = null },
+    }) |entry| {
+        _ = try Fixture.policy(a, tmp.dir, &.{entry});
+        Probe.reset(true);
+        try t.expectEqual(.handled, try handle(ctx, "/reload"));
+        try Fixture.empty(&snapshot, &themes);
+        try t.expectEqual(@as(usize, 0), Probe.total + Probe.denied + Probe.conventional_ops);
+    }
+    try Fixture.write(tmp.dir, owner_path, omitted_live);
+    try Fixture.write(tmp.dir, project_registry, try std.json.Stringify.valueAlloc(a, [_]packages.Package{shadow}, .{ .emit_null_optional_fields = false }));
+    Probe.reset(true);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try Fixture.empty(&snapshot, &themes);
+    try t.expectEqual(@as(usize, 0), Probe.total + Probe.denied + Probe.conventional_ops);
+
+    try Fixture.write(tmp.dir, project_registry, "[]");
+    Probe.reset(false);
+    Probe.allow_declared_palette = true;
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try Fixture.omittedThemes(a, &snapshot, &themes, false);
+    try t.expectEqualStrings("owner-sibling-keep-color", themes.registry.get().name);
+    try t.expect(Probe.extra_palette_ops > 0);
+    try t.expectEqual(@as(usize, 0), Probe.denied + Probe.conventional_ops);
+    try t.expectEqualStrings(omitted_live, try tmp.dir.readFileAlloc(plain, owner_path, a, .limited(16 * 1024)));
+    try t.expectEqualStrings(registry, try tmp.dir.readFileAlloc(plain, owner_registry, a, .limited(16 * 1024)));
+    try t.expectEqualStrings("[]", try tmp.dir.readFileAlloc(plain, project_registry, a, .limited(16 * 1024)));
+    try t.expectEqualStrings("{}", try tmp.dir.readFileAlloc(plain, project_settings, a, .limited(16 * 1024)));
+    try t.expectEqualStrings(manifest, try tmp.dir.readFileAlloc(plain, sibling_root ++ "/package.json", a, .limited(16 * 1024)));
 }
 
 test "plain registered project identities validate before both reload routes and keep last good" {
