@@ -157,6 +157,7 @@ pub const cases = .{
     .{ "test_owned_tree_live_filter_focus_and_fold_reset", ownedTreeLiveFocus },
     .{ "test_owned_tree_initial_focus_nearest_or_last", ownedTreeInitialFocus },
     .{ "test_owned_tree_effective_backward_query_delete", ownedTreeQueryDeletion },
+    .{ "test_owned_tree_printable_ascii_csi_u_search_preserves_draft", ownedTreeAsciiSearch },
     .{ "test_owned_tree_label_confirm_cancel_aliases", ownedTreeLabelAliases },
     .{ "test_owned_tree_label_standalone_escape_retains_original", ownedTreeLabelEscape },
     .{ "test_posix_owned_tree_copy_retains_query_filter_folds", ownedTreeCopyFocus },
@@ -917,6 +918,41 @@ fn ownedTreeInitialFocus(ctx: *Case) !void {
         try std.testing.expectEqualStrings(arm.profile, try ctx.read("agent/settings.json"));
         try std.testing.expectEqual(before_files, (try ctx.sessionFiles()).len);
     }
+}
+
+fn ownedTreeAsciiSearch(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    const drive = @import("terminal_drive.zig");
+    const source =
+        \\{"type":"header","id":"fictional-tree-ascii","cwd":".","tipId":"m3","next_seq":4}
+        \\{"type":"message","id":"m1","parentId":null,"role":"user","content":"fictional root"}
+        \\{"type":"message","id":"m2","parentId":"m1","role":"user","content":"zz~ second"}
+        \\{"type":"message","id":"m3","parentId":"m2","role":"assistant","content":"zz~ tip"}
+        \\
+    ;
+    const bindings = "{\"app.message.followUp\":\"f9\",\"app.message.dequeue\":\"f10\"}";
+    try ctx.write(drive.tree_ascii_archive, source);
+    try ctx.write("agent/keybindings.json", bindings);
+    try ctx.answers(&.{});
+    try ctx.env.put("TERM", "xterm-256color");
+    try ctx.env.put("NO_COLOR", "1");
+    const before_files = (try ctx.sessionFiles()).len;
+    const result = try terminal.run(ctx, .{
+        .session = drive.tree_ascii_archive,
+        .flags = &.{ "--no-tools", "--no-mcp" },
+        .stages = drive.treeAsciiStages(),
+        .timeout_ms = 20_000,
+        .stage_timeout_ms = 5_000,
+        .report_timeout_state = true,
+    });
+    if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+    try Case.contains(result.output, "Recovered follow-up draft for review.");
+    try Case.absent(result.output, "Branch selected");
+    try Case.absent(result.output, "Turn failed:");
+    try std.testing.expectEqualStrings(source, try ctx.read(drive.tree_ascii_archive));
+    try std.testing.expectEqualStrings(bindings, try ctx.read("agent/keybindings.json"));
+    try std.testing.expectEqual(before_files, (try ctx.sessionFiles()).len);
 }
 
 fn ownedTreeQueryDeletion(ctx: *Case) !void {

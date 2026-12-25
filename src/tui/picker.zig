@@ -1342,6 +1342,12 @@ const Menu = struct {
         }
     }
 
+    fn appendQuery(self: *Menu, bytes: []const u8) void {
+        if (bytes.len > self.query.len - self.len) return;
+        @memcpy(self.query[self.len..][0..bytes.len], bytes);
+        self.changeQueryLength(self.len + bytes.len);
+    }
+
     fn changeQueryLength(self: *Menu, next_len: usize) void {
         if (self.owned_tree_all_toggle and self.tree != null) {
             if (next_len == self.len) return;
@@ -1653,9 +1659,13 @@ const Menu = struct {
                         };
                     };
                     var shortcut: ?Key = null;
+                    var tree_literal: ?u8 = null;
                     var motion: ?@import("wheel.zig").Motion = null;
                     const action: editor.Action = switch (b) {
-                        0x1b => try editor.escapeWithWheel(reader, &shortcut, if (self.transcript_wheel != null) &motion else null),
+                        0x1b => if (self.owned_tree_all_toggle and self.tree != null)
+                            try editor.escapeOwnedTreeQuery(reader, &shortcut, &tree_literal)
+                        else
+                            try editor.escapeWithWheel(reader, &shortcut, if (self.transcript_wheel != null) &motion else null),
                         0x10 => .older,
                         else => .newer,
                     };
@@ -1710,6 +1720,10 @@ const Menu = struct {
                         // A removed modified chord does not fall back to the
                         // ordinary arrow behavior. Other surfaces stay unchanged.
                         if (self.tree != null and key.isTreeBranchChord()) continue;
+                    }
+                    if (tree_literal) |byte| {
+                        self.appendQuery(&.{byte});
+                        continue;
                     }
                     switch (action) {
                         .older => {
@@ -1768,9 +1782,7 @@ const Menu = struct {
                     bytes[0] = b;
                     for (bytes[1..n]) |*v| v.* = try reader.takeByte();
                     if (!std.unicode.utf8ValidateSlice(bytes[0..n])) return error.InvalidInput;
-                    if (self.len + n > self.query.len) continue;
-                    @memcpy(self.query[self.len..][0..n], bytes[0..n]);
-                    self.changeQueryLength(self.len + n);
+                    self.appendQuery(bytes[0..n]);
                 },
             }
         }
@@ -2100,6 +2112,68 @@ pub const TreeQueryDelete = struct {
         return self.keys.contains(key);
     }
 };
+
+test "owned tree printable ASCII CSI-u changes only literal search and keeps original focus" {
+    const t = std.testing;
+    const a = t.allocator;
+    const labels = [_][]const u8{ "root", "za~ child", "za~ target", "other" };
+    const nodes_before = [_]Node{
+        .{ .parent = null, .end = 3 },
+        .{ .parent = 0, .end = 2 },
+        .{ .parent = 0, .end = 3, .user_turn = true },
+        .{ .parent = null, .end = 4 },
+    };
+    const query = "za~ target";
+    const prefix = "\x1b[122u\x1b[97;1u\x1b[126;1:1u\x1b[32;1:2u";
+    const ignored = "\x1b[31u\x1b[127u\x1b[159u\x1b[57344u\x1b[097u\x1b[97;0u\x1b[97;1:3u\x1b[97;9u\x1b[97:65;1u\x1b[97;1:01u\x1bO97u";
+    const limit = "a" ** 128;
+    for ([_]struct {
+        keys: []const u8,
+        expected: []const u8,
+        owned: bool = true,
+        flat: bool = false,
+        folded: bool = false,
+        folded_after: bool = false,
+        count: usize = 1,
+        row: ?usize = 2,
+        mode: Filter = .default,
+    }{
+        .{ .keys = prefix ++ "target", .expected = query },
+        .{ .keys = "\x1b[122u", .expected = "z", .folded = true, .count = 2 },
+        .{ .keys = ignored, .expected = "", .folded = true, .folded_after = true, .count = 2, .row = 0 },
+        .{ .keys = prefix ++ ignored ++ "target", .expected = query },
+        .{ .keys = prefix ++ "target\x1b[33u\x7f", .expected = query },
+        .{ .keys = prefix ++ "\x1b[200~/quit\nanother line\x1b[201~target", .expected = query },
+        .{ .keys = "\x1b[122;1:2u\x1b[122;1:2u", .expected = "zz", .count = 0, .row = null },
+        .{ .keys = "\x1b[117;5u\x1b[122u", .expected = "z", .mode = .users },
+        .{ .keys = "a" ** 127 ++ "\x1b[97u\x1b[98u", .expected = limit, .count = 0, .row = null },
+        .{ .keys = prefix ++ "raw", .expected = "raw", .owned = false, .count = 0, .row = null },
+        .{ .keys = prefix ++ "raw", .expected = "raw", .owned = false, .flat = true, .count = 0, .row = null },
+    }) |arm| {
+        var nodes = nodes_before;
+        nodes[0].folded = arm.folded;
+        var indices: [labels.len]usize = undefined;
+        var menu: Menu = .{
+            .labels = &labels,
+            .matches = &indices,
+            .tree = if (arm.flat) null else &nodes,
+            .initial_mode = .default,
+            .configured_tree = !arm.flat,
+            .direct_tree_filter_toggles = !arm.flat,
+            .owned_tree_all_toggle = arm.owned,
+        };
+        const bytes = try std.mem.concat(a, u8, &.{ arm.keys, "\x03Z" });
+        defer a.free(bytes);
+        var input = Io.Reader.fixed(bytes);
+        try t.expect((try menu.choose(a, &input, null, 80, 2)) == null);
+        try t.expectEqualStrings(arm.expected, menu.query[0..menu.len]);
+        try t.expectEqual(arm.mode, menu.mode);
+        try t.expectEqual(arm.count, menu.count);
+        try t.expectEqual(arm.row, if (menu.pos < menu.count) @as(?usize, menu.matches[menu.pos]) else null);
+        try t.expectEqual(arm.folded_after, nodes[0].folded);
+        try t.expectEqual(@as(u8, 'Z'), try input.takeByte());
+    }
+}
 
 test "owned tree effective query delete removes only whole graphemes and preserves scoped bindings" {
     const t = std.testing;

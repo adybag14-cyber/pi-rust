@@ -10,6 +10,7 @@ const agent = @import("../agent/root.zig");
 const loop = @import("../agent/loop.zig");
 const summary_model = @import("../agent/summary_model.zig");
 const summary_attempt = @import("../agent/summary_attempt.zig");
+const rpc_confirmation = @import("summary_confirmation.zig");
 const session = agent.session;
 const live_state = @import("live_state.zig");
 const resources = @import("resources.zig");
@@ -830,6 +831,53 @@ pub const ScopedSubmission = struct {
     binding: ManualSummaryBinding,
 };
 
+/// A single owned presentation on the serialized RPC input thread. Neither the
+/// request text nor the one-shot capability escapes through this handle. The
+/// server, its live state and the confirmation owner must outlive the handle;
+/// borrowed details expire at deinit. Dispose exactly once.
+pub const PresentedManualSummary = opaque {
+    const Held = struct {
+        allocator: Allocator,
+        server: *Server,
+        live: *const live_state.LiveState,
+        binding: ManualSummaryBinding,
+        confirmation: *rpc_confirmation.Confirmation,
+    };
+
+    fn held(self: *PresentedManualSummary) *Held {
+        return @ptrCast(@alignCast(self));
+    }
+
+    pub fn details(self: *const PresentedManualSummary) rpc_confirmation.Details {
+        const state: *const Held = @ptrCast(@alignCast(self));
+        return state.confirmation.details();
+    }
+
+    pub fn decline(self: *PresentedManualSummary) void {
+        self.held().confirmation.decline();
+    }
+
+    /// Only the explicit affirmative UI action calls this. The original
+    /// frontier is immutable; the ordinary scoped dispatch checks it against
+    /// the command actually received. A bad owner consumes this offer too.
+    pub fn affirmAndSubmit(self: *PresentedManualSummary, server: *Server, text: []const u8) !bool {
+        const state = self.held();
+        defer state.confirmation.decline();
+        if (state.server != server or state.live != server.live or state.live != state.confirmation.owner.live)
+            return error.SummaryConfirmationOwnerMismatch;
+        const approval = try state.confirmation.affirm();
+        return server.lineConfirmed(text, .{ .approval = approval, .binding = state.binding });
+    }
+
+    pub fn deinit(self: *PresentedManualSummary) void {
+        const state = self.held();
+        const a = state.allocator;
+        state.confirmation.decline();
+        state.confirmation.deinit(a);
+        a.destroy(state);
+    }
+};
+
 const ManualSource = union(enum) {
     host: ManualSummaryHost,
     factory: ManualSummaryFactory,
@@ -1371,6 +1419,24 @@ pub const Server = struct {
             if (eq(id, m.id)) return m;
         }
         return .{ .provider = self.provider, .id = id, .name = id, .api = self.live.agent_cfg.api };
+    }
+
+    /// Prepare the request binding and inert, selected-model confirmation
+    /// together, before showing details or accepting an affirmative action.
+    /// No authorization or mutable offer slot is installed on the server.
+    pub fn prepareManualSummary(self: *Server, owner: *rpc_confirmation.Owner, id: ?ManualSummaryRequestId, literal_focus: ?[]const u8, purpose: agent.compaction.summary_provider.Purpose) !*PresentedManualSummary {
+        if (owner.live != self.live) return error.SummaryConfirmationOwnerMismatch;
+        if (purpose != .compaction or !self.concurrent) return error.SummaryConfirmationRequestMismatch;
+        const a = self.live.gpa;
+        const binding = try self.captureManualSummaryBinding(a, id, literal_focus, purpose);
+        const confirmation = try owner.prepare(a, purpose);
+        errdefer {
+            confirmation.decline();
+            confirmation.deinit(a);
+        }
+        const state = try a.create(PresentedManualSummary.Held);
+        state.* = .{ .allocator = a, .server = self, .live = self.live, .binding = binding, .confirmation = confirmation };
+        return @ptrCast(state);
     }
 
     /// Capture locally on the serialized input owner at affirmation.
@@ -6775,6 +6841,10 @@ test "offline RPC approval retains the pre-presentation request frontier through
         fn denied(self: *@This(), server: *Server, command: []const u8, scoped: ScopedSubmission, reason: []const u8, output: *Io.Writer.Allocating, arena: Allocator) !void {
             const offset = output.written().len;
             try t.expect(try server.lineConfirmed(command, scoped));
+            try self.deniedFrame(server, offset, reason, output, arena);
+        }
+
+        fn deniedFrame(self: *@This(), server: *Server, offset: usize, reason: []const u8, output: *Io.Writer.Allocating, arena: Allocator) !void {
             try t.expect(server.worker == null and server.current == null and !server.queue.busy());
             try t.expectEqual(@as(usize, 0), self.raw_calls.load(.acquire));
             try t.expectEqual(@as(usize, 0), self.notices);
@@ -6871,13 +6941,76 @@ test "offline RPC approval retains the pre-presentation request frontier through
     const inventory = server.queue.inspect(null).?;
     const pending = try server.queue.snapshot(sa, false);
     const pending_bytes = server.queue.bytes;
+    const control_line = "{\"id\":7,\"type\":\"compact\",\"summaryStrategy\":\"provider\"}";
+    {
+        var other_live: live_state.LiveState = live; // borrowed, no duplicate ownership
+        var foreign_owner: confirmed.Owner = .{ .live = &other_live };
+        try t.expectError(error.SummaryConfirmationOwnerMismatch, server.prepareManualSummary(&foreign_owner, .{ .integer = 7 }, null, .compaction));
+        try t.expectError(error.SummaryConfirmationRequestMismatch, server.prepareManualSummary(&owner, .{ .integer = 7 }, null, .branch));
+
+        var other_server: Server = .{ .live = &live, .store = &store, .client = forbidden, .provider = "openai", .concurrent = true, .queue = .{ .gpa = a, .io = io } };
+        defer other_server.deinit();
+        for (0..3) |which| {
+            const original = try server.prepareManualSummary(&owner, .{ .integer = 7 }, null, .compaction);
+            defer original.deinit();
+            const alias = original;
+            switch (which) {
+                0 => try t.expectError(error.SummaryConfirmationOwnerMismatch, alias.affirmAndSubmit(&other_server, control_line)),
+                1 => {
+                    server.live = &other_live;
+                    defer server.live = &live;
+                    try t.expectError(error.SummaryConfirmationOwnerMismatch, alias.affirmAndSubmit(&server, control_line));
+                },
+                else => {
+                    owner.live = &other_live;
+                    defer owner.live = &live;
+                    try t.expectError(error.SummaryConfirmationOwnerMismatch, alias.affirmAndSubmit(&server, control_line));
+                },
+            }
+            try t.expectError(error.SummaryConfirmationUsed, original.affirmAndSubmit(&server, control_line));
+        }
+        const declined = try server.prepareManualSummary(&owner, .{ .integer = 7 }, null, .compaction);
+        defer declined.deinit();
+        declined.decline();
+        try t.expectError(error.SummaryConfirmationUsed, declined.affirmAndSubmit(&server, control_line));
+
+        // Failure at any allocation during preparation, including the owned
+        // wrapper after the inert offer is prepared, leaves no open attempt.
+        try t.checkAllAllocationFailures(a, struct {
+            fn prepareThenDispose(alloc: Allocator, srv: *Server, selected: *confirmed.Owner) !void {
+                const previous = srv.live.gpa;
+                srv.live.gpa = alloc;
+                defer srv.live.gpa = previous;
+                const unused = try srv.prepareManualSummary(selected, .{ .integer = 7 }, null, .compaction);
+                unused.deinit();
+            }
+        }.prepareThenDispose, .{ &server, &owner });
+        const alloc_fail = try server.prepareManualSummary(&owner, .{ .integer = 7 }, null, .compaction);
+        defer alloc_fail.deinit();
+        {
+            const offset = output.written().len;
+            var failing = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+            live.gpa = failing.allocator();
+            defer live.gpa = a;
+            try t.expect(try alloc_fail.affirmAndSubmit(&server, control_line));
+            try t.expect(failing.has_induced_failure);
+            try fake.deniedFrame(&server, offset, "invalid JSON", &output, sa);
+        }
+        try t.expectError(error.SummaryConfirmationUsed, alloc_fail.affirmAndSubmit(&server, control_line));
+        try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+        try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+        try t.expectEqual(pending_bytes, server.queue.bytes);
+    }
     {
         // Capture both the intended line's exact local frontier and the
         // selected-model offer BEFORE presenting the borrowed details.
         const binding = try server.captureManualSummaryBinding(a, .{ .string = "old-presented-id" }, "fictional original literal focus", .compaction);
+        const typed = try server.prepareManualSummary(&owner, .{ .string = "old-presented-id" }, "fictional original literal focus", .compaction);
+        defer typed.deinit();
         const offer = try owner.prepare(a, .compaction);
         defer offer.deinit(a);
-        const presented = offer.details();
+        const presented = typed.details();
+        try t.expectEqualStrings(offer.details().physical_model_id, presented.physical_model_id);
         try t.expectEqualStrings("fictional-presentation-model", presented.physical_model_id);
         try t.expectEqual(agent.compaction.summary_provider.Purpose.compaction, presented.purpose);
         try t.expectEqual(@as(usize, 16), presented.output_tokens);
@@ -6903,6 +7036,11 @@ test "offline RPC approval retains the pre-presentation request frontier through
         // Model/grant still match, so the inert offer can be affirmed.
         // The original *presented* session binding—not a newly captured
         // seal—must reject that designated typed submission before open.
+        const stale_line = "{\"id\":\"old-presented-id\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"fictional original literal focus\"}";
+        const offset = output.written().len;
+        try t.expect(try typed.affirmAndSubmit(&server, stale_line));
+        try fake.deniedFrame(&server, offset, "SummaryConfirmationRequestMismatch", &output, sa);
+        try t.expectError(error.SummaryConfirmationUsed, typed.affirmAndSubmit(&server, stale_line));
         const approval = try offer.affirm();
         const copied = approval;
         const scoped: ScopedSubmission = .{ .approval = approval, .binding = binding };
@@ -6926,16 +7064,17 @@ test "offline RPC approval retains the pre-presentation request frontier through
         // A fresh offer prepared for the exact current frontier is inert
         // until affirmation; unrelated read-only preview stays local.
         const binding = try server.captureManualSummaryBinding(a, .{ .string = "fresh-presented-id" }, "fictional fresh literal \"focus\"", .compaction);
-        const fresh = try owner.prepare(a, .compaction);
-        defer fresh.deinit(a);
+        const fresh = try server.prepareManualSummary(&owner, .{ .string = "fresh-presented-id" }, "fictional fresh literal \"focus\"", .compaction);
+        defer fresh.deinit();
         const presented = fresh.details();
         try t.expectEqualStrings("fictional-presentation-model", presented.physical_model_id);
         try t.expect(try server.line("{\"id\":\"presentation-preview\",\"type\":\"get_compaction_preview\"}"));
         try t.expectEqual(@as(usize, 0), fake.raw_calls.load(.acquire));
         const unchanged = try server.captureManualSummaryBinding(a, .{ .string = "fresh-presented-id" }, "fictional fresh literal \"focus\"", .compaction);
         try t.expectEqual(binding.seal, unchanged.seal);
-        const scoped: ScopedSubmission = .{ .approval = try fresh.affirm(), .binding = binding };
-        try t.expect(try server.lineConfirmed("{\"id\":\"fresh-presented-id\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"fictional fresh literal \\\"focus\\\"\"}", scoped));
+        const fresh_line = "{\"id\":\"fresh-presented-id\",\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"fictional fresh literal \\\"focus\\\"\"}";
+        try t.expect(try fresh.affirmAndSubmit(&server, fresh_line));
+        try t.expectError(error.SummaryConfirmationUsed, fresh.affirmAndSubmit(&server, fresh_line));
         // No subsequent input is needed for the guarded completion
         // observation; its close publication follows the actual outer join.
         const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5000), .clock = .awake } };

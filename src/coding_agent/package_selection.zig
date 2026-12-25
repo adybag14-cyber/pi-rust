@@ -561,7 +561,12 @@ fn parseInstalledProjectMembers(a: Allocator, value: std.json.Value, comptime ki
             continue;
         }
         const member = switch (kind) {
-            .skill => if (subtract and !literal_only) try literalInstalledSkillExclusion(raw) else try packages.literalSkillMember(raw),
+            .skill => if (subtract and !literal_only) try literalInstalledSkillExclusion(raw) else packages.literalSkillMember(raw) catch |err| parent: {
+                if (!restore) return err;
+                const path = try literalInstalledSkillExclusion(raw);
+                if (std.mem.indexOfScalar(u8, path, '/') == null) return err;
+                break :parent path;
+            },
             .prompt => try packages.literalPromptMember(raw),
             .palette => try packages.literalPaletteMember(raw),
         };
@@ -619,11 +624,15 @@ fn parseInstalledProjectMembers(a: Allocator, value: std.json.Value, comptime ki
 
     var restored = [_]bool{false} ** max;
     for (restorations[0..restoration_count]) |member| {
-        // '+' may only restore one of the explicitly positive file
-        // literals in this category. It cannot discover or add a member.
-        const index: usize = for (positives[0..positive_count], 0..) |name, i| {
+        // Exact listed files win, including an otherwise ambiguous .md
+        // spelling. A held skill parent can restore only its listed marker.
+        const exact: ?usize = for (positives[0..positive_count], 0..) |name, i| {
             if (std.mem.eql(u8, member, name)) break i;
-        } else return invalid_path;
+        } else null;
+        const index = exact orelse if (kind == .skill and std.mem.indexOfScalar(u8, member, '/') != null)
+            (try installedSkillMarkerParent(positives[0..positive_count], member)) orelse return invalid_path
+        else
+            return invalid_path;
         if (restored[index]) return duplicate;
         restored[index] = true;
     }
@@ -2542,10 +2551,69 @@ test "held project exact force restores only listed positives with stable exclus
             const empty = try parseInstalledProjectMembers(a, try Fixture.parseList(a, &.{ marker, "+" ++ marker, "-skills/example" }), kind, true);
             try t.expectEqual(@as(usize, 0), empty.len);
             try t.expectError(duplicate, parseInstalledProjectMembers(a, try Fixture.parseList(a, &.{ marker, "+" ++ marker, "-" ++ "skills/example", "!" ++ marker }), kind, true));
-            try t.expectError(invalid_path, parseInstalledProjectMembers(a, try Fixture.parseList(a, &.{ marker, "+skills/example" }), kind, true));
+            const still_listed = try parseInstalledProjectMembers(a, try Fixture.parseList(a, &.{ marker, "+skills/example" }), kind, true);
+            try t.expectEqual(@as(usize, 1), still_listed.len);
+            try t.expectEqualStrings(marker, still_listed[0]);
+            try t.expectError(invalid_path, parseInstalledProjectMembers(a, try Fixture.parseList(a, &.{ marker, "+skills/other" }), kind, true));
         }
     }
 }
+test "held project skill force inclusion restores only its listed immediate marker" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Fixture = struct {
+        fn list(alloc: Allocator, terms: []const []const u8) !std.json.Value {
+            return std.json.parseFromSliceLeaky(std.json.Value, alloc, try std.json.Stringify.valueAlloc(alloc, terms, .{}), .{});
+        }
+        fn expectMembers(alloc: Allocator, terms: []const []const u8, expected: []const []const u8) !void {
+            const members = try parseInstalledProjectMembers(alloc, try list(alloc, terms), .skill, true);
+            try t.expectEqual(expected.len, members.len);
+            for (expected, members) |want, got| try t.expectEqualStrings(want, got);
+        }
+    };
+    const marker = "skills/review/SKILL.md";
+    const sibling = "skills/reviewer/SKILL.md";
+    const nested = "skills/review/child/SKILL.md";
+    const ordinary = "skills/review/ordinary.md";
+    for ([_][]const []const u8{
+        &.{ marker, sibling, ordinary, nested, "!" ++ marker, "!" ++ sibling, "+./skills/reviewer", "+skills/review" },
+        &.{ "+skills/reviewer", "!" ++ marker, marker, "+./skills/review", sibling, ordinary, nested, "!" ++ sibling },
+    }) |terms| {
+        try Fixture.expectMembers(a, terms, &.{ ordinary, nested, marker, sibling });
+        try t.expectError(error.InvalidPackageSkillPath, parseInstalledProjectMembers(a, try Fixture.list(a, terms), .skill, false));
+    }
+    try Fixture.expectMembers(a, &.{ marker, sibling, ordinary, "!skills/review/SK*.md", "+skills/review", "-" ++ marker }, &.{ sibling, ordinary });
+    try Fixture.expectMembers(a, &.{ "-" ++ marker, "+./skills/review", "!skills/review/SK*.md", marker }, &.{});
+    // A .md spelling can denote a file or an immediate marker parent in a
+    // synthetic list. The pre-existing exact-file rule always wins first.
+    const file = "skills/review.md";
+    const colliding = file ++ "/SKILL.md";
+    try Fixture.expectMembers(a, &.{ colliding, file, "!" ++ file, "!" ++ colliding, "+" ++ file }, &.{file});
+    try Fixture.expectMembers(a, &.{ colliding, "!" ++ colliding, "+" ++ file }, &.{colliding});
+
+    const invalid = error.InvalidPackageSkillPath;
+    const duplicate = error.DuplicatePackageSkillPath;
+    const failures = [_]struct { terms: []const []const u8, err: anyerror }{
+        .{ .terms = &.{"+skills/review"}, .err = invalid },
+        .{ .terms = &.{ sibling, nested, ordinary, "+skills/review" }, .err = invalid },
+        .{ .terms = &.{ "review/SKILL.md", "+review" }, .err = invalid },
+        .{ .terms = &.{ marker, "+skills/Review" }, .err = invalid },
+        .{ .terms = &.{ marker, "+././skills/review" }, .err = invalid },
+        .{ .terms = &.{ marker, "+skills/review/" }, .err = invalid },
+        .{ .terms = &.{ marker, "+skills/../review" }, .err = invalid },
+        .{ .terms = &.{ marker, "+skills/rev*" }, .err = invalid },
+        .{ .terms = &.{ marker, "+skills/review", "+./skills/review" }, .err = duplicate },
+        .{ .terms = &.{ marker, "+skills/review", "+" ++ marker }, .err = duplicate },
+        .{ .terms = &.{ "+" ++ marker, "+./skills/review", marker }, .err = duplicate },
+    };
+    for (failures) |case| try t.expectError(case.err, parseInstalledProjectMembers(a, try Fixture.list(a, case.terms), .skill, true));
+    const other = try Fixture.list(a, &.{ "prompts/review/SKILL.md", "+prompts/review" });
+    try t.expectError(error.InvalidPackagePromptPath, parseInstalledProjectMembers(a, other, .prompt, true));
+    try t.expectError(error.InvalidPackagePalettePath, parseInstalledProjectMembers(a, try Fixture.list(a, &.{ "themes/review/style.json", "+themes/review" }), .palette, true));
+}
+
 test "held project leaf wildcard narrows only explicit positive members with exact final precedence" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);

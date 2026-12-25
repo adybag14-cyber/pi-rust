@@ -3464,6 +3464,7 @@ test "held project skill marker parent subtraction denies only its listed leaf a
     const Probe = struct {
         threadlocal var review_dir: ?Io.Dir = null;
         threadlocal var review_marker: usize = 0;
+        threadlocal var unlisted_probes: usize = 0;
         threadlocal var total: usize = 0;
         threadlocal var block_all = false;
         threadlocal var block_marker = false;
@@ -3471,6 +3472,7 @@ test "held project skill marker parent subtraction denies only its listed leaf a
         fn reset(all: bool, marker: bool) void {
             review_dir = null;
             review_marker = 0;
+            unlisted_probes = 0;
             total = 0;
             block_all = all;
             block_marker = marker;
@@ -3478,6 +3480,10 @@ test "held project skill marker parent subtraction denies only its listed leaf a
 
         fn packageProbe(path: []const u8) bool {
             const leaf = std.fs.path.basename(path);
+            if (std.mem.eql(u8, leaf, "unlisted-marker")) {
+                unlisted_probes += 1;
+                return true;
+            }
             if (std.mem.eql(u8, leaf, bundle) or std.mem.eql(u8, leaf, "package.json") or
                 std.mem.eql(u8, leaf, "SKILL.md") or std.mem.eql(u8, leaf, "ordinary.md"))
             {
@@ -3513,6 +3519,8 @@ test "held project skill marker parent subtraction denies only its listed leaf a
     };
     try tmp.dir.createDirPath(plain, root ++ "/skills/review/examples");
     try tmp.dir.createDirPath(plain, root ++ "/skills/review-extra");
+    try tmp.dir.createDirPath(plain, root ++ "/skills/unlisted-marker");
+    try Fixture.write(tmp.dir, root ++ "/skills/unlisted-marker/SKILL.md", "---\nname: never-listed\n---\nNever read.");
     try tmp.dir.createDirPath(plain, "profile");
     const positives = [_][]const u8{ review, extra, nested, ordinary };
     const manifest = try std.json.Stringify.valueAlloc(a, .{ .name = "listed-marker-parent", .pi = .{ .skills = positives } }, .{});
@@ -3627,6 +3635,58 @@ test "held project skill marker parent subtraction denies only its listed leaf a
     try Fixture.absent(&snapshot, "/skill:listed-nested");
     try Fixture.absent(&snapshot, "/skill:listed-ordinary");
     try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Next fictional parent system.") != null);
+
+    const soft = "!skills/review/SK*.md";
+    const restored = [_][]const u8{ review, extra, nested, ordinary, soft, "+skills/review" };
+    const restored_reversed = [_][]const u8{ "+./skills/review", soft, review, extra, nested, ordinary };
+    try Fixture.write(tmp.dir, root ++ "/" ++ review, "---\nname: listed-review\n---\nRestored explicit marker.");
+    try Fixture.policy(a, tmp.dir, &restored);
+    Probe.reset(false, false);
+    {
+        var startup = try resources.Snapshot.load(gpa, io, cwd, profile, opts);
+        defer startup.deinit();
+        try Fixture.hasBody(a, &startup, "/skill:listed-review", "Restored explicit marker.");
+        try Fixture.hasBody(a, &startup, "/skill:listed-nested", "Fictional nested skill.");
+        try Fixture.hasBody(a, &startup, "/skill:listed-ordinary", "Fictional ordinary Markdown.");
+        try Fixture.absent(&startup, "/skill:never-listed");
+        try t.expect(Probe.review_marker > 0 and Probe.unlisted_probes == 0);
+    }
+    try Fixture.policy(a, tmp.dir, &restored_reversed);
+    Probe.reset(false, false);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try Fixture.hasBody(a, &snapshot, "/skill:listed-review", "Restored explicit marker.");
+    try Fixture.hasBody(a, &snapshot, "/skill:listed-extra", "Fictional sibling skill.");
+    try t.expect(Probe.review_marker > 0 and Probe.unlisted_probes == 0);
+    const restored_state = .{ .commands = snapshot.commands.ptr, .system = cfg.system_prompt.ptr, .context = cfg.context_prompt.ptr };
+    try Fixture.write(tmp.dir, "work/.pi/SYSTEM.md", "Later fictional marker system.");
+    for ([_]struct { terms: []const []const u8, failure: anyerror }{
+        .{ .terms = &.{ review, "+skills/unlisted-marker" }, .failure = error.InvalidPackageSkillPath },
+        .{ .terms = &.{ ordinary, nested, "+skills/review" }, .failure = error.InvalidPackageSkillPath },
+        .{ .terms = &.{ review, "+skills/review", "+" ++ review }, .failure = error.DuplicatePackageSkillPath },
+    }) |bad| {
+        try Fixture.policy(a, tmp.dir, bad.terms);
+        Probe.reset(true, true);
+        try t.expectError(bad.failure, handle(ctx, "/reload"));
+        try t.expect(Probe.total == 0 and Probe.unlisted_probes == 0);
+        try t.expect(snapshot.commands.ptr == restored_state.commands and cfg.system_prompt.ptr == restored_state.system and cfg.context_prompt.ptr == restored_state.context);
+        try Fixture.hasBody(a, &snapshot, "/skill:listed-review", "Restored explicit marker.");
+    }
+    // A final minus defeats even the restored parent. A corrupt marker
+    // is harmless on this reload because its leaf must never be touched.
+    try Fixture.write(tmp.dir, root ++ "/" ++ review, "\xff");
+    try Fixture.policy(a, tmp.dir, &.{ "-" ++ review, "+skills/review", soft, review, extra, nested, ordinary });
+    Probe.reset(false, true);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try Fixture.survivors(a, &snapshot);
+    try Fixture.absent(&snapshot, "/skill:never-listed");
+    try t.expect(Probe.total > 0 and Probe.review_marker == 0 and Probe.unlisted_probes == 0);
+    try t.expect(std.mem.indexOf(u8, cfg.system_prompt, "Later fictional marker system.") != null);
+    try Fixture.write(tmp.dir, root ++ "/" ++ review, "---\nname: listed-review\n---\nRecovered explicit marker.");
+    try Fixture.policy(a, tmp.dir, &restored_reversed);
+    Probe.reset(false, false);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try Fixture.hasBody(a, &snapshot, "/skill:listed-review", "Recovered explicit marker.");
+    try t.expect(Probe.review_marker > 0 and Probe.unlisted_probes == 0);
 }
 
 test "held personal skill marker parent excludes only its exact leaf through startup and reload" {
