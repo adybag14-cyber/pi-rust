@@ -227,6 +227,37 @@ pub fn isOwnedTreeSummaryKeysFixture(options: Options) bool {
         options.timeout_ms == 20_000 and options.stage_timeout_ms == 5_000 and options.report_timeout_state;
 }
 
+pub const tree_ascii_archive = "owned-tree-printable-keys.jsonl";
+pub const tree_ascii_draft = "/quit KEEP-TREE-TEXT";
+const tree_ascii_tape = [_]Stage{
+    .{ .keys = tree_ascii_draft ++ "\x1b[20~" },
+    .{ .wait_for = .{ .saw = "Follow-up draft held locally; not sent." }, .keys = "/tree\r" },
+    .{ .wait_for = .{ .saw = "[3/3] default Filter:" }, .keys = "\x1b[122u" },
+    .{ .wait_for = .{ .saw = "[2/2] default Filter: z" }, .keys = "\x1b[122;1:2u\x1b[126;1:1u\x1b[32;1utip" },
+    .{ .wait_for = .{ .saw = "[1/1] default Filter: zz~ tip" }, .keys = "\x1b[122;1:3u\x1b[122;9u\x1b[31u\x1b[159u\x1b[57344u\x1b[0122u\x1b[200~/quit\r\x1b[201~!" },
+    .{ .wait_for = .{ .saw = "[0/0] default Filter: zz~ tip!" }, .keys = "\x7f" },
+    .{ .wait_for = .{ .saw = "[1/1] default Filter: zz~ tip" }, .keys = "\x03" },
+    .{ .wait_for = .prompt, .keys = "\x1b[21~" },
+    .{ .wait_for = .{ .saw = "| " ++ tree_ascii_draft }, .keys = "\x15\r" },
+    .{ .wait_for = .prompt, .keys = "/quit\r" },
+};
+
+pub fn treeAsciiStages() []const Stage {
+    return &tree_ascii_tape;
+}
+
+pub fn treeAsciiSplit(options: Options, index: usize) ?SummaryKeysSplit {
+    const tape = treeAsciiStages();
+    if (index != 2 or options.stages.len != tape.len or options.stages.ptr != tape.ptr or
+        options.keys.len != 0 or !std.mem.eql(u8, options.session, tree_ascii_archive) or
+        options.resume_mode or options.force_stream or options.no_session or options.fixture_url != null or
+        options.mapped_thinking_fixture != null or options.windows_fork_escape or options.owned_tree_escape or
+        options.owned_tree_label_escape or options.owned_tree_summary_keys or options.flags.len != 2 or
+        !std.mem.eql(u8, options.flags[0], "--no-tools") or !std.mem.eql(u8, options.flags[1], "--no-mcp") or
+        options.timeout_ms != 20_000 or options.stage_timeout_ms != 5_000 or !options.report_timeout_state) return null;
+    return .{ .keys = tape[index].keys, .forbidden_frame = "[2/2] default Filter: z" };
+}
+
 pub const SummaryKeysSplit = struct { keys: []const u8, forbidden_frame: []const u8 };
 
 pub fn ownedTreeSummaryKeysSplit(options: Options, index: usize) ?SummaryKeysSplit {
