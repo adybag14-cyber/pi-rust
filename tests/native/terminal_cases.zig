@@ -1031,7 +1031,26 @@ fn reloadFullscreenExitOutput(ctx: *Case) !void {
     try std.testing.expectEqualStrings(archive_source, try ctx.read(pipe_archive));
 }
 
+fn windowsExitHintMatchesScreen(raw: []const u8) bool {
+    var screen: WindowsExitRecapScreen = .{};
+    return screen.replay(raw) and screen.rowIs(0, "Saved session ID: exit-output") and
+        screen.rowIs(1, "Use /resume in the same Pi profile to select it.");
+}
+
 fn exitOutput(ctx: *Case) !void {
+    if (comptime builtin.os.tag == .windows) {
+        const start = "\x1b[?1049l\x1b[?2004l\x1b[?25l\x1b[HSaved session ID:\x1b[K\r\n";
+        const complete = start ++ ("\x1b[K\r\n" ** 28) ++ "\x1b[K";
+        const hint_tail = "\x1b[?25hexit-output\r\nUse /resume in the same Pi profile to select it.\r\n\x1b[?9001l\x1b[?1004l";
+        const normal = complete ++ "\x1b[1;19H" ++ hint_tail;
+        try std.testing.expect(windowsExitHintMatchesScreen(normal));
+        try std.testing.expect(!windowsExitHintMatchesScreen(complete ++ "\x1b[1;18H" ++ hint_tail));
+        try std.testing.expect(!windowsExitHintMatchesScreen(complete ++ "\x1b[2;19H" ++ hint_tail));
+        try std.testing.expect(!windowsExitHintMatchesScreen(complete ++ "\x1b[1;19Hwrong-id\r\nUse /resume in the same Pi profile to select it.\r\n"));
+        try std.testing.expect(!windowsExitHintMatchesScreen(start ++ "\x1b[1;19H" ++ hint_tail));
+        try std.testing.expect(!windowsExitHintMatchesScreen(normal ++ "\x1b[1;19HX"));
+        try std.testing.expect(!windowsExitHintMatchesScreen(normal ++ "\x1b[2;1H\x1b[K"));
+    }
     const base_archive =
         \\{"type":"header","id":"exit-output","cwd":".","tipId":"a5","next_seq":6}
         \\{"type":"message","id":"a1","parentId":null,"role":"user","content":"active conversation root"}
@@ -1074,7 +1093,12 @@ fn exitOutput(ctx: *Case) !void {
     try ctx.write("agent/settings.json", "{\"fullscreenExitOutput\":\"resume-hint\"}");
     const hint = try checkTerm(try terminal.run(ctx, args));
     const hint_end = std.mem.lastIndexOf(u8, hint, leave) orelse return error.ScreenNotRestored;
-    try Case.contains(hint[hint_end..], "Saved session ID: exit-output");
+    const restored = hint[hint_end..];
+    const saved_hint = "Saved session ID: exit-output";
+    if (comptime builtin.os.tag == .windows) {
+        if (std.mem.indexOf(u8, restored, saved_hint) == null and !windowsExitHintMatchesScreen(restored))
+            try Case.contains(restored, saved_hint);
+    } else try Case.contains(restored, saved_hint);
     try Case.absent(hint, "active conversation answer");
     try Case.absent(hint, "exit.jsonl");
 
