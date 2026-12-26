@@ -862,7 +862,10 @@ const summary_attempt = @import("../agent/summary_attempt.zig");
 const summary_model = @import("../agent/summary_model.zig");
 const SummaryControl = @import("../agent/summary_provider.zig").AttemptControl;
 
+const tree_consent = @import("tree_consent.zig");
+
 const BranchSummarySource = union(enum) {
+    confirmed: struct { host: tree_consent.Host, ui: BranchSummaryUI },
     provider: @import("branch_preview.zig").SummaryProvider,
     factory: struct {
         capability: summary_attempt.Factory,
@@ -879,7 +882,9 @@ const BranchSummaryContext = struct {
 fn branchSummaryContext(ctx: slash.SlashContext, store: *const session.Store, target: []const u8, reader: *Io.Reader) ?BranchSummaryContext {
     // This is an inert capability choice, not an attempt or a client. A
     // supplied factory takes precedence over the legacy borrowed callback.
-    const source: BranchSummarySource = if (ctx.branch_summary_factory) |factory|
+    const source: BranchSummarySource = if (ctx.branch_summary_confirmation) |host|
+        .{ .confirmed = .{ .host = host, .ui = .{ .ctx = ctx, .reader = reader, .a = ctx.gpa } } }
+    else if (ctx.branch_summary_factory) |factory|
         .{ .factory = .{ .capability = factory, .reader = reader, .interrupts = if (ctx.bindings) |map| &map.interrupts else null } }
     else if (ctx.branch_summary_provider) |provider|
         .{ .provider = provider }
@@ -928,6 +933,63 @@ const TreeSummaryMonitor = struct {
     }
 };
 
+fn confirmTypedTree(ui: BranchSummaryUI, offer: *const tree_consent.Presented, custom_bytes: usize) !bool {
+    const details = offer.confirmation.details();
+    var metadata: [640]u8 = undefined;
+    const notice = try std.fmt.bufPrint(&metadata, "Confirm branch summary | model: {s} | API: {s}\n" ++
+        "Outgoing text: {d} eligible rows, {d} bytes; {d} rows withheld; custom instructions: {d} bytes.\n" ++
+        "Limits: {d} input bytes, {d} output tokens, {d} response bytes, {d} ms; context window: {?d}.\n" ++
+        "Type SEND and confirm to use this model once. Enter or cancel declines.", .{ details.physical_model_id, details.api, offer.scope.eligible, offer.scope.bytes, offer.scope.withheld, custom_bytes, details.input_bytes, details.output_tokens, details.response_bytes, details.timeout_ms, details.context_window });
+    const status = ui.ctx.program_status;
+    if (status) |active| active.report(.blocked_question);
+    const choice = readTypedTreeConfirmation(ui, notice);
+    if (choice) |yes| {
+        if (status) |active| active.restoreSettled();
+        return yes;
+    } else |err| {
+        if (err != error.TerminalRestoreFailed) if (status) |active| active.restoreSettled();
+        return err;
+    }
+}
+
+fn readTypedTreeConfirmation(ui: BranchSummaryUI, notice: []const u8) !bool {
+    const keyboard = @import("../tui/terminal.zig").Keyboard.enter(ui.ctx.io) orelse return error.PickerUnavailable;
+    const answer = blk: {
+        render.printLine(ui.ctx.io, notice) catch |err| break :blk @as(anyerror!BranchSummaryInstructions, err);
+        break :blk ui.readCustom(keyboard.columns);
+    };
+    keyboard.restore() catch {
+        if (answer) |v| {
+            if (v == .value) ui.a.free(v.value);
+        } else |_| {}
+        return error.TerminalRestoreFailed;
+    };
+    return switch (try answer) {
+        .value => |v| yes: {
+            defer ui.a.free(v);
+            break :yes eq(v, "SEND");
+        },
+        else => false,
+    };
+}
+
+fn runTreeLease(store: *session.Store, io: Io, a: Allocator, target: []const u8, config: BranchSummaryContext, reader: *Io.Reader, interrupts: ?*const keymap.InterruptBindings, control: *SummaryControl, lease: summary_attempt.Attempt) !void {
+    var foreground: TreeSummaryMonitor = .{
+        .foreground = .{ .reader = reader, .interrupts = interrupts },
+        .control = control,
+    };
+    var adapter: summary_model.Adapter = .{
+        .allocator = a,
+        .client = lease.host.client,
+        .attempt = control,
+        .observation_sink = lease.host.observation_sink,
+        .manual_driver = .{ .io = io, .monitor = foreground.monitor(), .timeout_ms = lease.host.timeout_ms },
+    };
+    // The guarded transaction joins its worker and finalizes the
+    // receipt before returning, including all early failure paths.
+    try @import("branch_preview.zig").generateAndSelect(store, io, target, config.options, adapter.provider());
+}
+
 fn selectGeneratedTree(store: *session.Store, io: Io, a: Allocator, sess: *const session.Session, chosen: *const session.SessionEntry, config: BranchSummaryContext) !Result {
     if (sess != &store.session or (sess.entry(chosen.id) orelse return error.InvalidSession) != chosen) return error.InvalidSession;
     const parent = ownedTreeUserParent(store, sess, chosen);
@@ -943,20 +1005,30 @@ fn selectGeneratedTree(store: *session.Store, io: Io, a: Allocator, sess: *const
             var control: SummaryControl = .{};
             const lease = try fresh.capability.open(fresh.capability.context, a, io, &control);
             defer lease.release(a);
-            var foreground: TreeSummaryMonitor = .{
-                .foreground = .{ .reader = fresh.reader, .interrupts = fresh.interrupts },
-                .control = &control,
-            };
-            var adapter: summary_model.Adapter = .{
-                .allocator = a,
-                .client = lease.host.client,
-                .attempt = &control,
-                .observation_sink = lease.host.observation_sink,
-                .manual_driver = .{ .io = io, .monitor = foreground.monitor(), .timeout_ms = lease.host.timeout_ms },
-            };
-            // The guarded transaction joins its worker and finalizes the
-            // receipt before returning, including all early failure paths.
-            try @import("branch_preview.zig").generateAndSelect(store, io, target, config.options, adapter.provider());
+            try runTreeLease(store, io, a, target, config, fresh.reader, fresh.interrupts, &control, lease);
+        },
+        .confirmed => |fresh| {
+            const live = fresh.ui.ctx.live orelse return error.StaleSummaryConfirmation;
+            if (fresh.host.owner.live != live) return error.StaleSummaryConfirmation;
+            const selected_id = try a.dupe(u8, chosen.id);
+            defer a.free(selected_id);
+            const nav_id = try a.dupe(u8, target);
+            defer a.free(nav_id);
+            var offer = try tree_consent.Presented.prepare(a, io, fresh.host, store, selected_id, nav_id, config.options);
+            defer offer.deinit(a);
+            if (!try confirmTypedTree(fresh.ui, &offer, config.options.custom_instructions.len)) return error.BranchSummaryDeclined;
+            const settings = live.settings orelse return error.StaleSummaryConfirmation;
+            const row = store.session.entry(selected_id) orelse return error.StaleSummaryConfirmation;
+            const current_target = ownedTreeUserParent(store, &store.session, row) orelse row.id;
+            var current = config.options;
+            current.policy = settings.branch_summary;
+            current.context_window = live.agent_cfg.compaction.window();
+            const one = try offer.take(a, io, store, row.id, current_target, current);
+            defer one.abandon();
+            var control: SummaryControl = .{};
+            const lease = try one.open(a, io, &control);
+            defer lease.release(a);
+            try runTreeLease(store, io, a, nav_id, config, fresh.ui.reader, if (fresh.ui.ctx.bindings) |m| &m.interrupts else null, &control, lease);
         },
     }
     return .{ .switched = draft };
@@ -1930,6 +2002,10 @@ fn dispatchImpl(ctx: slash.SlashContext, reader: *Io.Reader, command: []const u8
                                 // Lost terminal ownership is fatal, not a
                                 // recoverable provider refusal or abort.
                                 error.TerminalRestoreFailed => return err,
+                                error.BranchSummaryDeclined => {
+                                    try render.printLine(ctx.io, "Branch summary declined. Nothing changed.");
+                                    return .handled;
+                                },
                                 error.Aborted => {
                                     try render.printLine(ctx.io, "Branch summarization cancelled.");
                                     continue;

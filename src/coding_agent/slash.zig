@@ -87,6 +87,9 @@ pub const SlashContext = struct {
     // Explicit per-confirmation injection only. A factory is never opened
     // merely by offering the menu, and failure cannot fall back to a client.
     branch_summary_factory: ?@import("../agent/summary_attempt.zig").Factory = null,
+    // The input owner increments generation on any conversation replacement,
+    // even an exact round trip. No activation from a settings file.
+    branch_summary_confirmation: ?@import("tree_consent.zig").Host = null,
     // Launcher-owned ordinary fullscreen tree only; never park a chooser
     // or infer permission from a redirected or fixture reader.
     owned_tree_escape_timeout_ms: ?u16 = null,
