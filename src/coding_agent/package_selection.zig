@@ -1322,6 +1322,25 @@ fn heldPersonalSiblingKey(a: Allocator, profile: []const u8, source: []const u8)
     return key.path;
 }
 
+fn heldPersonalChildKey(a: Allocator, profile: []const u8, source: []const u8) ![]const u8 {
+    // Pi writes descendants relative to the held agentDir. Only an unmarked
+    // nested path can participate: never interpret a package name or probe
+    // a root to find a possible match.
+    var portable: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const relative = if (isWindowsProjectNestedChildSource(source)) normalized: {
+        if (source.len > portable.len or std.mem.indexOfScalar(u8, source, '/') != null)
+            return error.UnsupportedPackageSelectionSource;
+        for (source, portable[0..source.len]) |c, *out| out.* = if (c == '\\') '/' else c;
+        break :normalized portable[0..source.len];
+    } else source;
+    if (std.mem.indexOfScalar(u8, relative, '/') == null) return error.UnsupportedPackageSelectionSource;
+    const key = projectRelativeSourceKey(a, profile, relative) catch |err| switch (err) {
+        error.UnsupportedProjectPackageMemberSource => return error.UnsupportedPackageSelectionSource,
+        else => return err,
+    };
+    return key.path;
+}
+
 fn parseWithMembers(a: Allocator, declared: []const std.json.Value, profile: ?[]const u8, held_sibling: bool) !Policy {
     var picks: std.ArrayList(FilteredSource) = .empty;
     errdefer {
@@ -1345,9 +1364,10 @@ fn parseWithMembers(a: Allocator, declared: []const std.json.Value, profile: ?[]
         // A sibling still requires explicit Markdown categories. Omitting
         // themes can load only literal manifest palettes: the two typed
         // Markdown lists (even empty) prohibit conventional palette discovery.
-        const sibling = held_sibling and obj and raw_skills != null and raw_prompts != null and
-            (std.mem.startsWith(u8, source.string, "../") or isWindowsProjectParentSource(source.string));
-        const exact = explicit_exact or sibling;
+        const held_typed = held_sibling and obj and raw_skills != null and raw_prompts != null;
+        const sibling = held_typed and (std.mem.startsWith(u8, source.string, "../") or isWindowsProjectParentSource(source.string));
+        const child = held_typed and !explicit_exact and !sibling and !std.mem.startsWith(u8, source.string, "./");
+        const exact = explicit_exact or sibling or child;
         const path = blk: {
             if (explicit_exact) {
                 const identity = source.string[exact_profile_prefix.len..];
@@ -1355,6 +1375,7 @@ fn parseWithMembers(a: Allocator, declared: []const std.json.Value, profile: ?[]
                 break :blk try a.dupe(u8, identity);
             }
             if (sibling) break :blk try heldPersonalSiblingKey(a, profile orelse return error.InvalidPackageSelectionBase, source.string);
+            if (child) break :blk try heldPersonalChildKey(a, profile orelse return error.InvalidPackageSelectionBase, source.string);
             if (!std.mem.startsWith(u8, source.string, "./") or !grammar.isPortableRelativePath(source.string[2..]))
                 return error.UnsupportedPackageSelectionSource;
             const relative_base = profile orelse return error.InvalidPackageSelectionBase;
