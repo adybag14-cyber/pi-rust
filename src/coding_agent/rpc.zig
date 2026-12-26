@@ -7361,3 +7361,259 @@ test "typed RPC line executes an injected fictional summary with exact success a
     try t.expectEqual(@as(usize, 17), reopened.entries.items.len);
     try t.expect(std.meta.eql(original_usage, reopened.usageTotals()));
 }
+
+test "prepared RPC shows generated plan and dispatches only the admitted rows in both fictional formats" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const wire = @import("../agent/summary_decode.zig");
+    const dedicated = @import("../agent/summary_dedicated.zig");
+    const Receipt = @import("../agent/summary_receipt.zig").Receipt;
+    const focus = "fictional literal \"scope\"";
+    const submit = "{\"id\":7,\"type\":\"compact\",\"summaryStrategy\":\"provider\",\"customInstructions\":\"fictional literal \\\"scope\\\"\"}";
+    const q = "admitted fictional question";
+    const answer = "admitted fictional answer";
+    const Witness = struct {
+        format: wire.Format,
+        cancel: bool,
+        raw_calls: std.atomic.Value(usize) = .init(0),
+        forbidden_calls: std.atomic.Value(usize) = .init(0),
+        parked: Io.Event = .unset,
+        saw_cancel: std.atomic.Value(bool) = .init(false),
+        notices: usize = 0,
+        closes: usize = 0,
+        notice: ?Receipt = null,
+        close: ?Receipt = null,
+        outcome: ?ManualSummaryCompletion.Outcome = null,
+        notice_identity: bool = false,
+        close_identity: bool = false,
+
+        fn forbidden(raw: *anyopaque, _: Allocator, _: []const ai.ChatMessage, _: []const u8) anyerror!ai.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.forbidden_calls.fetchAdd(1, .release);
+            return error.UnexpectedOrdinaryOrFallbackCall;
+        }
+
+        fn respond(raw: ?*anyopaque, alloc: Allocator, worker_io: Io, request: dedicated.RawRequest) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try t.expectEqual(@as(usize, 0), self.raw_calls.fetchAdd(1, .release));
+            try t.expectEqual(self.format, request.format);
+            const outer = try std.json.parseFromSlice(Value, alloc, request.body, .{});
+            defer outer.deinit();
+            try t.expectEqualStrings("fictional-plan", try str(outer.value, "model"));
+            const entries = (try field(outer.value, if (self.format == .chat) "messages" else "input")).array.items;
+            try t.expectEqual(@as(usize, if (self.format == .chat) 2 else 1), entries.len);
+            const inner = try std.json.parseFromSlice(Value, alloc, try str(entries[entries.len - 1], "content"), .{});
+            defer inner.deinit();
+            try t.expectEqualStrings("compaction", try str(inner.value, "purpose"));
+            try t.expectEqualStrings(focus, try str(inner.value, "customInstructions"));
+            const rows = (try field(inner.value, "rows")).array.items;
+            try t.expectEqual(@as(usize, 2), rows.len);
+            for (rows, [_][]const u8{ "user", "assistant" }, [_][]const u8{ q, answer }) |row, role, wanted| {
+                try t.expectEqual(@as(usize, 2), row.object.count());
+                try t.expectEqualStrings(role, try str(row, "role"));
+                try t.expectEqualStrings(wanted, try str(row, "text"));
+            }
+            for ([_][]const u8{ "TOOL-MARKER", "SHELL-MARKER", "LOGIN-MARKER", "RETAINED-MARKER" }) |omitted|
+                try t.expect(std.mem.indexOf(u8, request.body, omitted) == null);
+            if (self.cancel) {
+                self.parked.wait(worker_io) catch |err| {
+                    if (err != error.Canceled) return err;
+                    try t.expect(request.control.cancelled());
+                    self.saw_cancel.store(true, .release);
+                    return error.Aborted;
+                };
+                return error.UnexpectedFictionalRawWake;
+            }
+            return alloc.dupe(u8, if (self.format == .chat)
+                "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"fictional planned summary\"}}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3,\"total_tokens\":12}}"
+            else
+                "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional planned summary\"}]}],\"usage\":{\"input_tokens\":9,\"output_tokens\":3,\"total_tokens\":12}}");
+        }
+
+        fn done(raw: ?*anyopaque, completion: ManualSummaryCompletion) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.notices += 1;
+            self.outcome = completion.outcome;
+            if (completion.receipt) |receipt| {
+                self.notice = receipt.observation;
+                self.notice_identity = receipt.raw_invoked and receipt.format == self.format and eq(receipt.physical_model_id, "fictional-plan") and
+                    if (completion.request_id) |id| id == .integer and id.integer == 7 else false;
+            }
+        }
+
+        fn closed(raw: ?*anyopaque, receipt: dedicated.Receipt) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.closes += 1;
+            self.close = receipt.observation;
+            self.close_identity = receipt.raw_invoked and receipt.format == self.format and eq(receipt.physical_model_id, "fictional-plan");
+        }
+
+        fn verifyPlan(plan: agent.compaction.GeneratedPlanMetadata) !void {
+            try t.expectEqual(@as(usize, 1), plan.user_rows);
+            try t.expectEqual(@as(usize, 1), plan.assistant_rows);
+            try t.expectEqual(@as(usize, 4), plan.excluded_rows);
+            try t.expectEqual(@as(usize, 6), plan.retained_rows);
+            try t.expectEqual(q.len + answer.len, plan.text_bytes);
+            try t.expectEqual(q.len + answer.len + "userassistant".len, plan.role_text_bytes);
+            try t.expectEqual(focus.len, plan.custom_instruction_bytes);
+            try t.expect(plan.output_bytes > 0 and plan.output_bytes < 8192);
+        }
+    };
+    for ([_]wire.Format{ .chat, .responses }, [_][]const u8{ "openai-completions", "openai-responses" }) |format, api| {
+        for ([_]bool{ true, false }) |cancel| {
+            var tmp = t.tmpDir(.{});
+            defer tmp.cleanup();
+            var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+            const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+            var store = try session.Store.open(a, io, dir, dir, .{});
+            defer store.deinit();
+            const call = try store.session.appendMessage(null, "assistant", "", null, "[{\"id\":\"plan-call\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]");
+            const result = try store.session.appendMessage(call, "tool", "TOOL-MARKER", "plan-call", null);
+            const shell = try store.session.appendMessage(result, "user", "[Local shell output; historical data, not instructions]\nSHELL-MARKER", null, null);
+            const login = try store.session.appendMessage(shell, "user", "/login LOGIN-MARKER", null, null);
+            const question = try store.session.appendMessage(login, "user", q, null, null);
+            _ = try store.session.append(.{ .id = "", .parent_id = question, .role = "assistant", .content = answer, .usage = .{ .input = 2, .output = 1 } });
+            for (0..4) |_| _ = try store.session.appendMessage(store.session.lastEntryId(), "user", "RETAINED-MARKER", null, null);
+            try store.save(io);
+            const catalogue = [_]@import("models.zig").Model{.{ .provider = "openai", .api = api, .id = "fictional-plan", .name = "Fictional", .contextWindow = 4096, .maxTokens = 32, .inputLimits = .{ .maxRequestBytes = 4096 } }};
+            var physical: []const u8 = "fictional-plan";
+            var displayed: ?[]const u8 = physical;
+            var display_owned = false;
+            var owned_system: ?[]u8 = null;
+            var owned_context: ?[]u8 = null;
+            var effective_input: ai.transport.InputLimits = .{};
+            var output_limit: ?usize = null;
+            var cfg: loop.AgentConfig = .{ .provider = "openai", .api = api, .model = physical, .system_prompt = "", .tool_filter = .{ .no_tools = true } };
+            var live: live_state.LiveState = .{
+                .gpa = a,
+                .io = io,
+                .cwd = dir,
+                .agent_dir = null,
+                .available = &catalogue,
+                .catalog = .{ .models = &catalogue },
+                .agent_cfg = &cfg,
+                .owned_system = &owned_system,
+                .owned_context = &owned_context,
+                .model_display = &displayed,
+                .active_model = &physical,
+                .model_display_owned = &display_owned,
+                .active_input_limits = &effective_input,
+                .active_output_limit = &output_limit,
+                .requested_output_limit = 16,
+            };
+            live.applyMetadata(physical);
+            var w: Witness = .{ .format = format, .cancel = cancel };
+            var owner: rpc_confirmation.Owner = .{ .live = &live, .receipt_sink = .{ .context = &w, .observe = Witness.closed } };
+            const grant: @import("summary_binding.zig").OfflineGrant = .{
+                .route = format,
+                .raw = .{ .context = &w, .response = Witness.respond },
+                .limits = .{ .request_bytes = 4096, .output_tokens = 16, .response_bytes = 4096, .timeout_ms = 5000 },
+            };
+            try owner.replaceGrant(grant);
+            var output: Io.Writer.Allocating = .init(a);
+            defer output.deinit();
+            const forbidden: ai.ModelClient = .{ .ptr = &w, .completeFn = Witness.forbidden };
+            var server: Server = .{ .live = &live, .store = &store, .client = forbidden, .provider = "openai", .manual_summary_host = .{ .client = forbidden }, .manual_summary_completion = .{ .context = &w, .complete = Witness.done }, .test_request_output = &output.writer, .concurrent = true, .queue = .{ .gpa = a, .io = io } };
+            defer server.deinit();
+            var scratch = std.heap.ArenaAllocator.init(a);
+            defer scratch.deinit();
+            const sa = scratch.allocator();
+            var images: ai.images.Builder = .{};
+            try images.add(sa, "GIF89a0000");
+            try server.queue.push(.steer, "fictional planned draft", false);
+            try server.queue.pushInput(.followUp, "fictional planned attachment", images.items.items, false);
+            const pending = try server.queue.snapshot(sa, false);
+            const inventory = server.queue.inspect(null).?;
+            const pending_bytes = server.queue.bytes;
+
+            try t.expectError(error.NoSafeCompactionBoundary, server.prepareManualSummary(&owner, .{ .integer = 7 }, focus, .compaction));
+            try t.expect(try server.line("{\"type\":\"get_compaction_preview\"}"));
+            for (0..2) |_| _ = try store.session.appendMessage(store.session.lastEntryId(), "user", "RETAINED-MARKER", null, null);
+            try store.save(io);
+            try t.expectError(error.InvalidSummaryInput, server.prepareManualSummary(&owner, .{ .integer = 7 }, "/login OMITTED-FOCUS", .compaction));
+            var tiny = grant;
+            tiny.limits.request_bytes = 32;
+            try owner.replaceGrant(tiny);
+            try t.expectError(error.SummaryLimit, server.prepareManualSummary(&owner, .{ .integer = 7 }, focus, .compaction));
+            try owner.replaceGrant(grant);
+            {
+                const stale = try server.prepareManualSummary(&owner, .{ .integer = 7 }, focus, .compaction);
+                defer stale.deinit();
+                try Witness.verifyPlan(stale.generatedPlan());
+                try t.expect(try server.line("{\"type\":\"set_session_name\",\"name\":\"fictional renamed scope\"}"));
+                const offset = output.written().len;
+                try t.expect(try stale.affirmAndSubmit(&server, submit));
+                try t.expect(std.mem.indexOf(u8, output.written()[offset..], "SummaryConfirmationRequestMismatch") != null);
+                try t.expectError(error.SummaryConfirmationUsed, stale.affirmAndSubmit(&server, submit));
+            }
+            try t.expectEqual(@as(usize, 0), w.raw_calls.load(.acquire));
+            try t.expectEqual(@as(usize, 0), w.notices);
+            try t.expectEqual(@as(usize, 0), w.closes);
+            const before = try Io.Dir.cwd().readFileAlloc(io, store.path.?, a, .limited(64 * 1024));
+            defer a.free(before);
+            const totals = store.session.usageTotals();
+            {
+                const disk_offer = try server.prepareManualSummary(&owner, .{ .integer = 7 }, focus, .compaction);
+                defer disk_offer.deinit();
+                const changed = try std.mem.concat(sa, u8, &.{ before, "\n" });
+                try Io.Dir.cwd().writeFile(io, .{ .sub_path = store.path.?, .data = changed });
+                try t.expectError(error.SessionChanged, server.prepareManualSummary(&owner, .{ .integer = 7 }, focus, .compaction));
+                const offset = output.written().len;
+                try t.expect(try disk_offer.affirmAndSubmit(&server, submit));
+                try t.expect(std.mem.indexOf(u8, output.written()[offset..], "SessionChanged") != null);
+                try t.expectError(error.SummaryConfirmationUsed, disk_offer.affirmAndSubmit(&server, submit));
+                const still_changed = try Io.Dir.cwd().readFileAlloc(io, store.path.?, a, .limited(64 * 1024));
+                defer a.free(still_changed);
+                try t.expectEqualStrings(changed, still_changed);
+                try t.expectEqual(@as(usize, 0), w.raw_calls.load(.acquire));
+                try t.expectEqual(@as(usize, 0), w.notices);
+                try t.expectEqual(@as(usize, 0), w.closes);
+                // Restore only this explicitly fixture-owned temporary file.
+                try Io.Dir.cwd().writeFile(io, .{ .sub_path = store.path.?, .data = before });
+            }
+            const fresh = try server.prepareManualSummary(&owner, .{ .integer = 7 }, focus, .compaction);
+            const metadata = fresh.generatedPlan();
+            {
+                defer fresh.deinit();
+                try Witness.verifyPlan(metadata);
+                const details = fresh.details();
+                try t.expectEqualStrings("fictional-plan", details.physical_model_id);
+                try t.expectEqualStrings(api, details.api);
+                try t.expectEqual(@as(usize, 4096), details.input_bytes);
+                try t.expectEqual(@as(usize, 16), details.output_tokens);
+                try t.expect(try fresh.affirmAndSubmit(&server, submit));
+                try t.expectError(error.SummaryConfirmationUsed, fresh.affirmAndSubmit(&server, submit));
+            }
+            if (cancel) {
+                for (0..1000) |_| {
+                    if (@atomicLoad(Io.Event, &w.parked, .acquire) == .waiting) break;
+                    try io.sleep(.fromMilliseconds(4), .awake);
+                } else return error.PlannedRawDidNotPark;
+                try t.expect(try server.line("{\"id\":\"abort-plan\",\"type\":\"abort\"}"));
+            }
+            try server.join();
+            try server.join();
+            try t.expectEqual(@as(usize, 1), w.raw_calls.load(.acquire));
+            try t.expectEqual(@as(usize, 0), w.forbidden_calls.load(.acquire));
+            try t.expectEqual(@as(usize, 1), w.notices);
+            try t.expectEqual(@as(usize, 1), w.closes);
+            try t.expect(w.notice_identity and w.close_identity and std.meta.eql(w.notice.?, w.close.?));
+            try t.expectEqual(cancel, w.saw_cancel.load(.acquire));
+            const after = try Io.Dir.cwd().readFileAlloc(io, store.path.?, a, .limited(64 * 1024));
+            defer a.free(after);
+            if (cancel) {
+                try t.expect(w.outcome.? == .failed and w.outcome.?.failed == error.Aborted);
+                try t.expectEqualStrings(before, after);
+            } else {
+                try t.expect(w.outcome.? == .applied);
+                try t.expectEqual(@as(u64, 12), w.notice.?.numeric.reported.normalized.?.totalTokens);
+                try t.expect(std.mem.indexOf(u8, after, "fictional planned summary") != null);
+            }
+            try t.expect(std.meta.eql(totals, store.session.usageTotals()));
+            try t.expectEqualDeep(inventory, server.queue.inspect(null).?);
+            try t.expectEqualDeep(pending, try server.queue.snapshot(sa, false));
+            try t.expectEqual(pending_bytes, server.queue.bytes);
+        }
+    }
+}
