@@ -7426,9 +7426,9 @@ test "prepared RPC shows generated plan and dispatches only the admitted rows in
                 return error.UnexpectedFictionalRawWake;
             }
             return alloc.dupe(u8, if (self.format == .chat)
-                "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"fictional planned summary\"}}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3,\"total_tokens\":12}}"
+                "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"fictional planned summary\"}}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3,\"total_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":2}}}"
             else
-                "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional planned summary\"}]}],\"usage\":{\"input_tokens\":9,\"output_tokens\":3,\"total_tokens\":12}}");
+                "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"fictional planned summary\"}]}],\"usage\":{\"input_tokens\":9,\"output_tokens\":3,\"total_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":2}}}");
         }
 
         fn done(raw: ?*anyopaque, completion: ManualSummaryCompletion) void {
@@ -7607,7 +7607,11 @@ test "prepared RPC shows generated plan and dispatches only the admitted rows in
                 try t.expectEqualStrings(before, after);
             } else {
                 try t.expect(w.outcome.? == .applied);
-                try t.expectEqual(@as(u64, 12), w.notice.?.numeric.reported.normalized.?.totalTokens);
+                const numeric = w.notice.?.numeric;
+                try t.expect(numeric == .reported);
+                try t.expectEqual(@as(?u64, 2), numeric.reported.cached_tokens);
+                try t.expect(numeric.reported.normalized != null);
+                try t.expectEqual(@as(u64, 12), numeric.reported.normalized.?.totalTokens);
                 try t.expect(std.mem.indexOf(u8, after, "fictional planned summary") != null);
             }
             try t.expect(std.meta.eql(totals, store.session.usageTotals()));
