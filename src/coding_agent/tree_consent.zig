@@ -82,3 +82,47 @@ pub const Presented = struct {
         return self.confirmation.affirm();
     }
 };
+
+test "owned tree presentation seals the selected original, effective parent, literal instructions, generation and current archive" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var store = try session.Store.open(a, t.io, dir, dir, .{ .session_id = "typed-tree-offer-seal" });
+    defer store.deinit();
+    const parent = try store.session.appendMessage(null, "assistant", "fictional parent", null, null);
+    const chosen = try store.session.appendMessage(parent, "user", "/quit literal draft", null, null);
+    _ = try store.session.appendMessage(parent, "assistant", "outgoing", null, null);
+    try store.save(t.io);
+    const before = try store.session.toJsonl(a);
+    defer a.free(before);
+    // Capturing local scope must not consult any model or create an attempt.
+    var never_open: consent.Owner = undefined;
+    var generation: u64 = 19;
+    const host: Host = .{ .owner = &never_open, .session_generation = &generation };
+    const opts: preview.GenerationOptions = .{ .policy = .{}, .context_window = 32_768, .custom_instructions = "fictional focus" };
+    const scope = try preview.generationScope(a, &store.session, parent, opts);
+    try t.expectEqual(@as(usize, 1), scope.eligible);
+    try t.expectEqual(@as(usize, 0), scope.withheld);
+    try t.expectEqual(@as(usize, "outgoing".len), scope.bytes);
+    const initial = try seal(a, t.io, host, &store, chosen, parent, opts);
+    try t.expectEqual(initial, try seal(a, t.io, host, &store, chosen, parent, opts));
+    try t.expect(!std.meta.eql(initial, try seal(a, t.io, host, &store, parent, parent, opts)));
+    try t.expect(!std.meta.eql(initial, try seal(a, t.io, host, &store, chosen, chosen, opts)));
+    var other = opts;
+    other.custom_instructions = "fictional Focus";
+    try t.expect(!std.meta.eql(initial, try seal(a, t.io, host, &store, chosen, parent, other)));
+    generation += 1;
+    try t.expect(!std.meta.eql(initial, try seal(a, t.io, host, &store, chosen, parent, opts)));
+    var zero: [0]u8 = .{};
+    var exhausted = std.heap.FixedBufferAllocator.init(&zero);
+    try t.expectError(error.OutOfMemory, seal(exhausted.allocator(), t.io, host, &store, chosen, parent, opts));
+    generation = std.math.maxInt(u64);
+    try t.expectError(error.StaleSummaryConfirmation, seal(a, t.io, host, &store, chosen, parent, opts));
+    const after = try store.session.toJsonl(a);
+    defer a.free(after);
+    try t.expectEqualStrings(before, after);
+    try store.ensureCurrent(t.io);
+}
