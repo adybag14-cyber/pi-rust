@@ -6760,6 +6760,16 @@ test "scoped RPC summary consent abandons copied approvals on every early reject
     expected_suffix_totals.usageComplete = false;
     const next = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional shutdown question", null, null);
     _ = try store.session.appendMessage(next, "assistant", "fictional shutdown answer", null, null);
+    // The older cut still contains only summary/replay entries. Move the
+    // newly authored question into that cut before testing an active owner.
+    try t.expect((try agent.compaction.generatedPlanMetadata(&store.session, .{})) == null);
+    for (0..5) |_| _ = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional retained shutdown row", null, null);
+    const shutdown_plan = (try agent.compaction.generatedPlanMetadata(&store.session, .{})) orelse return error.MissingShutdownFixturePlan;
+    try t.expectEqual(@as(usize, 1), shutdown_plan.user_rows);
+    try t.expectEqual(@as(usize, 0), shutdown_plan.assistant_rows);
+    try t.expectEqual(@as(usize, 7), shutdown_plan.excluded_rows);
+    try t.expectEqual(@as(usize, 6), shutdown_plan.retained_rows);
+    try t.expectEqual("fictional shutdown question".len, shutdown_plan.text_bytes);
     try t.expect(std.meta.eql(expected_suffix_totals, store.session.usageTotals()));
     try store.save(io);
     const before_shutdown = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
