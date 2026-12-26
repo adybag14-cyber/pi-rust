@@ -3964,6 +3964,80 @@ test "held personal parent delta selects only retained CWD identity in both proj
     try Fixture.refuse(a, wrong_mode, cwd, base, plan, error.UnsupportedProjectPackageAutoload);
 }
 
+test "held owner nested child keys intersect only the exact registered profile descendant" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sep = std.fs.path.sep_str;
+    const portable = "packages/example";
+    const native = "packages\\example";
+    const target: packages.Package = .{ .name = "example", .path = fixture_base ++ sep ++ "packages" ++ sep ++ "example" };
+    const sibling: packages.Package = .{ .name = "example", .path = (comptime std.fs.path.dirname(fixture_base).?) ++ sep ++ "packages" ++ sep ++ "example" };
+    const case_other: packages.Package = .{ .name = "example", .path = fixture_base ++ sep ++ "packages" ++ sep ++ "Example" };
+    const exact = try std.fmt.allocPrint(a, "path:{s}", .{target.path});
+    const Fixture = struct {
+        const Entry = struct {
+            source: []const u8,
+            skills: ?[]const []const u8 = &.{"skills/keep.md"},
+            prompts: ?[]const []const u8 = &.{"prompts/keep.md"},
+            themes: ?[]const []const u8 = null,
+        };
+        const Base = struct {
+            path: ?[]const u8 = null,
+            fn resolve(self: @This(), _: []u8) ![]const u8 {
+                return self.path orelse error.FixtureHeldBaseDenied;
+            }
+        };
+        fn raw(alloc: Allocator, entries: []const Entry) ![]const u8 {
+            return std.json.Stringify.valueAlloc(alloc, .{ .packages = entries }, .{ .emit_null_optional_fields = false });
+        }
+        fn held(alloc: Allocator, raw_bytes: []const u8, base: Base, comptime markdown: bool) !Policy {
+            const decoded = try decode(alloc, raw_bytes);
+            defer decoded.deinit();
+            return profilePolicyForCaptured(alloc, decoded.value, base, markdown);
+        }
+    };
+    const held: Fixture.Base = .{ .path = fixture_base };
+    const variants: []const []const u8 = if (builtin.os.tag == .windows) &.{ portable, native } else &.{portable};
+    for (variants) |identity| {
+        const valid = try Fixture.raw(a, &.{.{ .source = identity }});
+        inline for (.{ true, false }) |markdown| {
+            const policy = try Fixture.held(a, valid, held, markdown);
+            defer policy.deinit(a);
+            try t.expect(policy.only_with_members[0].exact_registry_path);
+            const plan = try selectRegistered(a, &.{}, &.{ sibling, case_other, target }, policy);
+            try t.expectEqual(@as(usize, 1), plan.user.len);
+            try t.expectEqualStrings(target.path, plan.user[0].path);
+            try t.expectEqualStrings("skills/keep.md", plan.personalSkillMembers(target.path).?[0]);
+            try t.expectEqualStrings("prompts/keep.md", plan.personalPromptMembers(target.path).?[0]);
+            try t.expect(plan.personalPaletteMembers(target.path) == null);
+            const missing = try selectRegistered(a, &.{}, &.{ sibling, case_other }, policy);
+            try t.expectEqual(@as(usize, 0), missing.user.len);
+            const shadowed = try selectRegistered(a, &.{target}, &.{target}, policy);
+            try t.expectEqual(@as(usize, 0), shadowed.user.len);
+            try t.expectError(error.FixtureHeldBaseDenied, Fixture.held(a, valid, .{}, markdown));
+            try t.expectError(error.UnsupportedPackageSelectionSource, parse(a, valid, fixture_base));
+        }
+        for ([_][]const u8{ identity, "./packages/example", exact, portable }) |equivalent| {
+            for ([_]bool{ true, false }) |reverse| {
+                const duplicate = try Fixture.raw(a, &.{ .{ .source = if (reverse) equivalent else identity }, .{ .source = if (reverse) identity else equivalent } });
+                try t.expectError(error.DuplicateFilteredPackageSelection, Fixture.held(a, duplicate, held, true));
+            }
+        }
+        for ([_]Fixture.Entry{ .{ .source = identity, .skills = null }, .{ .source = identity, .prompts = null } }) |incomplete|
+            try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, try Fixture.raw(a, &.{incomplete}), held, false));
+        const plain = try std.json.Stringify.valueAlloc(a, .{ .packages = [_][]const u8{identity} }, .{});
+        try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, plain, held, true));
+    }
+    if (builtin.os.tag != .windows) try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, try Fixture.raw(a, &.{.{ .source = native }}), held, true));
+    for ([_][]const u8{
+        "example",                  "packages/../example",      "packages/./example", "packages//example",     "packages/example/",         "packages/NUL.md",
+        "packages\\nested/example", "packages/nested\\example", "/packages/example",  "C:\\packages\\example", "https://example.invalid/p", "git:example/repo",
+        "npm:@example/p",           "@example/package",         "file:///example/p",  "a/b/c/d/e/f/g/h/i",
+    }) |invalid| try t.expectError(error.UnsupportedPackageSelectionSource, Fixture.held(a, try Fixture.raw(a, &.{.{ .source = invalid }}), held, true));
+}
+
 test "held owner typed sibling identity requires explicit Markdown categories and exact registered row" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -4175,7 +4249,7 @@ test "held owner typed sibling identity requires explicit Markdown categories an
 
     const part = "b" ** 96;
     for ([_][]const u8{
-        "packages/local-global-pkg",         "local-global-pkg",              "packages\\local-global-pkg",      target.path,
+        "packages/./local-global-pkg",       "local-global-pkg",              "packages\\./local-global-pkg",    target.path,
         "path:../packages/local-global-pkg", "../",                           "../../packages/local-global-pkg", ".././packages/local-global-pkg",
         "../packages/../local-global-pkg",   "../packages//local-global-pkg", "../packages/local-global-pkg/",   "../packages\\local-global-pkg",
         "../agent/inside",                   "../agent",                      "../packages/NUL.md",              "../.hidden",

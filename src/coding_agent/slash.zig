@@ -4881,7 +4881,7 @@ test "held owner sibling identity preserves explicit membership across startup a
         .{ .source = "../../packages/local-global-pkg" },
         .{ .source = "../packages\\local-global-pkg" },
         .{ .source = "..\\packages/local-global-pkg" },
-        .{ .source = "packages/local-global-pkg" },
+        .{ .source = "packages//local-global-pkg" },
         .{ .source = target.path },
     }) |entry| {
         _ = try Fixture.policy(a, tmp.dir, &.{entry});
@@ -5137,6 +5137,103 @@ test "held owner sibling identity preserves explicit membership across startup a
     try t.expectEqualStrings("[]", try tmp.dir.readFileAlloc(plain, project_registry, a, .limited(16 * 1024)));
     try t.expectEqualStrings("{}", try tmp.dir.readFileAlloc(plain, project_settings, a, .limited(16 * 1024)));
     try t.expectEqualStrings(manifest, try tmp.dir.readFileAlloc(plain, sibling_root ++ "/package.json", a, .limited(16 * 1024)));
+    // A registered descendant and a sibling are distinct even when the
+    // selector tail is identical. Deny the previous sibling root and the
+    // unregistered real descendant throughout this independent sequence.
+    const child_root = profile_root ++ "/packages/local-global-pkg";
+    const child_unknown = profile_root ++ "/packages/unregistered-sibling";
+    for ([_][]const u8{ "/skills", "/prompts", "/palettes", "/themes" }) |subdir| {
+        try tmp.dir.createDirPath(plain, try std.mem.concat(a, u8, &.{ child_root, subdir }));
+    }
+    try tmp.dir.createDirPath(plain, child_unknown);
+    for ([_][]const u8{ "package.json", keep_skill, drop_skill, keep_prompt, drop_prompt, keep_palette, drop_palette, unlisted_palette, conventional_palette }) |leaf| {
+        const old_leaf = try std.mem.concat(a, u8, &.{ sibling_root, "/", leaf });
+        const child_leaf = try std.mem.concat(a, u8, &.{ child_root, "/", leaf });
+        try Fixture.write(tmp.dir, child_leaf, try tmp.dir.readFileAlloc(plain, old_leaf, a, .limited(16 * 1024)));
+    }
+    const child: packages.Package = .{ .name = target.name, .path = try tmp.dir.realPathFileAlloc(plain, child_root, a) };
+    const child_exact = try std.fmt.allocPrint(a, "path:{s}", .{child.path});
+    const child_registry = try std.json.Stringify.valueAlloc(a, [_]packages.Package{ child, withheld, inside }, .{ .emit_null_optional_fields = false });
+    try Fixture.write(tmp.dir, owner_registry, child_registry);
+    Probe.target = child.path;
+    Probe.withheld = target.path;
+    Probe.unknown = try tmp.dir.realPathFileAlloc(plain, child_unknown, a);
+    const child_portable = "packages/local-global-pkg";
+    const child_native = "packages\\local-global-pkg";
+    const children: []const []const u8 = if (builtin.os.tag == .windows) &.{ child_portable, child_native } else &.{child_portable};
+    for (children) |identity| {
+        inline for (.{ false, true }) |omit_themes| {
+            _ = try Fixture.policy(a, tmp.dir, &.{.{ .source = identity, .themes = if (omit_themes) null else &.{keep_palette} }});
+            Probe.reset(false);
+            Probe.allow_declared_palette = omit_themes;
+            {
+                var initial = try resources.Snapshot.load(gpa, io, cwd, profile, resource_opts);
+                defer initial.deinit();
+                var colors = try theme.Snapshot.init(gpa, io, theme_opts);
+                defer colors.deinit();
+                if (omit_themes) try Fixture.omittedThemes(a, &initial, &colors, false) else try Fixture.check(a, &initial, &colors);
+                try t.expect(Probe.selected_ops != 0 and Probe.denied + Probe.conventional_ops == 0);
+            }
+            Probe.reset(false);
+            Probe.allow_declared_palette = omit_themes;
+            try t.expectEqual(.handled, try handle(ctx, "/reload"));
+            if (omit_themes) try Fixture.omittedThemes(a, &snapshot, &themes, false) else try Fixture.check(a, &snapshot, &themes);
+            try t.expect(Probe.selected_ops != 0 and Probe.denied + Probe.conventional_ops == 0);
+        }
+    }
+    const child_state = .{ .commands = snapshot.commands.ptr, .system = cfg.system_prompt.ptr, .context = cfg.context_prompt.ptr, .colors = themes.arena };
+    for ([_]struct { entries: []const Owner, failure: anyerror }{
+        .{ .entries = &.{ .{ .source = child_portable }, .{ .source = child_exact } }, .failure = error.DuplicateFilteredPackageSelection },
+        .{ .entries = &.{ .{ .source = "./packages/local-global-pkg" }, .{ .source = child_portable } }, .failure = error.DuplicateFilteredPackageSelection },
+        .{ .entries = &.{.{ .source = child_portable, .prompts = null }}, .failure = error.UnsupportedPackageSelectionSource },
+        .{ .entries = &.{.{ .source = child_portable, .skills = null }}, .failure = error.UnsupportedPackageSelectionSource },
+        .{ .entries = &.{.{ .source = "packages/nested\\local-global-pkg" }}, .failure = error.UnsupportedPackageSelectionSource },
+        .{ .entries = &.{.{ .source = "packages/../local-global-pkg" }}, .failure = error.UnsupportedPackageSelectionSource },
+    }) |bad| {
+        _ = try Fixture.policy(a, tmp.dir, bad.entries);
+        Probe.reset(true);
+        try t.expectError(bad.failure, handle(ctx, "/reload"));
+        try t.expect(Probe.total + Probe.denied + Probe.conventional_ops == 0);
+        try t.expect(snapshot.commands.ptr == child_state.commands and cfg.system_prompt.ptr == child_state.system and cfg.context_prompt.ptr == child_state.context and themes.arena == child_state.colors);
+        try Fixture.omittedThemes(a, &snapshot, &themes, false);
+    }
+    for ([_]Owner{
+        .{ .source = child_portable, .skills = &.{}, .prompts = &.{}, .themes = &.{} },
+        .{ .source = "packages/unregistered-sibling", .themes = null },
+        .{ .source = "Packages/local-global-pkg", .themes = null },
+    }) |no_candidate| {
+        _ = try Fixture.policy(a, tmp.dir, &.{no_candidate});
+        Probe.reset(true);
+        try t.expectEqual(.handled, try handle(ctx, "/reload"));
+        try Fixture.empty(&snapshot, &themes);
+        try t.expect(Probe.total + Probe.denied + Probe.conventional_ops == 0);
+    }
+    var child_shadow = child;
+    child_shadow.skills_enabled = false;
+    child_shadow.prompts_enabled = false;
+    const child_live = try Fixture.policy(a, tmp.dir, &.{.{ .source = child_portable, .themes = null }});
+    // With just the former sibling row registered, the identical tail is
+    // not a fallback. Nothing under either real package may be touched.
+    try Fixture.write(tmp.dir, owner_registry, registry);
+    Probe.reset(true);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try Fixture.empty(&snapshot, &themes);
+    try t.expect(Probe.total + Probe.denied + Probe.conventional_ops == 0);
+    try Fixture.write(tmp.dir, owner_registry, child_registry);
+    try Fixture.write(tmp.dir, project_registry, try std.json.Stringify.valueAlloc(a, [_]packages.Package{child_shadow}, .{ .emit_null_optional_fields = false }));
+    Probe.reset(true);
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try Fixture.empty(&snapshot, &themes);
+    try t.expect(Probe.total + Probe.denied + Probe.conventional_ops == 0);
+    try Fixture.write(tmp.dir, project_registry, "[]");
+    Probe.reset(false);
+    Probe.allow_declared_palette = true;
+    try t.expectEqual(.handled, try handle(ctx, "/reload"));
+    try Fixture.omittedThemes(a, &snapshot, &themes, false);
+    try t.expect(Probe.extra_palette_ops > 0 and Probe.denied + Probe.conventional_ops == 0);
+    try t.expectEqualStrings(child_live, try tmp.dir.readFileAlloc(plain, owner_path, a, .limited(16 * 1024)));
+    try t.expectEqualStrings(child_registry, try tmp.dir.readFileAlloc(plain, owner_registry, a, .limited(16 * 1024)));
+    try t.expectEqualStrings(manifest, try tmp.dir.readFileAlloc(plain, child_root ++ "/package.json", a, .limited(16 * 1024)));
 }
 
 test "plain registered project identities validate before both reload routes and keep last good" {
