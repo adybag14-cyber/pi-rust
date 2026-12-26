@@ -651,41 +651,114 @@ fn checkGeneratedBranchBound(sess: *const session_mod.Session) !void {
     }
 }
 
-fn prepareGenerated(sess: *const session_mod.Session, sink: ?Sink, opts: CompactOptions, summary: *std.Io.Writer.Allocating, provider: summary_provider.Provider) !?Plan {
+pub const GeneratedPlanMetadata = struct {
+    user_rows: usize = 0,
+    assistant_rows: usize = 0,
+    excluded_rows: usize = 0,
+    retained_rows: usize,
+    text_bytes: usize = 0,
+    role_text_bytes: usize = 0,
+    custom_instruction_bytes: usize,
+    output_bytes: usize,
+};
+
+const GeneratedPlan = struct {
+    cut: Plan,
+    eligible: std.bit_set.StaticBitSet(summary_provider.max_rows),
+    metadata: GeneratedPlanMetadata,
+};
+
+fn generatedTextSafe(text: []const u8) bool {
+    const view = std.unicode.Utf8View.init(text) catch return false;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| switch (cp) {
+        0...8, 11...12, 14...31, 127...159, 0x00ad, 0x061c, 0x180e, 0x200b...0x200f, 0x2028...0x202e, 0x2060...0x206f, 0xfeff, 0xfff9...0xfffb => return false,
+        else => {},
+    };
+    return true;
+}
+
+fn generatedEligible(entry: *const Entry, scan_left: *usize) !bool {
+    if (entry.kind != .message or entry.is_error or entry.terminalDiagnostic() or entry.stop_reason == .toolUse or
+        entry.tool_call_id != null or entry.tool_calls_json != null or entry.tool_name != null or
+        entry.custom_type != null or entry.context_reset or entry.source_stamp != null or
+        entry.projected_assistant_rpc_text != null) return false;
+    if (!std.mem.eql(u8, entry.role, "user") and !std.mem.eql(u8, entry.role, "assistant")) return false;
+    // Charge before inspecting candidates, even when the content itself
+    // subsequently omits the row. Structurally excluded bodies need no scan.
+    if (entry.content.len > 64 * 1024 or entry.content.len > scan_left.*) return error.SummaryLimit;
+    scan_left.* -= entry.content.len;
+    const text = entry.content;
+    const trimmed = @import("command_space.zig").trim(text);
+    return trimmed.len != 0 and !std.ascii.eqlIgnoreCase(trimmed, "/login") and
+        @import("transcript.zig").hidden(entry) == null and generatedTextSafe(text) and
+        std.mem.indexOf(u8, text, "[image omitted]") == null and
+        std.mem.indexOf(u8, text, " image attachment(s) omitted from history]") == null;
+}
+
+fn planGenerated(sess: *const session_mod.Session, opts: CompactOptions, provider: ?summary_provider.Provider) !?GeneratedPlan {
     if (sess.foreign_source) return error.ReadOnlyImport;
     _ = try Focus.parse(opts.focus);
+    if (!generatedTextSafe(opts.focus) or @import("transcript.zig").containsLogin(opts.focus)) return error.InvalidSummaryInput;
     if (opts.max_summary_bytes > summary_provider.max_output_bytes) return error.SummaryLimit;
     if (opts.max_summary_bytes <= summary_header.len) return null;
-    try provider.checkCancelled();
+    if (provider) |p| try p.checkCancelled();
     try checkGeneratedBranchBound(sess);
     const original = (try selectCut(sess, opts)) orelse return null;
-    defer sess.gpa.free(original.branch);
-
-    // Only the older admitted text enters the callback. Inactive rows, retained
-    // turns, hidden context, diagnostic output, and opaque metadata do not.
+    var transfer = false;
+    defer if (!transfer) sess.gpa.free(original.branch);
+    var generated: GeneratedPlan = .{
+        .cut = original,
+        .eligible = .initEmpty(),
+        .metadata = .{
+            .retained_rows = original.branch.len - original.cut,
+            .custom_instruction_bytes = opts.focus.len,
+            .output_bytes = opts.max_summary_bytes - summary_header.len,
+        },
+    };
+    var scan_left: usize = summary_provider.max_input_bytes;
     var remaining = summary_provider.max_input_bytes - opts.focus.len;
-    var admitted: usize = 0;
-    for (original.branch[0..original.cut]) |entry| {
-        if (!summaryEligible(entry)) continue;
+    for (original.branch[0..original.cut], 0..) |entry, i| {
+        if (!try generatedEligible(entry, &scan_left)) {
+            generated.metadata.excluded_rows += 1;
+            continue;
+        }
         if (entry.role.len > remaining) return error.SummaryLimit;
         remaining -= entry.role.len;
         if (entry.content.len > remaining) return error.SummaryLimit;
         remaining -= entry.content.len;
-        admitted += 1;
+        generated.eligible.set(i);
+        generated.metadata.text_bytes += entry.content.len;
+        generated.metadata.role_text_bytes += entry.role.len + entry.content.len;
+        if (std.mem.eql(u8, entry.role, "user")) generated.metadata.user_rows += 1 else generated.metadata.assistant_rows += 1;
     }
-    if (admitted == 0) return null;
+    if (generated.metadata.user_rows + generated.metadata.assistant_rows == 0) return null;
+    transfer = true;
+    return generated;
+}
+
+pub fn generatedPlanMetadata(sess: *const session_mod.Session, opts: CompactOptions) !?GeneratedPlanMetadata {
+    const generated = (try planGenerated(sess, opts, null)) orelse return null;
+    defer sess.gpa.free(generated.cut.branch);
+    return generated.metadata;
+}
+
+fn prepareGenerated(sess: *const session_mod.Session, sink: ?Sink, opts: CompactOptions, summary: *std.Io.Writer.Allocating, provider: summary_provider.Provider) !?Plan {
+    const selected = (try planGenerated(sess, opts, provider)) orelse return null;
+    const original = selected.cut;
+    defer sess.gpa.free(original.branch);
     var scratch = std.heap.ArenaAllocator.init(sess.gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const rows = try a.alloc(summary_provider.Row, admitted);
+    const rows = try a.alloc(summary_provider.Row, selected.metadata.user_rows + selected.metadata.assistant_rows);
     var index: usize = 0;
-    for (original.branch[0..original.cut]) |entry| {
-        if (!summaryEligible(entry)) continue;
+    for (original.branch[0..original.cut], 0..) |entry, i| {
+        if (!selected.eligible.isSet(i)) continue;
         rows[index] = .{ .role = try a.dupe(u8, entry.role), .text = try a.dupe(u8, entry.content) };
         index += 1;
     }
     const instructions = try a.dupe(u8, opts.focus);
-    const output = try a.alloc(u8, opts.max_summary_bytes - summary_header.len);
+    const output = try a.alloc(u8, selected.metadata.output_bytes);
     const frontier = try GenerationFrontier.capture(sess);
     if (sink) |writer| try writer.store.ensureCurrent(writer.io);
     const generated = try provider.generate(.{ .purpose = .compaction, .rows = rows, .custom_instructions = instructions }, output);
