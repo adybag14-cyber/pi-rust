@@ -829,6 +829,23 @@ pub const ManualSummaryBinding = struct {
 pub const ScopedSubmission = struct {
     approval: summary_attempt.OneShot,
     binding: ManualSummaryBinding,
+    presented_plan: ?PresentedGeneratedPlan = null,
+};
+
+/// Admitted role/text bytes count unencoded content, not wire bytes, tokens
+/// or a price. The dedicated adapter still enforces the encoded request cap.
+const PresentedGeneratedPlan = struct {
+    metadata: agent.compaction.GeneratedPlanMetadata,
+    input_byte_limit: usize,
+
+    fn inspect(store: *const session.Store, io: Io, focus: []const u8, limit: usize) !@This() {
+        const plan = (try agent.compaction.generatedPlanMetadata(&store.session, .{ .focus = focus })) orelse
+            return error.NoSafeCompactionBoundary;
+        if (plan.role_text_bytes > limit or plan.custom_instruction_bytes > limit - plan.role_text_bytes)
+            return error.SummaryLimit;
+        try store.ensureCurrent(io);
+        return .{ .metadata = plan, .input_byte_limit = limit };
+    }
 };
 
 /// A single owned presentation on the serialized RPC input thread. Neither the
@@ -841,6 +858,7 @@ pub const PresentedManualSummary = opaque {
         server: *Server,
         live: *const live_state.LiveState,
         binding: ManualSummaryBinding,
+        generated_plan: PresentedGeneratedPlan,
         confirmation: *rpc_confirmation.Confirmation,
     };
 
@@ -851,6 +869,13 @@ pub const PresentedManualSummary = opaque {
     pub fn details(self: *const PresentedManualSummary) rpc_confirmation.Details {
         const state: *const Held = @ptrCast(@alignCast(self));
         return state.confirmation.details();
+    }
+
+    /// Both views are captured from the same presentation operation.
+    /// The plan contains only bounded scalar counts; no access to row text.
+    pub fn generatedPlan(self: *const PresentedManualSummary) agent.compaction.GeneratedPlanMetadata {
+        const state: *const Held = @ptrCast(@alignCast(self));
+        return state.generated_plan.metadata;
     }
 
     pub fn decline(self: *PresentedManualSummary) void {
@@ -866,7 +891,7 @@ pub const PresentedManualSummary = opaque {
         if (state.server != server or state.live != server.live or state.live != state.confirmation.owner.live)
             return error.SummaryConfirmationOwnerMismatch;
         const approval = try state.confirmation.affirm();
-        return server.lineConfirmed(text, .{ .approval = approval, .binding = state.binding });
+        return server.lineConfirmed(text, .{ .approval = approval, .binding = state.binding, .presented_plan = state.generated_plan });
     }
 
     pub fn deinit(self: *PresentedManualSummary) void {
@@ -1434,8 +1459,9 @@ pub const Server = struct {
             confirmation.decline();
             confirmation.deinit(a);
         }
+        const generated_plan = try PresentedGeneratedPlan.inspect(self.store, self.live.io, literal_focus orelse "", confirmation.details().input_bytes);
         const state = try a.create(PresentedManualSummary.Held);
-        state.* = .{ .allocator = a, .server = self, .live = self.live, .binding = binding, .confirmation = confirmation };
+        state.* = .{ .allocator = a, .server = self, .live = self.live, .binding = binding, .generated_plan = generated_plan, .confirmation = confirmation };
         return @ptrCast(state);
     }
 
@@ -2053,6 +2079,10 @@ pub const Server = struct {
                 const current = try ManualSummaryBinding.capture(self.live.gpa, self.store, self.entry_page_generation, ManualSummaryRequestId.from(req.id), literal_focus, .compaction);
                 if (!std.mem.eql(u8, &current.seal, &submission.binding.seal))
                     return error.SummaryConfirmationRequestMismatch;
+                if (submission.presented_plan) |shown| {
+                    const actual = try PresentedGeneratedPlan.inspect(self.store, io, focus, shown.input_byte_limit);
+                    if (!std.meta.eql(shown.metadata, actual.metadata)) return error.SummaryConfirmationRequestMismatch;
+                }
             }
             const before = try sess.branchEntries(arena);
             if (before.len <= 7) return error.SessionTooShort;
