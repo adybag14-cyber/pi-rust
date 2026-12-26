@@ -10,8 +10,8 @@ const Control = pi.fixture_summary_control;
 const consent = pi.fixture_summary_confirmation;
 const dedicated = pi.fixture_summary_dedicated;
 const LiveState = pi.coding_agent.live_state.LiveState;
-const physical_a = "fictional-tree-consent-a";
-const physical_b = "fictional-tree-consent-b";
+pub const physical_a = "fictional-tree-consent-a";
+pub const physical_b = "fictional-tree-consent-b";
 const api = "openai-completions";
 pub const focus = "focus on separately confirmed facts";
 pub const waiting = "fixture confirmation worker waiting";
@@ -125,6 +125,7 @@ const Recorded = struct {
 
 const RawWitness = struct {
     arm: Arm,
+    force_refusal: bool = false,
     calls: std.atomic.Value(usize) = .init(0),
     exits: std.atomic.Value(usize) = .init(0),
     cancelled: std.atomic.Value(bool) = .init(false),
@@ -169,6 +170,7 @@ const RawWitness = struct {
             try t.expectEqualStrings(expected[0], row.object.get("role").?.string);
             try t.expectEqualStrings(expected[1], row.object.get("text").?.string);
         }
+        if (self.force_refusal) return a.dupe(u8, "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":null,\"refusal\":\"fixture-private-refusal\"}}]" ++ usage);
         if (!cancel) return a.dupe(u8, good_body);
         // The real foreground monitor, not this worker, consumes Ctrl+C.
         try pi.tui.render.printLine(io, waiting);
@@ -252,7 +254,7 @@ pub const Fixture = struct {
         };
     }
 
-    fn select(self: *Fixture, model: []const u8) void {
+    pub fn select(self: *Fixture, model: []const u8) void {
         self.physical = model;
         self.live.agent_cfg.model = self.physical;
         self.live.applyMetadata(model);

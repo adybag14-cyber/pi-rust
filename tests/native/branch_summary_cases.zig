@@ -152,6 +152,7 @@ pub const cases = .{
     .{ "test_offline_injected_tree_summary_restore_failure_fatal", restoreFailureFatal },
     .{ "test_offline_injected_tree_summary_factory_fresh_retries", factoryTerminal },
     .{ "test_offline_injected_tree_summary_one_shot_confirmation", confirmationTerminal },
+    .{ "test_owned_tree_typed_confirmation_binds_review_before_one_shot", typedTerminal },
     .{ "test_owned_tree_summary_question_and_instruction_escape_aliases", summaryKeysTerminal },
     .{ "test_owned_tree_standalone_escape_clears_query_then_closes", ownedTreeEscape },
     .{ "test_owned_tree_live_filter_focus_and_fold_reset", ownedTreeLiveFocus },
@@ -604,6 +605,106 @@ fn factoryTerminal(ctx: *Case) !void {
             if (!arm.plain()) try Case.absent(result.output, "Branch selected");
         }
         if (arm == .factory_skip_prompt or arm == .factory_tree_cancel) try Case.absent(result.output, modal);
+    }
+}
+
+const TypedArm = enum { typed_success, typed_decline, typed_paste, typed_archive, typed_model, typed_revoke, typed_generation, typed_refusal, typed_cancel_retry };
+
+const TypedInput = struct {
+    interface: Io.Reader,
+    source: *Io.Reader,
+    fixture: *tree_consent.Fixture,
+    probe: *ConsentArchiveProbe,
+    generation: *u64,
+    arm: TypedArm,
+    changed: bool = false,
+
+    fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const self: *@This() = @fieldParentPtr("interface", r);
+        if (limit == .nothing) return 0;
+        const byte = try self.source.takeByte();
+        // This uppercase sentinel occurs only in the terminal driver's SEND,
+        // after it has observed the separate disclosure and confirmation.
+        if (byte == 'S' and !self.changed) {
+            switch (self.arm) {
+                .typed_archive => {
+                    const fresh = std.mem.concat(self.probe.allocator, u8, &.{ " ", self.probe.original }) catch return error.ReadFailed;
+                    Io.Dir.cwd().writeFile(self.probe.io, .{ .sub_path = self.probe.path, .data = fresh }) catch return error.ReadFailed;
+                    self.probe.original = fresh;
+                },
+                .typed_generation => self.generation.* += 1,
+                .typed_revoke => self.fixture.owner.revoke() catch return error.ReadFailed,
+                .typed_model => {
+                    self.fixture.select(tree_consent.physical_b);
+                    self.fixture.select(tree_consent.physical_a);
+                },
+                else => unreachable,
+            }
+            self.changed = true;
+        }
+        return w.write(&.{byte});
+    }
+};
+
+fn typedTerminal(ctx: *Case) !void {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .linux and builtin.os.tag != .macos)
+        return error.SkipZigTest;
+    try ctx.write(marker_name, marker_content);
+    const binary = ctx.binary;
+    ctx.binary = ctx.runner;
+    defer ctx.binary = binary;
+    try ctx.env.put("TERM", "xterm-256color");
+    const start = [_]Stage{
+        .{ .wait_for = .{ .saw = "Select branch tip" }, .keys = target_text },
+        .{ .wait_for = .{ .saw = "[1/1] all Filter: " ++ target_text }, .keys = "\r" },
+    };
+    const custom = [_]Stage{
+        .{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\x1b[B\r" },
+        .{ .wait_for = .{ .saw = custom_title }, .keys = tree_consent.focus ++ "\r" },
+    };
+    const consent_text = "Type SEND and confirm";
+    const send = [_]Stage{.{ .wait_for = .{ .saw = consent_text }, .keys = "SEND\r" }};
+    const def = start ++ custom ++ [_]Stage{.{ .wait_for = .{ .saw = consent_text }, .keys = "\r" }};
+    const pasted = start ++ custom ++ [_]Stage{.{ .wait_for = .{ .saw = consent_text }, .keys = "\x1b[200~SEND\x1b[201~\r" }};
+    const yes = start ++ custom ++ send;
+    const retry = start ++ [_]Stage{.{ .wait_for = .{ .saw = modal }, .keys = "\x1b[B\r" }} ++ send ++ [_]Stage{
+        .{ .wait_for = .{ .saw = tree_consent.waiting }, .keys = "\x03" },
+        .{ .wait_for = .{ .saw = "[6/6] all Filter:" }, .keys = "\r" },
+    } ++ custom ++ send;
+    for (std.meta.tags(TypedArm)) |arm| {
+        const result = try terminal.run(ctx, .{
+            .no_session = true,
+            .flags = &.{ marker_arg, @tagName(arm) },
+            .stages = switch (arm) {
+                .typed_decline => &def,
+                .typed_paste => &pasted,
+                .typed_cancel_retry => &retry,
+                else => &yes,
+            },
+            .timeout_ms = 20_000,
+            .report_timeout_state = true,
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.TerminalUnexpectedExit;
+        const t = std.testing;
+        try Case.contains(result.output, try std.fmt.allocPrint(ctx.a, "tree-summary-host verified {s}", .{@tagName(arm)}));
+        try Case.contains(result.output, "model: " ++ tree_consent.physical_a);
+        try Case.contains(result.output, "API: openai-completions");
+        const begin = std.mem.indexOf(u8, result.output, "Confirm branch summary | model:") orelse return error.MissingConfirmationMetadata;
+        const after = result.output[begin..];
+        const end = std.mem.indexOf(u8, after, consent_text) orelse return error.MissingConfirmationMetadata;
+        for ([_][]const u8{ tree_consent.focus, consent_literal_draft, "outgoing-visible-question", "outgoing-visible-answer", "withheld-custom-fixture" }) |private_text|
+            try Case.absent(after[0..end], private_text);
+        try Case.contains(result.output, "2 eligible rows, 48 bytes; 1 rows withheld");
+        try Case.contains(result.output, "4096 input bytes, 64 output tokens, 2048 response bytes, 8000 ms");
+        try Case.absent(result.output, "fixture-private-refusal");
+        try Case.absent(result.output, tree_consent.withheld);
+        const yes_result = arm == .typed_success or arm == .typed_cancel_retry;
+        try t.expectEqual(@as(usize, @intFromBool(yes_result)), std.mem.count(u8, result.output, "Branch summary saved."));
+        if (arm == .typed_decline or arm == .typed_paste) try Case.contains(result.output, "Branch summary declined.");
+        if (arm == .typed_cancel_retry) {
+            try Case.contains(result.output, "Branch summarization cancelled.");
+            try t.expectEqual(@as(usize, 2), std.mem.count(u8, result.output, consent_text));
+        }
     }
 }
 
@@ -1466,6 +1567,7 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     const gpa = init.gpa;
     const factory_arm = std.meta.stringToEnum(tree_factory.Arm, raw[9]);
     const consent_arm = std.meta.stringToEnum(tree_consent.Arm, raw[9]);
+    const typed_arm = std.meta.stringToEnum(TypedArm, raw[9]);
     const drive = @import("terminal_drive.zig");
     const summary_keys_arm = std.meta.stringToEnum(drive.SummaryKeysArm, raw[9]);
     const restore_arm = std.meta.stringToEnum(RestoreArm, raw[9]);
@@ -1478,7 +1580,7 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     else
         null;
     const arm: Arm = std.meta.stringToEnum(Arm, raw[9]) orelse
-        if (factory_arm) |factory_case| (if (factory_case == .factory_skip_prompt) .skip_prompt else .plain) else if (consent_arm) |consent_case| (if (consent_case == .consent_skip) .skip_prompt else .plain) else if (summary_keys_arm) |keys_case| (if (keys_case.saves()) .custom_after_cancel else .plain) else if (restore_arm != null) .default_after_back else if (decoder_arm != null) .plain else if (hidden_arm) |hidden_case| (if (hidden_case.aborts()) .abort else .plain) else if (configured) |filter|
+        if (typed_arm != null) .plain else if (factory_arm) |factory_case| (if (factory_case == .factory_skip_prompt) .skip_prompt else .plain) else if (consent_arm) |consent_case| (if (consent_case == .consent_skip) .skip_prompt else .plain) else if (summary_keys_arm) |keys_case| (if (keys_case.saves()) .custom_after_cancel else .plain) else if (restore_arm != null) .default_after_back else if (decoder_arm != null) .plain else if (hidden_arm) |hidden_case| (if (hidden_case.aborts()) .abort else .plain) else if (configured) |filter|
             (if (filter.abort) .abort else .default_after_back)
         else
             return error.InvalidTreeSummaryFixture;
@@ -1517,7 +1619,7 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     if (store.exists or store.session.entries.items.len != 0) return error.UnexpectedFixtureArchive;
     const root = try store.session.appendMessage(null, "user", "shared-fixture-root", null, null);
     const selected_parent = try store.session.appendMessage(root, "assistant", "inactive-parent-fixture", null, null);
-    const selected_text: []const u8 = if (consent_arm != null) consent_literal_draft else target_text;
+    const selected_text: []const u8 = if (consent_arm != null or typed_arm != null) consent_literal_draft else target_text;
     const selected = try store.session.appendMessage(selected_parent, "user", selected_text, null, null);
     const outgoing = try store.session.appendMessage(root, "user", "outgoing-visible-question", null, null);
     // Distinguish Default (six rows) from No Tools (five). The original
@@ -1583,17 +1685,19 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
         .store = &store,
         .path = path,
         .original = before,
-        .original_memory = if (consent_arm != null or summary_keys_arm != null) try store.session.toJsonl(a) else "",
+        .original_memory = if (consent_arm != null or typed_arm != null or summary_keys_arm != null) try store.session.toJsonl(a) else "",
         .tip = tip_copy,
         .count = count,
     };
     var confirmation: tree_consent.Fixture = .{
-        .arm = consent_arm orelse .consent_modal_cancel,
+        .arm = consent_arm orelse if (typed_arm == .typed_cancel_retry) .consent_cancel_retry else .consent_success,
         .live = &live,
         .retry = .{ .context = &consent_probe, .check = ConsentArchiveProbe.check },
     };
-    defer if (consent_arm != null) confirmation.deinit(gpa);
-    if (consent_arm != null) try confirmation.initialize();
+    defer if (consent_arm != null or typed_arm != null) confirmation.deinit(gpa);
+    if (consent_arm != null or typed_arm != null) try confirmation.initialize();
+    if (typed_arm == .typed_refusal) confirmation.raw.force_refusal = true;
+    var generation: u64 = 7;
     var binding_map: pi.tui.keys.Bindings = if (summary_keys_arm != null)
         try pi.tui.keys.Bindings.parse(a, drive.summary_keys_bindings)
     else if (factory_arm == .factory_mapped_cancel_retry)
@@ -1621,7 +1725,8 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
         .local_transcript_viewport = true,
         .bindings = if (factory_arm != null or summary_keys_arm != null) &binding_map else null,
         .owned_tree_escape_timeout_ms = if (summary_keys_arm) |keys_case| keys_case.timeout() else null,
-        .branch_summary_factory = if (consent_arm != null) confirmation.factory() else if (factory_arm != null) factory.factory() else null,
+        .branch_summary_confirmation = if (typed_arm != null) .{ .owner = &confirmation.owner, .session_generation = &generation } else null,
+        .branch_summary_factory = if (consent_arm != null or typed_arm != null) confirmation.factory() else if (factory_arm != null) factory.factory() else null,
         // Keep the legacy callback installed as a negative fallback witness.
         .branch_summary_provider = if (decoder_arm != null) adapter.provider() else .{
             .context = &fixture,
@@ -1633,7 +1738,18 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
     var stdin: Io.File.Reader = .init(.stdin(), io, &bytes);
     var console_buf: [4096]u8 = undefined;
     var console = pi.tui.input.consoleReader(&console_buf);
-    const reader = if (console) |*wide| wide else &stdin.interface;
+    const underlying = if (console) |*wide| wide else &stdin.interface;
+    var shim_bytes: [256]u8 = undefined;
+    var shim: TypedInput = .{
+        .interface = .{ .vtable = &.{ .stream = TypedInput.stream }, .buffer = &shim_bytes, .seek = 0, .end = 0 },
+        .source = underlying,
+        .fixture = &confirmation,
+        .probe = &consent_probe,
+        .generation = &generation,
+        .arm = typed_arm orelse .typed_decline,
+    };
+    const inject = typed_arm == .typed_archive or typed_arm == .typed_generation or typed_arm == .typed_revoke or typed_arm == .typed_model;
+    const reader = if (inject) &shim.interface else underlying;
     var editor_restarts: usize = 0;
     const outcome = selected_result: {
         try pi.tui.render.writeAll(io, pi.tui.input.enable_paste);
@@ -1721,6 +1837,38 @@ pub fn host(init: std.process.Init, raw: []const []const u8) !void {
             try t.expectEqual(.summary, summary.kind);
             try t.expectEqualStrings(parent_copy, summary.parent_id.?);
             try t.expectEqualStrings("[Branch summary]\n" ++ callback_text, summary.content);
+            try t.expect(summary.usage == null);
+            const after = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+            try expectConsentRows(before, after, count, true);
+        } else {
+            try t.expect(result == .handled);
+            try ConsentArchiveProbe.check(&consent_probe);
+        }
+    } else if (typed_arm) |typed| {
+        try t.expectEqual(inject, shim.changed);
+        try t.expectEqual(@as(usize, 0), confirmation.opens); // Proper typed owner, not legacy factory.
+        try t.expectEqual(@as(usize, 0), fixture.calls);
+        try t.expect(std.meta.eql(original_usage, store.session.usageTotals()));
+        const success = typed == .typed_success or typed == .typed_cancel_retry;
+        const calls: usize = if (typed == .typed_cancel_retry) 2 else @intFromBool(typed == .typed_success or typed == .typed_refusal);
+        try t.expectEqual(calls, confirmation.raw.calls.load(.acquire));
+        try t.expectEqual(calls, confirmation.raw.exits.load(.acquire));
+        try t.expectEqual(calls, confirmation.raw.observed);
+        for (confirmation.raw.receipts[0..calls]) |receipt| {
+            const obs = receipt orelse return error.ExpectedConsentReceipt;
+            try t.expect(obs.raw_joined and obs.identity_ok and obs.raw_invoked);
+        }
+        try t.expectEqual(typed == .typed_cancel_retry, confirmation.raw.cancelled.load(.acquire));
+        if (success) {
+            try t.expect(result == .switched);
+            const draft = result.switched orelse return error.ExpectedFixtureDraft;
+            defer gpa.free(draft);
+            try t.expectEqualStrings(consent_literal_draft, draft);
+            try t.expectEqual(count + 1, store.session.entries.items.len);
+            const summary = store.session.entry(store.session.lastEntryId().?).?;
+            try t.expectEqual(.summary, summary.kind);
+            try t.expectEqualStrings(parent_copy, summary.parent_id.?);
+            try t.expectEqualStrings("[Branch summary]\n" ++ tree_consent.accepted, summary.content);
             try t.expect(summary.usage == null);
             const after = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
             try expectConsentRows(before, after, count, true);

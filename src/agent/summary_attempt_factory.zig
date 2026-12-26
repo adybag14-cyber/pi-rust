@@ -220,13 +220,22 @@ test "offline summary factory creates fresh clients decoders controls and receip
     const path = try a.dupe(u8, store.path.?);
     defer a.free(path);
 
+    const compact_opts: compaction.CompactOptions = .{ .keep_recent = 2, .max_summary_bytes = 256 };
     for (plans, 0..) |plan, index| {
-        // After each successful projection, author a new fictional turn
-        // before the next request so the same store remains compactable.
         if (index == 1 or index == 4) {
             const next = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional additional question", null, null);
             _ = try store.session.append(.{ .id = "", .parent_id = next, .role = "assistant", .content = "fictional additional answer", .usage = .{ .input = 1, .output = 1 } });
+            // The new turn is still retained; the older summary and its
+            // two replay rows are not consent to send their original text.
+            try t.expect((try compaction.generatedPlanMetadata(&store.session, compact_opts)) == null);
+            const tail = try store.session.appendMessage(store.session.lastEntryId(), "user", "fictional retained question", null, null);
+            _ = try store.session.append(.{ .id = "", .parent_id = tail, .role = "assistant", .content = "fictional retained answer", .usage = .{ .input = 2, .output = 1 } });
             try store.save(io);
+            const scope = (try compaction.generatedPlanMetadata(&store.session, compact_opts)) orelse return error.TestExpectedGeneratedScope;
+            try t.expectEqual(@as(usize, 1), scope.user_rows);
+            try t.expectEqual(@as(usize, 1), scope.assistant_rows);
+            try t.expectEqual(@as(usize, 3), scope.excluded_rows);
+            try t.expectEqual(@as(usize, 2), scope.retained_rows);
         }
         const original = try store.session.toJsonl(a);
         defer a.free(original);
@@ -253,7 +262,7 @@ test "offline summary factory creates fresh clients decoders controls and receip
                 };
                 if (index == 5) try t.expectEqual(summary.AttemptControl.CancelResult.requested, control.requestCancel());
                 const provider = adapter.provider();
-                const outcome = compaction.compactGeneratedStored(&store, io, .{ .keep_recent = 2, .max_summary_bytes = 256 }, 22, provider);
+                const outcome = compaction.compactGeneratedStored(&store, io, compact_opts, 22, provider);
                 switch (index) {
                     0, 3, 7 => try t.expect((try outcome) != null),
                     1, 4 => try t.expectError(error.SummaryProviderRefused, outcome),

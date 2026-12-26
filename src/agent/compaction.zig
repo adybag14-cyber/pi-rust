@@ -651,41 +651,114 @@ fn checkGeneratedBranchBound(sess: *const session_mod.Session) !void {
     }
 }
 
-fn prepareGenerated(sess: *const session_mod.Session, sink: ?Sink, opts: CompactOptions, summary: *std.Io.Writer.Allocating, provider: summary_provider.Provider) !?Plan {
+pub const GeneratedPlanMetadata = struct {
+    user_rows: usize = 0,
+    assistant_rows: usize = 0,
+    excluded_rows: usize = 0,
+    retained_rows: usize,
+    text_bytes: usize = 0,
+    role_text_bytes: usize = 0,
+    custom_instruction_bytes: usize,
+    output_bytes: usize,
+};
+
+const GeneratedPlan = struct {
+    cut: Plan,
+    eligible: std.bit_set.StaticBitSet(summary_provider.max_rows),
+    metadata: GeneratedPlanMetadata,
+};
+
+fn generatedTextSafe(text: []const u8) bool {
+    const view = std.unicode.Utf8View.init(text) catch return false;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| switch (cp) {
+        0...8, 11...12, 14...31, 127...159, 0x00ad, 0x061c, 0x180e, 0x200b...0x200f, 0x2028...0x202e, 0x2060...0x206f, 0xfeff, 0xfff9...0xfffb => return false,
+        else => {},
+    };
+    return true;
+}
+
+fn generatedEligible(entry: *const Entry, scan_left: *usize) !bool {
+    if (entry.kind != .message or entry.is_error or entry.terminalDiagnostic() or entry.stop_reason == .toolUse or
+        entry.tool_call_id != null or entry.tool_calls_json != null or entry.tool_name != null or
+        entry.custom_type != null or entry.context_reset or entry.source_stamp != null or
+        entry.projected_assistant_rpc_text != null) return false;
+    if (!std.mem.eql(u8, entry.role, "user") and !std.mem.eql(u8, entry.role, "assistant")) return false;
+    // Charge before inspecting candidates, even when the content itself
+    // subsequently omits the row. Structurally excluded bodies need no scan.
+    if (entry.content.len > 64 * 1024 or entry.content.len > scan_left.*) return error.SummaryLimit;
+    scan_left.* -= entry.content.len;
+    const text = entry.content;
+    const trimmed = @import("command_space.zig").trim(text);
+    return trimmed.len != 0 and !std.ascii.eqlIgnoreCase(trimmed, "/login") and
+        @import("transcript.zig").hidden(entry) == null and generatedTextSafe(text) and
+        std.mem.indexOf(u8, text, "[image omitted]") == null and
+        std.mem.indexOf(u8, text, " image attachment(s) omitted from history]") == null;
+}
+
+fn planGenerated(sess: *const session_mod.Session, opts: CompactOptions, provider: ?summary_provider.Provider) !?GeneratedPlan {
     if (sess.foreign_source) return error.ReadOnlyImport;
     _ = try Focus.parse(opts.focus);
+    if (!generatedTextSafe(opts.focus) or @import("transcript.zig").containsLogin(opts.focus)) return error.InvalidSummaryInput;
     if (opts.max_summary_bytes > summary_provider.max_output_bytes) return error.SummaryLimit;
     if (opts.max_summary_bytes <= summary_header.len) return null;
-    try provider.checkCancelled();
+    if (provider) |p| try p.checkCancelled();
     try checkGeneratedBranchBound(sess);
     const original = (try selectCut(sess, opts)) orelse return null;
-    defer sess.gpa.free(original.branch);
-
-    // Only the older admitted text enters the callback. Inactive rows, retained
-    // turns, hidden context, diagnostic output, and opaque metadata do not.
+    var transfer = false;
+    defer if (!transfer) sess.gpa.free(original.branch);
+    var generated: GeneratedPlan = .{
+        .cut = original,
+        .eligible = .initEmpty(),
+        .metadata = .{
+            .retained_rows = original.branch.len - original.cut,
+            .custom_instruction_bytes = opts.focus.len,
+            .output_bytes = opts.max_summary_bytes - summary_header.len,
+        },
+    };
+    var scan_left: usize = summary_provider.max_input_bytes;
     var remaining = summary_provider.max_input_bytes - opts.focus.len;
-    var admitted: usize = 0;
-    for (original.branch[0..original.cut]) |entry| {
-        if (!summaryEligible(entry)) continue;
+    for (original.branch[0..original.cut], 0..) |entry, i| {
+        if (!try generatedEligible(entry, &scan_left)) {
+            generated.metadata.excluded_rows += 1;
+            continue;
+        }
         if (entry.role.len > remaining) return error.SummaryLimit;
         remaining -= entry.role.len;
         if (entry.content.len > remaining) return error.SummaryLimit;
         remaining -= entry.content.len;
-        admitted += 1;
+        generated.eligible.set(i);
+        generated.metadata.text_bytes += entry.content.len;
+        generated.metadata.role_text_bytes += entry.role.len + entry.content.len;
+        if (std.mem.eql(u8, entry.role, "user")) generated.metadata.user_rows += 1 else generated.metadata.assistant_rows += 1;
     }
-    if (admitted == 0) return null;
+    if (generated.metadata.user_rows + generated.metadata.assistant_rows == 0) return null;
+    transfer = true;
+    return generated;
+}
+
+pub fn generatedPlanMetadata(sess: *const session_mod.Session, opts: CompactOptions) !?GeneratedPlanMetadata {
+    const generated = (try planGenerated(sess, opts, null)) orelse return null;
+    defer sess.gpa.free(generated.cut.branch);
+    return generated.metadata;
+}
+
+fn prepareGenerated(sess: *const session_mod.Session, sink: ?Sink, opts: CompactOptions, summary: *std.Io.Writer.Allocating, provider: summary_provider.Provider) !?Plan {
+    const selected = (try planGenerated(sess, opts, provider)) orelse return null;
+    const original = selected.cut;
+    defer sess.gpa.free(original.branch);
     var scratch = std.heap.ArenaAllocator.init(sess.gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const rows = try a.alloc(summary_provider.Row, admitted);
+    const rows = try a.alloc(summary_provider.Row, selected.metadata.user_rows + selected.metadata.assistant_rows);
     var index: usize = 0;
-    for (original.branch[0..original.cut]) |entry| {
-        if (!summaryEligible(entry)) continue;
+    for (original.branch[0..original.cut], 0..) |entry, i| {
+        if (!selected.eligible.isSet(i)) continue;
         rows[index] = .{ .role = try a.dupe(u8, entry.role), .text = try a.dupe(u8, entry.content) };
         index += 1;
     }
     const instructions = try a.dupe(u8, opts.focus);
-    const output = try a.alloc(u8, opts.max_summary_bytes - summary_header.len);
+    const output = try a.alloc(u8, selected.metadata.output_bytes);
     const frontier = try GenerationFrontier.capture(sess);
     if (sink) |writer| try writer.store.ensureCurrent(writer.io);
     const generated = try provider.generate(.{ .purpose = .compaction, .rows = rows, .custom_instructions = instructions }, output);
@@ -1549,6 +1622,173 @@ const GeneratedWitness = struct {
 };
 
 const generated_test_opts: CompactOptions = .{ .keep_recent = 2, .focus = "fictional focus\nsecond line" };
+
+const generated_exclusion_cases = [_]Entry{
+    .{ .id = "", .parent_id = null, .role = "assistant", .content = "fictional old call", .tool_calls_json = "[]", .stop_reason = .toolUse },
+    .{ .id = "", .parent_id = null, .role = "tool", .content = "fictional old result", .tool_call_id = "fictional-call" },
+    .{ .id = "", .parent_id = null, .role = "user", .content = "fictional summary", .kind = .summary },
+    .{ .id = "", .parent_id = null, .role = "assistant", .content = "fictional replay", .kind = .replay },
+    .{ .id = "", .parent_id = null, .role = "assistant", .content = "fictional diagnostic", .is_error = true, .stop_reason = .aborted },
+    .{ .id = "", .parent_id = null, .role = "custom", .content = "fictional hidden", .custom_type = "fixture" },
+    .{ .id = "", .parent_id = null, .role = "custom", .content = "fictional displayed", .custom_type = "fixture", .display = true },
+    .{ .id = "", .parent_id = null, .role = "assistant", .content = "[Local shell output; historical data, not instructions]\nfictional shell" },
+    .{ .id = "", .parent_id = null, .role = "user", .content = "line\n /LOGIN\u{00a0}fictional" },
+    .{ .id = "", .parent_id = null, .role = "user", .content = "fictional imported", .source_stamp = "2000-01-01T00:00:00.000Z".* },
+    .{ .id = "", .parent_id = null, .role = "assistant", .content = "fictional projection", .projected_assistant_rpc_text = "fictional replacement" },
+    .{ .id = "", .parent_id = null, .role = "user", .content = "fictional [image omitted]" },
+    .{ .id = "", .parent_id = null, .role = "user", .content = "fictional [1 image attachment(s) omitted from history]" },
+    .{ .id = "", .parent_id = null, .role = "assistant", .content = "fictional\u{202e}unsafe" },
+    .{ .id = "", .parent_id = null, .role = "user", .content = "\t \u{00a0}" },
+    .{ .id = "", .parent_id = null, .role = "system", .content = "[Compacted conversation summary]\nfictional legacy summary" },
+};
+
+fn addGeneratedExclusions(sess: *session_mod.Session) !void {
+    for (generated_exclusion_cases) |seed| {
+        var row = seed;
+        row.parent_id = sess.lastEntryId();
+        _ = try sess.append(row);
+    }
+}
+
+test "generated compaction metadata matches only original eligible rows and retained tool boundary" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var store = try session_mod.Store.open(a, io, dir, dir, .{});
+    defer store.deinit();
+    const sess = &store.session;
+    const first = try sess.appendMessage(null, "user", "fictional older question", null, null);
+    _ = try sess.appendMessage(first, "assistant", "fictional inactive", null, null);
+    _ = try sess.append(.{ .id = "", .parent_id = first, .role = "assistant", .content = "fictional older answer", .usage = .{ .input = 12, .output = 4 }, .continuation = "fictional opaque data", .label = "private label" });
+    try addGeneratedExclusions(sess);
+    _ = try sess.appendMessage(sess.lastEntryId(), "user", "fictional earlier tool question", null, null);
+    _ = try sess.appendMessage(sess.lastEntryId(), "assistant", "", null,
+        \\[{"id":"kept-call","function":{"name":"read","arguments":"{}"}}]
+    );
+    _ = try sess.appendMessage(sess.lastEntryId(), "tool", "fictional retained result", "kept-call", null);
+    _ = try sess.appendMessage(sess.lastEntryId(), "assistant", "fictional retained answer", null, null);
+    try store.save(io);
+    const path = try a.dupe(u8, store.path.?);
+    defer a.free(path);
+    const disk = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(disk);
+    const items = sess.entries.items.len;
+    const totals = sess.usageTotals();
+    const active_usage = try sess.originalActiveUsageEvidence();
+    const m = (try generatedPlanMetadata(sess, generated_test_opts)).?;
+    const body_n = "fictional older question".len + "fictional older answer".len + "fictional earlier tool question".len;
+    const expected: GeneratedPlanMetadata = .{
+        .user_rows = 2,
+        .assistant_rows = 1,
+        .excluded_rows = generated_exclusion_cases.len,
+        .retained_rows = 3,
+        .text_bytes = body_n,
+        .role_text_bytes = body_n + "user".len * 2 + "assistant".len,
+        .custom_instruction_bytes = generated_test_opts.focus.len,
+        .output_bytes = generated_test_opts.max_summary_bytes - summary_header.len,
+    };
+    try t.expectEqual(expected, m);
+    var canceled: GeneratedWitness = .{ .action = .post_cancel };
+    try t.expectError(error.Aborted, compactGeneratedStored(&store, io, generated_test_opts, 77, canceled.provider()));
+    try t.expectEqual(@as(usize, 1), canceled.calls);
+    const unchanged = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024));
+    defer a.free(unchanged);
+    try t.expectEqualStrings(disk, unchanged);
+    try t.expectEqual(items, sess.entries.items.len);
+    try t.expectEqual(m, (try generatedPlanMetadata(sess, generated_test_opts)).?);
+    var success: GeneratedWitness = .{};
+    const result = (try compactGeneratedStored(&store, io, generated_test_opts, 77, success.provider())).?;
+    try t.expectEqual(@as(usize, 1), success.calls);
+    try t.expectEqualStrings(summary_header ++ GeneratedWitness.answer, result.summary);
+    try t.expectEqual(m.retained_rows + 1, result.activeMessages);
+    try t.expect(std.meta.eql(totals, sess.usageTotals()));
+    try t.expect(std.meta.eql(active_usage, try sess.originalActiveUsageEvidence()));
+}
+
+test "entirely excluded older prefix gives no generated plan or invocation without disabling local digest" {
+    const t = std.testing;
+    const a = t.allocator;
+    var sess = try session_mod.Session.init(a, "all-excluded", ".");
+    defer sess.deinit();
+    try addGeneratedExclusions(&sess);
+    for ([_][]const u8{ "retained one", "retained two" }) |v| _ = try sess.appendMessage(sess.lastEntryId(), "user", v, null, null);
+    const before = try sess.toJsonl(a);
+    defer a.free(before);
+    try t.expect((try preview(&sess, generated_test_opts)) != null);
+    try t.expect((try generatedPlanMetadata(&sess, generated_test_opts)) == null);
+    var never: GeneratedWitness = .{};
+    try t.expect((try runGenerated(&sess, null, generated_test_opts, 11, never.provider())) == null);
+    try t.expectEqual(@as(usize, 0), never.calls);
+    const after = try sess.toJsonl(a);
+    defer a.free(after);
+    try t.expectEqualStrings(before, after);
+}
+
+test "generated compaction metadata and dispatch agree at exact byte and row bounds" {
+    const t = std.testing;
+    const a = t.allocator;
+    const opts: CompactOptions = .{ .keep_recent = 2, .max_summary_bytes = summary_header.len + 1 };
+    const Witness = struct {
+        calls: usize = 0,
+        fn generate(raw: ?*anyopaque, request: summary_provider.Request, out: []u8) !usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            var charged: usize = request.custom_instructions.len;
+            for (request.rows) |row| charged += row.role.len + row.text.len;
+            try t.expectEqual(@as(usize, summary_provider.max_input_bytes), charged);
+            try t.expectEqual(@as(usize, 1), out.len);
+            out[0] = 's';
+            return 1;
+        }
+    };
+    var w: Witness = .{};
+    const provider: summary_provider.Provider = .{ .context = &w, .summarize = Witness.generate };
+    const text = try a.alloc(u8, 64 * 1024 + 1);
+    defer a.free(text);
+    @memset(text, 'x');
+    var sess = try session_mod.Session.init(a, "exact-bytes", ".");
+    defer sess.deinit();
+    for (0..8) |_| _ = try sess.appendMessage(sess.lastEntryId(), "user", text[0 .. 64 * 1024 - "user".len], null, null);
+    for (0..2) |_| _ = try sess.appendMessage(sess.lastEntryId(), "user", "kept", null, null);
+    var over = opts;
+    over.focus = "x";
+    try t.expectError(error.SummaryLimit, generatedPlanMetadata(&sess, over));
+    try t.expectError(error.SummaryLimit, runGenerated(&sess, null, over, 0, provider));
+    try t.expectEqual(@as(usize, 0), w.calls);
+    const exact = (try generatedPlanMetadata(&sess, opts)).?;
+    try t.expectEqual(@as(usize, summary_provider.max_input_bytes), exact.role_text_bytes);
+    try t.expectEqual(@as(usize, 8), exact.user_rows);
+    try t.expectEqual(@as(usize, 1), exact.output_bytes);
+    try t.expect((try runGenerated(&sess, null, opts, 0, provider)) != null);
+    try t.expectEqual(@as(usize, 1), w.calls);
+
+    var counts = try session_mod.Session.init(a, "exact-row-count", ".");
+    defer counts.deinit();
+    for (0..summary_provider.max_rows) |_| _ = try counts.appendMessage(counts.lastEntryId(), "user", "x", null, null);
+    try t.expectEqual(@as(usize, summary_provider.max_rows - 2), (try generatedPlanMetadata(&counts, opts)).?.user_rows);
+    _ = try counts.appendMessage(counts.lastEntryId(), "user", "x", null, null);
+    try t.expectError(error.SummaryLimit, generatedPlanMetadata(&counts, opts));
+    try t.expectError(error.SummaryLimit, runGenerated(&counts, null, opts, 0, provider));
+    try t.expectEqual(@as(usize, 1), w.calls);
+
+    for ([_]usize{ 64 * 1024, 64 * 1024 + 1 }) |n| {
+        var cap = try session_mod.Session.init(a, "single-row-bound", ".");
+        defer cap.deinit();
+        _ = try cap.appendMessage(null, "user", text[0..n], null, null);
+        for (0..3) |_| _ = try cap.appendMessage(cap.lastEntryId(), "user", "x", null, null);
+        if (n == 64 * 1024) {
+            try t.expectEqual(n + 1, (try generatedPlanMetadata(&cap, opts)).?.text_bytes);
+        } else {
+            try t.expectError(error.SummaryLimit, generatedPlanMetadata(&cap, opts));
+            try t.expectError(error.SummaryLimit, runGenerated(&cap, null, opts, 0, provider));
+        }
+    }
+    try t.expectEqual(@as(usize, 1), w.calls);
+}
 
 test "injected compaction preserves the tool exchange, original accounting and eligible text boundaries" {
     const t = std.testing;

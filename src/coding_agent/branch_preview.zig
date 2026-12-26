@@ -345,6 +345,20 @@ fn generationRows(a: std.mem.Allocator, sess: *const session.Session, target_id:
     return rows.items;
 }
 
+pub const GenerationScope = struct { eligible: usize, withheld: usize, bytes: usize };
+
+pub fn generationScope(a: std.mem.Allocator, sess: *const session.Session, target: []const u8, options: GenerationOptions) !GenerationScope {
+    if (options.policy.skip_prompt) return error.BranchSummarySkipped;
+    const available = options.policy.available(options.context_window) orelse return error.SummaryLimit;
+    if (available <= "[Branch summary]\n".len) return error.SummaryLimit;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const rows = try generationRows(scratch.allocator(), sess, target, available, options.custom_instructions);
+    var size: usize = 0;
+    for (rows) |row| size += row.text.len;
+    return .{ .eligible = rows.len, .withheld = (try preview(sess, target)).leaving - rows.len, .bytes = size };
+}
+
 /// Select a new summary at the effective navigation target, not at the old
 /// leaf. Build the replacement separately so a callback refusal, cancellation,
 /// invalid result, stale archive, allocation error or save error cannot leave a
